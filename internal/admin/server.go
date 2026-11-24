@@ -283,8 +283,11 @@ func (a *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		Listen:            update.Listen, ServerKeys: serverKeys, ZenKeys: zenKeys, GoKeys: goKeys, Anonymous: update.Anonymous, Warp: update.Warp, Proxies: proxies, ProxyFile: update.ProxyFile,
 		ProxyBindings: proxyBindings,
 		Upstream:      update.Upstream, Retry: update.Retry, Models: update.Models, FreeQuota: current.FreeQuota, Performance: update.Performance, Logging: update.Logging, Prefer: update.Prefer,
-		Reasoning: reasoning,
-		WebUI:     config.WebUIConfig{Enabled: update.WebUI.Enabled, Listen: update.WebUI.Listen, Username: current.WebUI.Username, PasswordHash: current.WebUI.PasswordHash, SessionTTLMinutes: update.WebUI.SessionTTLMinutes},
+		// The console does not edit the Docker WARP pool, so a save must carry
+		// it through: zeroing it would silently disable every relay.
+		WarpDocker: current.WarpDocker,
+		Reasoning:  reasoning,
+		WebUI:      config.WebUIConfig{Enabled: update.WebUI.Enabled, Listen: update.WebUI.Listen, Username: current.WebUI.Username, PasswordHash: current.WebUI.PasswordHash, SessionTTLMinutes: update.WebUI.SessionTTLMinutes},
 	}
 	result, err := a.manager.Update(func(latest *config.Config) error {
 		if !a.sessionValid(sessionID(r), *latest) {
@@ -294,6 +297,7 @@ func (a *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		candidate.ZenOAuth = latest.ZenOAuth
 		candidate.ServerKeyMetadata = latest.ServerKeyMetadata
 		candidate.Rotation = latest.Rotation
+		candidate.WarpDocker = latest.WarpDocker
 		candidate.WebUI.Username = latest.WebUI.Username
 		candidate.WebUI.PasswordHash = latest.WebUI.PasswordHash
 		if update.Reasoning == nil {
