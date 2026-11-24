@@ -71,6 +71,9 @@ func resolveProxyFiles(configPath string, cfg *Config) error {
 		effective = append(effective, proxies...)
 	}
 
+	if cfg.WarpDocker.Enabled {
+		effective = append(effective, cfg.WarpDocker.ProxyURLs()...)
+	}
 	effective = uniqueProxyEntries(effective)
 	if len(effective) == 0 {
 		effective = []string{"direct"}

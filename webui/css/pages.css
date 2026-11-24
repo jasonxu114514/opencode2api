@@ -31,6 +31,13 @@
 .proxy-table th:last-child { width: 120px; }
 .proxy-table td { vertical-align: middle; }
 .proxy-address { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.warp-table { min-width: 980px; table-layout: fixed; }
+#page-warp-relays .section { min-width: 0; }
+.warp-table th:first-child { width: 48px; }
+.warp-table th:nth-child(3),
+.warp-table th:nth-child(4) { width: 150px; }
+.warp-table th:last-child { width: 240px; }
+.warp-address { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .proxy-reason { color: var(--text-2); font-size: var(--fs-xs); overflow-wrap: anywhere; }
 .proxy-page-select { display: inline-flex; align-items: center; gap: var(--sp-1); }
 .proxy-table input[type="checkbox"] { width: auto; margin: 0; }
@@ -257,6 +264,14 @@
 
 .quota-low progress::-moz-progress-bar {
   background: var(--warn);
+}
+
+.quota-danger progress::-webkit-progress-value {
+  background: var(--bad);
+}
+
+.quota-danger progress::-moz-progress-bar {
+  background: var(--bad);
 }
 
 .quota-status {

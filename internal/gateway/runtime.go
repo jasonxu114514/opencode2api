@@ -1,7 +1,9 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -15,12 +17,14 @@ import (
 
 	"opencode2api/internal/config"
 	"opencode2api/internal/freequota"
+	"opencode2api/internal/identity"
 	modelcatalog "opencode2api/internal/models"
 	"opencode2api/internal/oauth"
 	"opencode2api/internal/protocol"
 	"opencode2api/internal/rotation"
 	"opencode2api/internal/telemetry"
 	"opencode2api/internal/warp"
+	"opencode2api/internal/warpdocker"
 )
 
 // gatewayRuntime is one applied configuration: the Gateway built from it, that
@@ -39,6 +43,9 @@ type gatewayRuntime struct {
 	warpPool    *warp.Pool
 	warpKey     string
 	warpCreated bool
+	// warpDocker is the Docker WARP relay manager this runtime uses, if any.
+	warpDocker    *warpdocker.Manager
+	warpDockerKey string
 }
 
 // ApplyResult reports whether a configuration was applied and which listener
@@ -79,6 +86,10 @@ type RuntimeController struct {
 	// and stack are unchanged. warpKey is the identity used for that reuse.
 	warpPool *warp.Pool
 	warpKey  string
+	// warpDocker is the Docker relay manager shared across runtimes when its
+	// identity key is unchanged. warpDockerKey is that identity.
+	warpDocker    *warpdocker.Manager
+	warpDockerKey string
 	// freeQuota counts free-model usage across runtime rebuilds, so a config
 	// reload keeps today's counters.
 	freeQuota *freequota.Tracker
@@ -159,11 +170,15 @@ func RuntimeManager(root context.Context, configPath string, cfg config.Config, 
 		if runtime.warpCreated && runtime.warpPool != nil {
 			runtime.warpPool.Close()
 		}
+		if runtime.warpDocker != nil {
+			runtime.warpDocker.Close()
+		}
 		return nil, err
 	}
 	runtime.gateway.syncRotation()
 	manager.current.Store(runtime)
 	manager.warpPool, manager.warpKey = runtime.warpPool, runtime.warpKey
+	manager.warpDocker, manager.warpDockerKey = runtime.warpDocker, runtime.warpDockerKey
 	manager.redactor.Replace(cfg)
 	telemetry.SetLogLevel(manager.level, cfg.Logging.Level)
 	manager.start(runtime)
@@ -262,7 +277,142 @@ func (m *RuntimeController) build(cfg config.Config) (*gatewayRuntime, error) {
 	gateway.catalog.SetAvailabilityStore(availability)
 	gateway.availability = availability
 	gateway.catalog.SetCachePath(modelcatalog.CatalogCachePath(m.configPath))
-	return &gatewayRuntime{config: cfg, gateway: gateway, availability: availability, handler: gateway.Handler(), cancel: func() {}, warpPool: warpPool, warpKey: warpKey, warpCreated: warpCreated}, nil
+	var warpDocker *warpdocker.Manager
+	warpDockerKey := ""
+	if cfg.WarpDocker.Enabled {
+		warpDockerKey = fmt.Sprintf("%d|%d|%s|%s|%s|%v", cfg.WarpDocker.Count, cfg.WarpDocker.PortBase, cfg.WarpDocker.Image, cfg.WarpDocker.ContainerPrefix, cfg.WarpDocker.VolumePrefix, cfg.WarpDocker.Endpoints)
+		if m.warpDocker != nil && m.warpDockerKey == warpDockerKey {
+			warpDocker = m.warpDocker
+		} else {
+			warpDocker = warpdocker.New(warpdocker.Options{Config: cfg.WarpDocker, Probe: m.warpProbe, Usage: m.warpUsage, Logger: m.logger})
+			ctx, cancel := context.WithTimeout(m.root, 2*time.Minute)
+			if err := warpDocker.Ensure(ctx); err != nil && m.logger != nil {
+				// Traffic falls back to the other configured proxies; a missing
+				// container must not make the whole configuration unusable.
+				m.logger.Warn("warp relays are not ready", "component", "warpdocker", "event", "warp_relay_ensure_failed", "error", err)
+			}
+			cancel()
+			warpDocker.Start(m.root)
+		}
+	}
+	gateway.warpDocker = warpDocker
+	return &gatewayRuntime{config: cfg, gateway: gateway, availability: availability, handler: gateway.Handler(), cancel: func() {}, warpPool: warpPool, warpKey: warpKey, warpCreated: warpCreated, warpDocker: warpDocker, warpDockerKey: warpDockerKey}, nil
+}
+
+// warpUsage reports the tracked free-model usage for a relay's proxy URL. Only
+// a learned floor is reported: the console's assumed default is a display hint
+// for egresses that have not taught their own allowance, so it must not drive
+// WARP rotation or the pool's quota column. A relay has no scope until its
+// first accepted request.
+func (m *RuntimeController) warpUsage(proxyURL string) warpdocker.Usage {
+	if m.freeQuota == nil {
+		return warpdocker.Usage{}
+	}
+	for _, scope := range m.freeQuota.Snapshot().Scopes {
+		if scope.Egress == proxyURL {
+			usage := warpdocker.Usage{Used: scope.Used, Exhausted: scope.Exhausted}
+			if scope.LimitSource == "learned" {
+				usage.Limit = scope.Limit
+			}
+			return usage
+		}
+	}
+	return warpdocker.Usage{}
+}
+
+// warpProbe sends one minimal free-model request through proxyURL and reports
+// its status and whether it was a genuine free-limit refusal. It is the
+// warpdocker confirmation probe; it never counts as usage and never feeds the
+// relay's suspect state (see WithWarpProbe).
+func (m *RuntimeController) warpProbe(ctx context.Context, proxyURL string) (int, bool, error) {
+	// A probe runs on the manager's maintenance tick: bound it so one stuck
+	// upstream cannot stall every other relay's rotation.
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	runtime := m.current.Load()
+	if runtime == nil || runtime.gateway == nil {
+		return 0, false, errors.New("gateway runtime is unavailable")
+	}
+	cfg := runtime.config
+	relay := 0
+	for i := 1; i <= cfg.WarpDocker.Count; i++ {
+		if cfg.WarpDocker.ProxyURL(i) == proxyURL {
+			relay = i
+			break
+		}
+	}
+	if relay == 0 {
+		return 0, false, fmt.Errorf("proxy %q is not a configured warp relay", proxyURL)
+	}
+	index := -1
+	for i, candidate := range cfg.RuntimeProxies() {
+		if candidate == proxyURL {
+			index = i
+			break
+		}
+	}
+	if index < 0 {
+		return 0, false, fmt.Errorf("warp relay %q is not in the runtime proxy list", proxyURL)
+	}
+	model := ""
+	for _, candidate := range runtime.gateway.catalog.List() {
+		if runtime.gateway.catalog.IsFreeModel(candidate) {
+			model = candidate
+			break
+		}
+	}
+	if model == "" {
+		return 0, false, errors.New("no free model is available to probe")
+	}
+	key := cfg.FirstEnabledServerKey()
+	if key == "" {
+		return 0, false, errors.New("no local server key is configured")
+	}
+	body, err := json.Marshal(map[string]any{
+		"model":      model,
+		"messages":   []any{map[string]string{"role": "user", "content": "hi"}},
+		"max_tokens": 1,
+	})
+	if err != nil {
+		return 0, false, err
+	}
+	probeCtx := WithWarpProbe(WithRelayOverride(ctx, RelaySelection{Index: &index}))
+	request, err := http.NewRequestWithContext(probeCtx, http.MethodPost, "http://gateway.local/v1/chat/completions", bytes.NewReader(body))
+	if err != nil {
+		return 0, false, err
+	}
+	request.Header.Set("Authorization", "Bearer "+key)
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Accept", "application/json")
+	// A probe is not a conversation: a fresh session keeps its bucket separate
+	// from live traffic on the same egress.
+	request.Header.Set("x-opencode-session", identity.CanonicalSessionID(identity.RandomID("warpprobe", 16)))
+	recorder := &warpProbeRecorder{header: make(http.Header)}
+	runtime.handler.ServeHTTP(recorder, request)
+	return recorder.status, freequota.IsFreeLimit(recorder.status, recorder.body.Bytes()), nil
+}
+
+// warpProbeRecorder captures the gateway's answer to a probe instead of
+// sending it.
+type warpProbeRecorder struct {
+	header http.Header
+	body   bytes.Buffer
+	status int
+}
+
+func (r *warpProbeRecorder) Header() http.Header { return r.header }
+
+func (r *warpProbeRecorder) WriteHeader(status int) {
+	if r.status == 0 {
+		r.status = status
+	}
+}
+
+func (r *warpProbeRecorder) Write(data []byte) (int, error) {
+	if r.status == 0 {
+		r.status = http.StatusOK
+	}
+	return r.body.Write(data)
 }
 
 // selectWARP returns the WARP pool a runtime built for cfg must use. A pool
@@ -349,6 +499,16 @@ func (m *RuntimeController) Config() config.Config {
 	return config.Clone(runtime.config)
 }
 
+// WarpDocker returns the Docker WARP relay manager of the current runtime, or
+// nil when the feature is disabled.
+func (m *RuntimeController) WarpDocker() *warpdocker.Manager {
+	runtime := m.current.Load()
+	if runtime == nil {
+		return nil
+	}
+	return runtime.warpDocker
+}
+
 // RestartStatus returns the listeners the process bound at startup and the
 // config fields (listen, webui.listen, webui.enabled) whose current value
 // differs from them, i.e. the changes waiting for a restart.
@@ -421,6 +581,9 @@ func (m *RuntimeController) applyLocked(candidate config.Config, persist bool) (
 		if next.warpCreated && next.warpPool != nil {
 			next.warpPool.Close()
 		}
+		if next.warpDocker != nil && next.warpDocker != m.warpDocker {
+			next.warpDocker.Close()
+		}
 		return ApplyResult{}, err
 	}
 	if persist || hadPlaintextPassword {
@@ -428,6 +591,9 @@ func (m *RuntimeController) applyLocked(candidate config.Config, persist bool) (
 			next.cancel()
 			if next.warpCreated && next.warpPool != nil {
 				next.warpPool.Close()
+			}
+			if next.warpDocker != nil && next.warpDocker != m.warpDocker {
+				next.warpDocker.Close()
 			}
 			return ApplyResult{}, err
 		}
@@ -457,8 +623,14 @@ func (m *RuntimeController) applyLocked(candidate config.Config, persist bool) (
 	m.start(next)
 	previous := m.current.Swap(next)
 	m.warpPool, m.warpKey = next.warpPool, next.warpKey
+	m.warpDocker, m.warpDockerKey = next.warpDocker, next.warpDockerKey
 	if previous != nil {
 		previous.cancel()
+		if previous.warpDocker != nil && previous.warpDocker != next.warpDocker {
+			// Close only stops the maintenance loop; it never stops containers,
+			// so an immediate close after the swap cannot cut off a request.
+			previous.warpDocker.Close()
+		}
 		if previous.warpPool != nil && previous.warpPool != next.warpPool {
 			// Requests that loaded the previous runtime may still acquire a
 			// lease. Close the old pool only after the longest request budget
@@ -506,6 +678,11 @@ func (m *RuntimeController) Shutdown() {
 		m.warpPool.Close()
 		m.warpPool = nil
 		m.warpKey = ""
+	}
+	if m.warpDocker != nil {
+		m.warpDocker.Close()
+		m.warpDocker = nil
+		m.warpDockerKey = ""
 	}
 	if m.freeQuota != nil {
 		m.freeQuota.Close()

@@ -49,6 +49,28 @@ export async function api(path, options = {}) {
   return data;
 }
 
+export function fetchWarpRelays() {
+  return api("/api/warp-relays");
+}
+
+export function ensureWarpRelayPool() {
+  return api("/api/warp-relays/ensure", { method: "POST", body: "{}" });
+}
+
+export function warpRelayAction(index, action) {
+  return api("/api/warp-relays/action", {
+    method: "POST",
+    body: JSON.stringify({ index, action }),
+  });
+}
+
+export function scaleWarpRelayPool(count) {
+  return api("/api/warp-relays/scale", {
+    method: "PUT",
+    body: JSON.stringify({ count }),
+  });
+}
+
 // Client-facing API base derived from the configured listen address.
 export function derivedAPIBase() {
   const config = store.get("config");

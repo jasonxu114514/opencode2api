@@ -61,7 +61,9 @@ func TestRefusalWithoutUsageTeachesNothing(t *testing.T) {
 	}
 }
 
-func TestRefusalBelowAssumedTeachesNothing(t *testing.T) {
+func TestRefusalBelowAssumedLearnsTheRealFloor(t *testing.T) {
+	// Real allowances vary and are often below the console's assumed default,
+	// so a genuine daily refusal must teach its own floor regardless of it.
 	tracker := newTracker(t, 200)
 	for i := 0; i < 7; i++ {
 		ok(tracker, "p1", at(16, 9))
@@ -73,11 +75,53 @@ func TestRefusalBelowAssumedTeachesNothing(t *testing.T) {
 		t.Fatalf("scopes = %+v, want one", got.Scopes)
 	}
 	scope := got.Scopes[0]
-	if scope.Exhausted || scope.Limit != 200 || scope.LimitSource != "assumed" {
-		t.Fatalf("scope = %+v, want an untouched assumed limit: a refusal under the allowance may be session-scoped", scope)
+	if !scope.Exhausted || scope.Limit != 7 || scope.LimitSource != "learned" {
+		t.Fatalf("scope = %+v, want exhausted with the learned floor 7", scope)
 	}
-	if scope.Remaining == nil || *scope.Remaining != 193 {
-		t.Fatalf("remaining = %v, want 193", scope.Remaining)
+	if scope.Remaining == nil || *scope.Remaining != 0 {
+		t.Fatalf("remaining = %v, want 0", scope.Remaining)
+	}
+}
+
+func TestLearnedFloorRisesOnAHigherDay(t *testing.T) {
+	tracker := newTracker(t, 200)
+	for i := 0; i < 7; i++ {
+		ok(tracker, "p1", at(16, 9))
+	}
+	quota(tracker, "p1", at(16, 10))
+	tracker.now = func() time.Time { return at(17, 12) }
+	for i := 0; i < 196; i++ {
+		ok(tracker, "p1", at(17, 9))
+	}
+	quota(tracker, "p1", at(17, 10))
+
+	scope := tracker.Snapshot().Scopes[0]
+	if scope.Limit != 196 || scope.LimitSource != "learned" || !scope.Exhausted {
+		t.Fatalf("scope = %+v, want the raised learned floor 196", scope)
+	}
+}
+
+func TestRefusalBelowLearnedFloorKeepsTheFloor(t *testing.T) {
+	// A refusal that lands earlier than a previously learned floor still marks
+	// the day exhausted, but it must not shrink the estimate: the egress may be
+	// shared with another client or the refusal may be conversation-scoped.
+	tracker := newTracker(t, 200)
+	for i := 0; i < 196; i++ {
+		ok(tracker, "p1", at(16, 9))
+	}
+	quota(tracker, "p1", at(16, 10))
+	tracker.now = func() time.Time { return at(17, 12) }
+	for i := 0; i < 40; i++ {
+		ok(tracker, "p1", at(17, 9))
+	}
+	quota(tracker, "p1", at(17, 10))
+
+	scope := tracker.Snapshot().Scopes[0]
+	if !scope.Exhausted || scope.Limit != 196 || scope.LimitSource != "learned" {
+		t.Fatalf("scope = %+v, want exhausted with the learned floor kept at 196", scope)
+	}
+	if scope.Remaining == nil || *scope.Remaining != 0 {
+		t.Fatalf("remaining = %v, want 0", scope.Remaining)
 	}
 }
 

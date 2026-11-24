@@ -38,6 +38,7 @@ type Config struct {
 	ZenOAuth          *oauth.Connection            `json:"zen_oauth,omitempty"`
 	Anonymous         bool                         `json:"anonymous"`
 	Warp              WarpConfig                   `json:"warp"`
+	WarpDocker        WarpDockerConfig             `json:"warp_docker"`
 	Proxies           []string                     `json:"proxies"`
 	ProxyFile         string                       `json:"proxyfile"`
 	ProxyBindings     map[string]string            `json:"proxy_bindings,omitempty"`
@@ -393,6 +394,12 @@ func Normalize(path string, cfg Config) (Config, error) {
 	if err := cfg.Warp.Normalize(); err != nil {
 		return Config{}, err
 	}
+	if err := cfg.WarpDocker.Normalize(); err != nil {
+		return Config{}, err
+	}
+	if cfg.Warp.Enabled && cfg.WarpDocker.Enabled {
+		return Config{}, errors.New("warp.enabled and warp_docker.enabled are mutually exclusive")
+	}
 	trimList(&cfg.ServerKeys)
 	remapServerKeyMetadata(&cfg)
 
@@ -655,6 +662,7 @@ func Clone(cfg Config) Config {
 	cfg.GoOAuth = cloneOAuth(cfg.GoOAuth)
 	cfg.ZenOAuth = cloneOAuth(cfg.ZenOAuth)
 	cfg.Proxies = append([]string(nil), cfg.Proxies...)
+	cfg.WarpDocker.Endpoints = append([]string(nil), cfg.WarpDocker.Endpoints...)
 	cfg.effectiveProxies = append([]string(nil), cfg.effectiveProxies...)
 	if cfg.Upstream.PromptEnvironment != nil {
 		environment := *cfg.Upstream.PromptEnvironment

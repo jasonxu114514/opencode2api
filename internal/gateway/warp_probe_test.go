@@ -1,0 +1,99 @@
+package gateway
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"testing"
+	"time"
+
+	"opencode2api/internal/config"
+	"opencode2api/internal/freequota"
+	"opencode2api/internal/identity"
+	modelcatalog "opencode2api/internal/models"
+	"opencode2api/internal/warpdocker"
+)
+
+var errNoDocker = errors.New("docker unavailable")
+
+type noDockerRunner struct{}
+
+func (noDockerRunner) Output(context.Context, ...string) ([]byte, error) {
+	return nil, errNoDocker
+}
+
+func (noDockerRunner) Run(context.Context, ...string) error { return errNoDocker }
+
+var freeLimitBody = []byte(`{"error":{"message":"Free usage limit reached.","type":"FreeUsageLimitError"}}`)
+
+func warpRelayTestManager() (*warpdocker.Manager, string) {
+	cfg := config.WarpDockerConfig{Count: 1, PortBase: 10800}
+	return warpdocker.New(warpdocker.Options{Config: cfg, Runner: noDockerRunner{}}), cfg.ProxyURL(1)
+}
+
+func relaySuspect(manager *warpdocker.Manager) bool {
+	statuses := manager.Relays(context.Background())
+	return len(statuses) == 1 && statuses[0].Suspect
+}
+
+// A probe-marked request must be invisible to both freequota and the relay
+// bookkeeping, or the probe's own 429 would confirm itself.
+func TestWarpProbeRequestIsNotRecorded(t *testing.T) {
+	manager, proxyURL := warpRelayTestManager()
+	g := &Gateway{
+		catalog:    modelcatalog.Catalog(config.TierZen, nil),
+		freeQuota:  freequota.Open("", freequota.Options{AssumedDailyLimit: 200}),
+		warpDocker: manager,
+	}
+	route := modelcatalog.Route{ID: "free-test-model"}
+	proxy := &proxyTransport{name: proxyURL}
+	ok := func(status int, body []byte) *http.Response {
+		return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(body))}
+	}
+
+	g.recordUpstreamAttempt(WithWarpProbe(context.Background()), route, identity.RequestIDs{}, 0, "", "", false, proxy, ok(http.StatusOK, nil), nil, 0)
+	if used := g.freeQuota.Snapshot().TotalUsed; used != 0 {
+		t.Fatalf("probe usage = %d, want 0", used)
+	}
+
+	quota := ok(http.StatusTooManyRequests, freeLimitBody)
+	g.recordUpstreamAttempt(WithWarpProbe(context.Background()), route, identity.RequestIDs{}, 0, "", "", false, proxy, quota, nil, 0)
+	if relaySuspect(manager) {
+		t.Fatal("probe 429 marked its own relay suspect")
+	}
+
+	g.recordUpstreamAttempt(context.Background(), route, identity.RequestIDs{}, 0, "", "", false, proxy, ok(http.StatusTooManyRequests, freeLimitBody), nil, 0)
+	if !relaySuspect(manager) {
+		t.Fatal("a real quota 429 did not mark the relay suspect")
+	}
+}
+
+// The usage lookup matches on the plain relay URL, so it must survive
+// RedactURL unchanged.
+func TestWarpRelayProxyURLSurvivesRedaction(t *testing.T) {
+	proxyURL := (config.WarpDockerConfig{Count: 1, PortBase: 10800}).ProxyURL(1)
+	if got := config.RedactURL(proxyURL); got != proxyURL {
+		t.Fatalf("RedactURL(%q) = %q, want it unchanged", proxyURL, got)
+	}
+	controller := &RuntimeController{freeQuota: freequota.Open("", freequota.Options{AssumedDailyLimit: 200})}
+	controller.freeQuota.Record(freequota.Event{Egress: proxyURL, Status: http.StatusOK})
+	if usage := controller.warpUsage(proxyURL); usage.Used != 1 || usage.Limit != 0 || usage.Exhausted {
+		t.Fatalf("warpUsage = %+v, want used 1 and no learned floor", usage)
+	}
+	if usage := controller.warpUsage("socks5h://127.0.0.1:9"); usage != (warpdocker.Usage{}) {
+		t.Fatalf("warpUsage(absent) = %+v, want zero", usage)
+	}
+	// The assumed default is a console hint, not an allowance: only a genuine
+	// daily refusal teaches the floor, and it is the accepted count at that
+	// moment even when it is below the assumed default.
+	now := time.Now().UTC()
+	midnight := time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, time.UTC)
+	controller.freeQuota.Record(freequota.Event{
+		Egress: proxyURL, Status: http.StatusTooManyRequests, Body: freeLimitBody, RetryAfter: midnight.Sub(now),
+	})
+	if usage := controller.warpUsage(proxyURL); usage.Limit != 1 || !usage.Exhausted {
+		t.Fatalf("warpUsage after daily refusal = %+v, want learned floor 1 and exhausted", usage)
+	}
+}

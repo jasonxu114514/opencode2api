@@ -52,6 +52,20 @@ func isDiagnosticRequest(ctx context.Context) bool {
 	return diagnostic
 }
 
+type warpProbeContextKey struct{}
+
+// WithWarpProbe marks ctx as a WARP relay probe. The free-quota counter and the
+// relay bookkeeping must ignore it, or the probe's own refusal would feed the
+// suspect state and inflate the near-limit watermark.
+func WithWarpProbe(ctx context.Context) context.Context {
+	return context.WithValue(ctx, warpProbeContextKey{}, true)
+}
+
+func isWarpProbe(ctx context.Context) bool {
+	probe, _ := ctx.Value(warpProbeContextKey{}).(bool)
+	return probe
+}
+
 // WithDebugKeyOverride marks ctx as a diagnostic request (see
 // WithDiagnosticRequest) pinned to override: the request is routed to
 // override.Tier only and sent once through that key, with no failover (see
@@ -1307,7 +1321,12 @@ func (g *Gateway) recordUpstreamAttempt(ctx context.Context, route models.Route,
 			event.Body = peekResponseBody(resp)
 			event.RetryAfter = parseRetryAfter(resp.Header.Get("Retry-After"))
 		}
-		g.freeQuota.Record(event)
+		if !isWarpProbe(ctx) {
+			g.freeQuota.Record(event)
+			if g.warpDocker != nil {
+				g.warpDocker.Observe(event.Egress, status, freequota.IsFreeLimit(status, event.Body))
+			}
+		}
 	}
 	if g.monitor == nil {
 		return

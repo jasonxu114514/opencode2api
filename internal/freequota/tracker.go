@@ -154,10 +154,13 @@ func (t *Tracker) Record(ev Event) {
 		scope.Used++
 		scope.Exhausted = false
 	case isDailyLimit(ev.Status, ev.Body, ev.RetryAfter, when):
-		// A refusal proves exhaustion only when the egress has already accepted
-		// as much as its allowance. Below that the refusal can be scoped to one
-		// conversation rather than this egress, so it teaches nothing.
-		if scope.Used > 0 && (t.opts.AssumedDailyLimit <= 0 || scope.Used >= t.opts.AssumedDailyLimit) {
+		// A refusal whose Retry-After lands on the next UTC midnight marks a
+		// daily allowance boundary, so the accepted count at that moment is the
+		// egress's floor. The assumed default must not gate this: real
+		// allowances vary and are often below it. The floor only ever rises, so
+		// a refusal that arrives earlier than a previously learned floor still
+		// marks the day exhausted without corrupting the estimate.
+		if scope.Used > 0 {
 			if scope.Used > scope.Limit {
 				scope.Limit = scope.Used
 			}
@@ -281,7 +284,9 @@ func (t *Tracker) save() {
 
 func isSuccess(status int) bool { return status >= 200 && status < 300 }
 
-func isFreeLimit(status int, body []byte) bool {
+// IsFreeLimit reports whether status and body are a genuine free-model quota
+// refusal (the shared "Free usage limit" body on a 429).
+func IsFreeLimit(status int, body []byte) bool {
 	if status != http.StatusTooManyRequests || len(body) == 0 {
 		return false
 	}
@@ -291,7 +296,7 @@ func isFreeLimit(status int, body []byte) bool {
 }
 
 func isDailyLimit(status int, body []byte, retryAfter time.Duration, when time.Time) bool {
-	if !isFreeLimit(status, body) || retryAfter < minRetryAfter {
+	if !IsFreeLimit(status, body) || retryAfter < minRetryAfter {
 		return false
 	}
 	delta := nextReset(when).Sub(when.Add(retryAfter))

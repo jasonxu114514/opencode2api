@@ -37,6 +37,7 @@ import (
 	"opencode2api/internal/rotation"
 	"opencode2api/internal/telemetry"
 	"opencode2api/internal/warp"
+	"opencode2api/internal/warpdocker"
 )
 
 const maxRequestBody = 32 << 20
@@ -90,6 +91,9 @@ type Gateway struct {
 	availability *models.AvailabilityRegistry
 	// freeQuota counts free-model usage per egress. Nil disables tracking.
 	freeQuota *freequota.Tracker
+	// warpDocker, when non-nil, receives every observed free-model attempt
+	// through a Docker WARP relay. It is assigned after New; nil disables it.
+	warpDocker *warpdocker.Manager
 	// attemptTimeout bounds a whole upstream attempt (dial + write + headers
 	// and, when the first-event wait is enabled, the first event), not just
 	// the header wait. Zero arms no per-attempt deadline: each attempt is then
