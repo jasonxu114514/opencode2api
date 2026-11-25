@@ -503,6 +503,13 @@ func (g *Gateway) handleInference(external wire.Protocol) http.HandlerFunc {
 			if err != nil && !errors.Is(err, context.Canceled) {
 				g.logger.Warn("downstream stream ended with an error", "component", "stream", "event", "stream_failed", "request_id", ids.Request, "model", model, "tier", upstreamRoute.Tier, "error", err)
 			}
+			// The copy stops at the terminal frame, not at EOF, and the Bun
+			// transport returns a connection to its pool only on a clean EOF.
+			// Drain the tail so the next request through this relay reuses the
+			// tunnel instead of paying a fresh SOCKS and TLS handshake.
+			if err == nil {
+				httpx.DrainTail(resp.Body, 64<<10, 250*time.Millisecond)
+			}
 			return
 		}
 		responseBody, err := io.ReadAll(io.LimitReader(resp.Body, (64<<20)+1))
