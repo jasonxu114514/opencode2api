@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -672,5 +673,58 @@ func TestNearLimitDailyDropResetsWatermark(t *testing.T) {
 	m.tick(context.Background())
 	if probes != 3 {
 		t.Fatalf("later threshold crossing probe = %d, want 3", probes)
+	}
+}
+
+// The console polls this every few seconds, so a discovered egress and tunnel
+// must be cached: re-tracing each relay per poll is what made the page take 15s.
+func TestRelaysCachesIdentityAndKeepsOrder(t *testing.T) {
+	fr := &fakeRunner{output: func(args []string) ([]byte, error) {
+		switch args[0] {
+		case "inspect":
+			return []byte("running\n"), nil
+		case "exec":
+			return []byte("inet6 2001:db8::9/128 scope global\n"), nil
+		}
+		return nil, errors.New("unexpected docker call")
+	}}
+	var traces atomic.Int32
+	m := New(Options{
+		Config: testConfig(3),
+		Runner: fr,
+		Now:    time.Now,
+		egress: func(_ context.Context, proxy string) (string, error) {
+			traces.Add(1)
+			return "2001:db8::" + proxy, nil
+		},
+		sleep: noSleep,
+	})
+
+	first := m.Relays(context.Background())
+	if len(first) != 3 || first[0].Index != 1 || first[2].Index != 3 {
+		t.Fatalf("relays = %+v, want three ordered by index", first)
+	}
+	if got := traces.Load(); got != 3 {
+		t.Fatalf("egress traces = %d, want one per relay", got)
+	}
+	for _, s := range first {
+		if s.Egress == "" || s.Tunnel == "" {
+			t.Fatalf("relay %d = %+v, want a cached egress and tunnel", s.Index, s)
+		}
+	}
+
+	traces.Store(0)
+	fr.mu.Lock()
+	fr.calls = nil
+	fr.mu.Unlock()
+	second := m.Relays(context.Background())
+	if got := traces.Load(); got != 0 {
+		t.Fatalf("egress traces on the second call = %d, want 0", got)
+	}
+	for _, call := range fr.matching("exec") {
+		t.Fatalf("second call re-read the tunnel: %v", call)
+	}
+	if len(second) != 3 || second[1].Tunnel != first[1].Tunnel || second[1].Egress != first[1].Egress {
+		t.Fatalf("second call = %+v, want the cached identity of %+v", second, first)
 	}
 }

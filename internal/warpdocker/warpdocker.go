@@ -173,7 +173,12 @@ func (m *Manager) Start(ctx context.Context) {
 	m.done = make(chan struct{})
 	done := m.done
 	m.mu.Unlock()
-	go m.loop(runCtx, done)
+	go func() {
+		// Warm the identity cache so the first console poll does not pay for
+		// twenty SOCKS traces itself.
+		m.Relays(runCtx)
+		m.loop(runCtx, done)
+	}()
 }
 
 // Close stops the maintenance loop and waits for it. It is idempotent.
@@ -357,61 +362,89 @@ func (m *Manager) Ensure(ctx context.Context) error {
 	return firstErr
 }
 
-// Relays returns a refreshed snapshot ordered by Index. It never writes relay
-// identity back, so it cannot overwrite an egress a concurrent rotate stored.
+// Relays returns a snapshot ordered by Index. The per-relay facts cost a docker
+// exec and, until they are known, a SOCKS egress trace, so they are collected
+// concurrently: a sequential pass took ~15s and the console polls this every
+// few seconds. A discovered egress or tunnel is cached on the relay, so only
+// the first call after a restart or a rotation pays for the trace.
 func (m *Manager) Relays(ctx context.Context) []Status {
 	if m.isClosed() {
 		return []Status{}
 	}
 	count := m.count()
-	out := make([]Status, 0, count)
+	out := make([]Status, count)
+	sem := make(chan struct{}, min(count, 8))
+	var wg sync.WaitGroup
 	for i := 1; i <= count; i++ {
-		state := m.stateOf(ctx, i)
-		m.mu.Lock()
-		r := m.relayLocked(i)
-		egress, tunnel := r.egress, r.tunnel
-		m.mu.Unlock()
-		if state == "running" {
-			if egress == "" {
-				if eg, err := m.egress(ctx, m.cfg.ProxyURL(i)); err == nil && eg != "" {
-					egress = eg
-				}
-			}
-			if tunnel == "" {
-				tunnel = m.readTunnel(ctx, i)
-			}
-		}
-
-		s := Status{
-			Index:       i,
-			Name:        m.cfg.ContainerName(i),
-			Proxy:       m.cfg.ProxyURL(i),
-			State:       state,
-			Tunnel:      tunnel,
-			Egress:      egress,
-			LimitSource: "unknown",
-		}
-		m.mu.Lock()
-		r = m.relayLocked(i)
-		s.Strikes, s.Suspect, s.LastRotation, s.Error = r.strikes, r.suspect, r.lastRotation, r.errMsg
-		m.mu.Unlock()
-		if m.usage != nil {
-			usage := m.usage(s.Proxy)
-			s.Used, s.Exhausted = usage.Used, usage.Exhausted
-			if usage.Limit > 0 {
-				s.Limit, s.LimitSource = usage.Limit, "learned"
-				s.Remaining = usage.Limit - usage.Used
-				if s.Remaining < 0 {
-					s.Remaining = 0
-				}
-				if s.Exhausted {
-					s.Remaining = 0
-				}
-			}
-		}
-		out = append(out, s)
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			out[i-1] = m.status(ctx, i)
+		}(i)
 	}
+	wg.Wait()
 	return out
+}
+
+// status is the merged view of one relay. It never writes a relay's identity
+// back on its own; a fresh observation goes through setIdentity so rotation
+// keeps ownership of the egress.
+func (m *Manager) status(ctx context.Context, i int) Status {
+	state := m.stateOf(ctx, i)
+	m.mu.Lock()
+	r := m.relayLocked(i)
+	egress, tunnel := r.egress, r.tunnel
+	m.mu.Unlock()
+	if state == "running" {
+		if egress == "" {
+			if eg, err := m.egress(ctx, m.cfg.ProxyURL(i)); err == nil && eg != "" {
+				m.setIdentity(ctx, i, eg)
+				egress = eg
+				m.mu.Lock()
+				tunnel = m.relayLocked(i).tunnel
+				m.mu.Unlock()
+			}
+		}
+		if tunnel == "" {
+			if t := m.readTunnel(ctx, i); t != "" {
+				m.mu.Lock()
+				m.relayLocked(i).tunnel = t
+				m.mu.Unlock()
+				tunnel = t
+			}
+		}
+	}
+
+	s := Status{
+		Index:       i,
+		Name:        m.cfg.ContainerName(i),
+		Proxy:       m.cfg.ProxyURL(i),
+		State:       state,
+		Tunnel:      tunnel,
+		Egress:      egress,
+		LimitSource: "unknown",
+	}
+	m.mu.Lock()
+	r = m.relayLocked(i)
+	s.Strikes, s.Suspect, s.LastRotation, s.Error = r.strikes, r.suspect, r.lastRotation, r.errMsg
+	m.mu.Unlock()
+	if m.usage != nil {
+		usage := m.usage(s.Proxy)
+		s.Used, s.Exhausted = usage.Used, usage.Exhausted
+		if usage.Limit > 0 {
+			s.Limit, s.LimitSource = usage.Limit, "learned"
+			s.Remaining = usage.Limit - usage.Used
+			if s.Remaining < 0 {
+				s.Remaining = 0
+			}
+			if s.Exhausted {
+				s.Remaining = 0
+			}
+		}
+	}
+	return s
 }
 
 // Action runs one lifecycle action against relay index (1-based).
