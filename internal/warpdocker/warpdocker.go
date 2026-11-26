@@ -256,6 +256,7 @@ func (m *Manager) processSuspect(ctx context.Context, i int, now time.Time) bool
 	}
 	if status == http.StatusOK {
 		r.suspect = false
+		r.strikes = 0
 		r.epoch++
 		r.probeBackoff = 0
 		r.probeAfter = time.Time{}
@@ -563,6 +564,7 @@ func (m *Manager) Observe(proxyURL string, status int, quota bool) {
 	switch {
 	case status >= 200 && status < 300:
 		r.suspect = false
+		r.strikes = 0
 		r.epoch++
 		r.probeBackoff = 0
 		r.probeAfter = time.Time{}
@@ -635,6 +637,7 @@ func (m *Manager) rotate(ctx context.Context, i int, expect uint64) error {
 		r.lastRotation = m.now()
 		r.errMsg = ""
 		r.suspect = false
+		r.strikes = 0
 		r.epoch++
 		r.probeAfter = time.Time{}
 		r.probeBackoff = 0
