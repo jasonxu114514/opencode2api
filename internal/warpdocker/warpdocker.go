@@ -567,6 +567,7 @@ func (m *Manager) Observe(proxyURL string, status int, quota bool) {
 		r.probeBackoff = 0
 		r.probeAfter = time.Time{}
 	case quota && status == http.StatusTooManyRequests && !r.suspect:
+		m.logger.Debug("warp relay marked suspect", "index", i)
 		r.suspect = true
 		r.epoch++
 		r.suspectSince = now

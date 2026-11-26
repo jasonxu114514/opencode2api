@@ -58,6 +58,17 @@ func TestWarpProbeRequestIsNotRecorded(t *testing.T) {
 		t.Fatalf("probe usage = %d, want 0", used)
 	}
 
+	// A pre-existing bench for (egress, model) must not survive a probe that
+	// got a 2xx: that answer proves the exit still serves the model.
+	g.freeQuota.Record(freequota.Event{Egress: proxyURL, Model: route.ID, Status: http.StatusTooManyRequests, Body: freeLimitBody})
+	if !g.exitDrained(proxy, route.ID) {
+		t.Fatal("expected a pre-existing bench for the probe model")
+	}
+	g.recordUpstreamAttempt(WithWarpProbe(context.Background()), route, identity.RequestIDs{}, 0, "", "", false, proxy, ok(http.StatusOK, nil), nil, 0)
+	if g.exitDrained(proxy, route.ID) {
+		t.Fatal("a probe 2xx must clear the bench for that egress and model")
+	}
+
 	quota := ok(http.StatusTooManyRequests, freeLimitBody)
 	g.recordUpstreamAttempt(WithWarpProbe(context.Background()), route, identity.RequestIDs{}, 0, "", "", false, proxy, quota, nil, 0)
 	if relaySuspect(manager) {

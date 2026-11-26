@@ -227,6 +227,37 @@ func drainKey(egress, model string) string {
 	return egress + "\x00" + strings.TrimSpace(model)
 }
 
+// Unbench clears the (egress, model) bench, e.g. when a probe through that
+// egress succeeded before the TTL expired.
+func (t *Tracker) Unbench(egress, model string) {
+	if t == nil || strings.TrimSpace(model) == "" {
+		return
+	}
+	key := drainKey(egress, model)
+	t.mu.Lock()
+	delete(t.drained, key)
+	t.mu.Unlock()
+}
+
+// DrainedModels lists models actively benched for this egress.
+func (t *Tracker) DrainedModels(egress string) []string {
+	if t == nil {
+		return nil
+	}
+	prefix := egress + "\x00"
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var out []string
+	for key, until := range t.drained {
+		if !strings.HasPrefix(key, prefix) || !t.now().Before(until) {
+			continue
+		}
+		out = append(out, strings.TrimPrefix(key, prefix))
+	}
+	sort.Strings(out)
+	return out
+}
+
 // Snapshot renders the current UTC day. Only egresses with accepted requests
 // today are listed; one that has no traffic today appears after its first.
 func (t *Tracker) Snapshot() Snapshot {

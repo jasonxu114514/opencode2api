@@ -386,3 +386,54 @@ func TestSuccessClearsTheBench(t *testing.T) {
 		t.Fatal("a success must clear the bench immediately")
 	}
 }
+
+// A probe that got a 2xx clears the bench instead of waiting out the TTL.
+func TestUnbenchClearsTheBench(t *testing.T) {
+	tracker := newTracker(t, 200)
+	tracker.Record(Event{Time: at(16, 12), Egress: "2001:db8::1", Model: "m-a", Status: 429,
+		Body: freeLimitBody, RetryAfter: 30 * time.Second})
+	if !tracker.Drained("2001:db8::1", "m-a") {
+		t.Fatal("expected a bench after the refusal")
+	}
+
+	tracker.Unbench("2001:db8::1", "m-a")
+	if tracker.Drained("2001:db8::1", "m-a") {
+		t.Fatal("Unbench must clear the bench before the TTL")
+	}
+	if got := tracker.DrainedModels("2001:db8::1"); len(got) != 0 {
+		t.Fatalf("DrainedModels = %v, want none after Unbench", got)
+	}
+}
+
+// DrainedModels reports the active benches of one egress only, sorted, and
+// drops entries whose TTL already ran out.
+func TestDrainedModelsListsActiveBenches(t *testing.T) {
+	tracker := newTracker(t, 200)
+	for _, model := range []string{"m-b", "m-a"} {
+		tracker.Record(Event{Time: at(16, 12), Egress: "p1", Model: model, Status: 429,
+			Body: freeLimitBody, RetryAfter: 30 * time.Second})
+	}
+	tracker.Record(Event{Time: at(16, 12), Egress: "p2", Model: "m-c", Status: 429,
+		Body: freeLimitBody, RetryAfter: 30 * time.Second})
+
+	if got := tracker.DrainedModels("p1"); len(got) != 2 || got[0] != "m-a" || got[1] != "m-b" {
+		t.Fatalf("DrainedModels(p1) = %v, want [m-a m-b]", got)
+	}
+	if got := tracker.DrainedModels("p2"); len(got) != 1 || got[0] != "m-c" {
+		t.Fatalf("DrainedModels(p2) = %v, want [m-c]", got)
+	}
+	if got := tracker.DrainedModels("absent"); len(got) != 0 {
+		t.Fatalf("DrainedModels(absent) = %v, want none", got)
+	}
+
+	tracker.now = func() time.Time { return at(16, 12).Add(drainTTL + time.Second) }
+	if got := tracker.DrainedModels("p1"); len(got) != 0 {
+		t.Fatalf("DrainedModels after the TTL = %v, want none", got)
+	}
+
+	var nilTracker *Tracker
+	nilTracker.Unbench("p1", "m-a")
+	if got := nilTracker.DrainedModels("p1"); len(got) != 0 {
+		t.Fatalf("DrainedModels on a nil tracker = %v, want none", got)
+	}
+}

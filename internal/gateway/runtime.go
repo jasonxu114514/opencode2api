@@ -381,10 +381,22 @@ func (m *RuntimeController) warpProbe(ctx context.Context, proxyURL string) (int
 		return 0, false, fmt.Errorf("warp relay %q is not in the runtime proxy list", proxyURL)
 	}
 	model := ""
-	for _, candidate := range runtime.gateway.catalog.List() {
-		if runtime.gateway.catalog.IsFreeModel(candidate) {
-			model = candidate
-			break
+	if runtime.gateway.freeQuota != nil && runtime.gateway.warpDocker != nil {
+		// Probe the model this relay is actually benched for: the first free
+		// model in catalog order may not be the refused one, and confirming the
+		// wrong model would leave the real bench in place.
+		if egress := runtime.gateway.warpDocker.EgressFor(proxyURL); egress != "" {
+			if drained := runtime.gateway.freeQuota.DrainedModels(egress); len(drained) > 0 {
+				model = drained[0]
+			}
+		}
+	}
+	if model == "" {
+		for _, candidate := range runtime.gateway.catalog.List() {
+			if runtime.gateway.catalog.IsFreeModel(candidate) {
+				model = candidate
+				break
+			}
 		}
 	}
 	if model == "" {

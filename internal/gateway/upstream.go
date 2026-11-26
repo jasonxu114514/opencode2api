@@ -523,6 +523,9 @@ func (g *Gateway) doAnonymousUpstream(ctx context.Context, route models.Route, b
 	}
 	proxies := 0
 	skippedDrained := 0
+	// skipDrained lets the lane drop the drain guard for one last-resort
+	// attempt once the cursor has skipped every exit (see the node == nil branch).
+	skipDrained := true
 	attempts := 0
 	rawBody := bodies[config.TierZen]
 	if len(rawBody) == 0 {
@@ -557,6 +560,18 @@ func (g *Gateway) doAnonymousUpstream(ctx context.Context, route models.Route, b
 		}
 		node := cursor.Next()
 		if node == nil {
+			// Every exit the cursor reached was benched for this model, so the
+			// request would otherwise fail with no attempt made. Make exactly
+			// one real attempt through the session's preferred exit instead: a
+			// 200 clears the bench, a real 429 is forwarded to the client. A
+			// pinned, title or already-attempted request keeps the old path.
+			if skipDrained && !pinned && !isTitle && attempts == 0 && skippedDrained > 0 && ctx.Err() == nil {
+				skipDrained = false
+				cursor = g.anonymous.CursorForOffset(ids.Session, attemptOffset)
+				limit = 1
+				g.logger.Warn("all anonymous exits drained; retrying preferred exit once", "component", "upstream", "event", "drain_bypass", "request_id", ids.Request)
+				continue
+			}
 			// Nothing usable is left. If that is because every exit is under
 			// the free tier's block, report the block rather than the generic
 			// no-proxy error, so the caller can try the authenticated Go tier
@@ -566,7 +581,7 @@ func (g *Gateway) doAnonymousUpstream(ctx context.Context, route models.Route, b
 		}
 		// A pinned diagnostic asks for this relay's answer, so it must not be
 		// skipped even when that relay is known to be drained.
-		if !pinned && g.exitDrained(node.proxy, route.ID) {
+		if skipDrained && !pinned && g.exitDrained(node.proxy, route.ID) {
 			// This IP already refused this model. Walking it again repeats the
 			// refusal and turns one identity into a burst across many exits.
 			skippedDrained++
@@ -1367,6 +1382,13 @@ func (g *Gateway) recordUpstreamAttempt(ctx context.Context, route models.Route,
 			if g.warpDocker != nil && proxy != nil {
 				g.warpDocker.Observe(config.RedactURL(proxy.name), status, freequota.IsFreeLimit(status, event.Body))
 			}
+		} else if success {
+			// A probe that got a 2xx proves this egress still serves the model,
+			// so its bench is stale and must not wait out the TTL: processSuspect
+			// already cleared the suspect flag and the exit must be able to
+			// re-enter the cursor. A probe 429 changes nothing here: no Record,
+			// no Observe, so the epoch guard stays with processSuspect/rotate.
+			g.freeQuota.Unbench(egress, route.ID)
 		}
 	}
 	if g.monitor == nil {
