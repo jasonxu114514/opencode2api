@@ -89,13 +89,22 @@ function build() {
             "data-i18n": "warp.caption",
           }),
         ]),
-        el("button", {
-          id: "warp-ensure",
-          type: "button",
-          class: "btn btn-sm",
-          text: t("补齐池", "warp.ensure"),
-          "data-i18n": "warp.ensure",
-        }),
+        el("div", { class: "key-actions" }, [
+          el("button", {
+            id: "warp-ensure",
+            type: "button",
+            class: "btn btn-sm",
+            text: t("补齐池", "warp.ensure"),
+            "data-i18n": "warp.ensure",
+          }),
+          el("button", {
+            id: "warp-rotate-all",
+            type: "button",
+            class: "btn btn-sm btn-danger",
+            text: t("全部换新出口", "warp.rotateAll"),
+            "data-i18n": "warp.rotateAll",
+          }),
+        ]),
       ]),
       el("div", { id: "warp-meta", class: "chips" }),
       el("p", { id: "warp-hint", class: "section-caption", hidden: true }),
@@ -294,6 +303,8 @@ function refreshControls() {
   const busy = acting || (data !== null && data.enabled === false);
   const ensure = $("#warp-ensure");
   if (ensure) ensure.disabled = busy || loading;
+  const rotate = $("#warp-rotate-all");
+  if (rotate) rotate.disabled = busy || loading;
   const apply = $("#warp-scale-apply");
   if (apply) apply.disabled = busy || loading;
   const input = $("#warp-scale");
@@ -375,6 +386,38 @@ async function ensurePool() {
       refreshControls();
     }
   }
+}
+
+async function rotateAll() {
+  if (acting || loading || !hasSession()) return;
+  const accepted = await confirmDialog({
+    title: t("重新注册全部中继", "warp.rotateAllTitle"),
+    message: t(
+      "重新注册全部中继？每个中继都会重新注册并获得新的出口地址，已用额度计数全部替换；中继按顺序逐个执行，会持续几分钟。",
+      "warp.rotateAllConfirm",
+    ),
+    confirmLabel: t("全部换新出口", "warp.rotateAll"),
+    danger: true,
+  });
+  if (!accepted || !hasSession() || acting) return;
+  const operation = generation;
+  acting = true;
+  refreshControls();
+  try {
+    await warpRelayAction(0, "rekey_all");
+    if (operation !== generation || !hasSession()) return;
+    $("#warp-error").textContent = "";
+    loadError = "";
+    toast(t("已开始全部重新注册；中继会逐个换新出口，页面上会陆续看到更新。", "warp.rotateAllDone"));
+  } catch (error) {
+    if (operation === generation && hasSession()) toast(error.message, true);
+  } finally {
+    if (operation === generation) {
+      acting = false;
+      refreshControls();
+    }
+  }
+  if (operation === generation && hasSession()) await load();
 }
 
 async function applyScale() {
@@ -464,6 +507,7 @@ export default {
   init() {
     build();
     $("#warp-ensure").addEventListener("click", ensurePool);
+    $("#warp-rotate-all").addEventListener("click", rotateAll);
     $("#warp-scale-apply").addEventListener("click", applyScale);
     $("#warp-scale").addEventListener("keydown", (event) => {
       if (event.key === "Enter") {

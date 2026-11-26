@@ -485,6 +485,23 @@ func (m *Manager) Action(ctx context.Context, index int, action string) error {
 	}
 }
 
+// RekeyAll schedules a re-key of every relay and returns how many were
+// scheduled. It runs detached from the caller's context because one relay's
+// re-key already takes seconds and the pool is rotated in sequence.
+func (m *Manager) RekeyAll(ctx context.Context) int {
+	if m.isClosed() {
+		return 0
+	}
+	count := m.count()
+	actx := context.WithoutCancel(ctx)
+	go func() {
+		for i := 1; i <= count; i++ {
+			_ = m.Action(actx, i, "rekey")
+		}
+	}()
+	return count
+}
+
 // Scale grows or shrinks the pool. Shrinking removes the highest-numbered
 // containers; data volumes are kept.
 func (m *Manager) Scale(ctx context.Context, count int) error {

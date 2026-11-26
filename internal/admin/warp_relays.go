@@ -69,14 +69,18 @@ func (a *Server) handleWarpRelayAction(w http.ResponseWriter, r *http.Request) {
 		writeAdminError(w, http.StatusBadRequest, "warp_relays_disabled", "warp_docker is not enabled")
 		return
 	}
-	if input.Index < 1 || input.Index > len(manager.Relays(r.Context())) {
+	if input.Action != "rekey_all" && (input.Index < 1 || input.Index > len(manager.Relays(r.Context()))) {
 		writeAdminError(w, http.StatusBadRequest, "invalid_index", "index is outside the current relay range")
 		return
 	}
 	switch input.Action {
-	case "start", "stop", "restart", "rekey", "remove":
+	case "start", "stop", "restart", "rekey", "remove", "rekey_all":
 	default:
-		writeAdminError(w, http.StatusBadRequest, "invalid_action", "action must be start, stop, restart, rekey or remove")
+		writeAdminError(w, http.StatusBadRequest, "invalid_action", "action must be start, stop, restart, rekey, remove or rekey_all")
+		return
+	}
+	if input.Action == "rekey_all" {
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "total": manager.RekeyAll(r.Context())})
 		return
 	}
 	if err := manager.Action(r.Context(), input.Index, input.Action); err != nil {

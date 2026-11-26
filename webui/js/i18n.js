@@ -719,6 +719,12 @@ const DICTIONARY = {
         "Each relay is a separately registered WARP container; its observed egress determines its free-model allowance.",
       "warp.ensure": "Ensure pool",
       "warp.ensured": "Pool ensured",
+      "warp.rotateAll": "Rotate all egresses",
+      "warp.rotateAllTitle": "Re-key all relays",
+      "warp.rotateAllConfirm":
+        "Re-key every relay? Each relay re-registers with a new egress and its used-quota count is replaced. Relays are processed one at a time and it takes a few minutes.",
+      "warp.rotateAllDone":
+        "Full re-key started; relays get new egresses one after another and the list updates as they finish.",
       "warp.scale": "Pool size (1–64)",
       "warp.scaleApply": "Apply pool size",
       "warp.scaled": "Pool size applied",
@@ -1363,6 +1369,12 @@ const DICTIONARY = {
         "Mỗi relay là một container WARP đăng ký riêng; đầu ra quan sát được quyết định hạn mức model miễn phí của nó.",
       "warp.ensure": "Bổ sung nhóm",
       "warp.ensured": "Đã bổ sung nhóm",
+      "warp.rotateAll": "Đổi toàn bộ đầu ra",
+      "warp.rotateAllTitle": "Đổi khóa toàn bộ relay",
+      "warp.rotateAllConfirm":
+        "Đổi khóa tất cả relay? Mỗi relay sẽ đăng ký lại với đầu ra mới và bộ đếm quota đã dùng bị thay thế. Các relay được xử lý từng cái một và mất vài phút.",
+      "warp.rotateAllDone":
+        "Đã bắt đầu đổi khóa toàn bộ; đầu ra mới xuất hiện dần, danh sách cập nhật khi mỗi relay hoàn tất.",
       "warp.scale": "Kích thước nhóm (1–64)",
       "warp.scaleApply": "Áp dụng kích thước",
       "warp.scaled": "Đã áp dụng kích thước nhóm",
@@ -2026,6 +2038,12 @@ const DICTIONARY = {
         "Ogni relay è un container WARP registrato separatamente; l'uscita osservata determina la sua quota per i modelli gratuiti.",
       "warp.ensure": "Completa pool",
       "warp.ensured": "Pool completato",
+      "warp.rotateAll": "Rigenera tutte le uscite",
+      "warp.rotateAllTitle": "Rigenera chiave di tutti i relay",
+      "warp.rotateAllConfirm":
+        "Rigenerare la chiave di tutti i relay? Ogni relay si riregistra con un'uscita nuova e il conteggio della quota usata viene sostituito. I relay sono elaborati uno alla volta e ci vogliono alcuni minuti.",
+      "warp.rotateAllDone":
+        "Rigenerazione globale avviata; i relay ottengono uscite nuove uno dopo l'altro e l'elenco si aggiorna man mano.",
       "warp.scale": "Dimensione pool (1–64)",
       "warp.scaleApply": "Applica dimensione",
       "warp.scaled": "Dimensione pool applicata",
@@ -2076,6 +2094,12 @@ const DICTIONARY = {
       "warp.caption": "每个中继是独立注册的 WARP 容器；观测出口决定其免费模型额度。",
       "warp.ensure": "补齐池",
       "warp.ensured": "池已补齐",
+      "warp.rotateAll": "全部换新出口",
+      "warp.rotateAllTitle": "重新注册全部中继",
+      "warp.rotateAllConfirm":
+        "重新注册全部中继？每个中继都会重新注册并获得新的出口地址，已用额度计数全部替换；中继按顺序逐个执行，会持续几分钟。",
+      "warp.rotateAllDone":
+        "已开始全部重新注册；中继会逐个换新出口，页面上会陆续看到更新。",
       "warp.scale": "池大小（1–64）",
       "warp.scaleApply": "应用池大小",
       "warp.scaled": "池大小已应用",

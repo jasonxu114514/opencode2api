@@ -181,7 +181,8 @@ All routes are behind the existing session + CSRF middleware.
 ones, returns the same shape as `GET`.
 
 `POST /api/warp-relays/action` with `{"index": 1, "action": "start|stop|restart|rekey|remove"}`
-→ `{"ok": true}`.
+→ `{"ok": true}`. `{"action": "rekey_all"}` (index ignored) schedules a re-key of
+every relay and → `{"ok": true, "total": N}` immediately.
 
 `PUT /api/warp-relays/scale` with `{"count": 24}` → grows or shrinks the pool
 (shrinking removes the highest-numbered relays), returns the same shape as `GET`.
