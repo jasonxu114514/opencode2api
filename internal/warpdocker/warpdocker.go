@@ -257,6 +257,7 @@ func (m *Manager) processSuspect(ctx context.Context, i int, now time.Time) bool
 	if status == http.StatusOK {
 		r.suspect = false
 		r.strikes = 0
+		r.errMsg = ""
 		r.epoch++
 		r.probeBackoff = 0
 		r.probeAfter = time.Time{}
@@ -565,6 +566,7 @@ func (m *Manager) Observe(proxyURL string, status int, quota bool) {
 	case status >= 200 && status < 300:
 		r.suspect = false
 		r.strikes = 0
+		r.errMsg = ""
 		r.epoch++
 		r.probeBackoff = 0
 		r.probeAfter = time.Time{}
