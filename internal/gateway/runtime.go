@@ -309,13 +309,15 @@ func (m *RuntimeController) warpUsage(proxyURL string) warpdocker.Usage {
 		return warpdocker.Usage{}
 	}
 	// The tracker keys on the observed egress, so resolve the relay's current
-	// identity first: looking the proxy label up directly finds only a scope
-	// recorded before the manager discovered the egress, which freezes the
-	// quota column on a re-keyed relay's old numbers.
+	// identity first. Once it is known the proxy label must not be consulted:
+	// its row predates the last re-key and would freeze the quota column on
+	// numbers that belong to an address the relay no longer uses. The label
+	// remains the key only for the window before discovery, when the tracker
+	// itself still recorded under it.
 	keys := []string{proxyURL}
 	if m.warpDocker != nil {
 		if ip := m.warpDocker.EgressFor(proxyURL); ip != "" {
-			keys = []string{ip, proxyURL}
+			keys = []string{ip}
 		}
 	}
 	scopes := m.freeQuota.Snapshot().Scopes
