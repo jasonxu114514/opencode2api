@@ -121,3 +121,27 @@ func TestQuotaRefusalBenchesTheExitForThatModel(t *testing.T) {
 		t.Fatal("a different model on the same exit must not be benched")
 	}
 }
+
+// After a re-key the tracker holds a scope under the relay's new egress while
+// a stale proxy-labelled row from before the discovery may still exist. The
+// lookup must prefer the current identity, or the pool's quota column keeps
+// showing the relay's old numbers.
+func TestWarpUsageResolvesTheCurrentEgressFirst(t *testing.T) {
+	scopes := []freequota.Scope{
+		{Egress: "socks5h://127.0.0.1:10801", Used: 169},
+		{Egress: "2001:db8::9", Used: 2, Limit: 80, LimitSource: "learned", Exhausted: true},
+	}
+	usage, ok := usageForScope(scopes, "2001:db8::9")
+	if !ok || usage.Used != 2 || usage.Limit != 80 || !usage.Exhausted {
+		t.Fatalf("usageForScope(egress) = %+v ok=%v, want the egress-keyed scope", usage, ok)
+	}
+	// Before discovery the manager reports no identity, so the proxy label is
+	// the only key and must still find the legacy row.
+	usage, ok = usageForScope(scopes, "socks5h://127.0.0.1:10801")
+	if !ok || usage.Used != 169 || usage.Limit != 0 {
+		t.Fatalf("usageForScope(proxy) = %+v ok=%v, want the legacy proxy row", usage, ok)
+	}
+	if usage, ok := usageForScope(scopes, "socks5h://127.0.0.1:9"); ok {
+		t.Fatalf("usageForScope(absent) = %+v, want no match", usage)
+	}
+}

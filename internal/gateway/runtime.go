@@ -308,16 +308,40 @@ func (m *RuntimeController) warpUsage(proxyURL string) warpdocker.Usage {
 	if m.freeQuota == nil {
 		return warpdocker.Usage{}
 	}
-	for _, scope := range m.freeQuota.Snapshot().Scopes {
-		if scope.Egress == proxyURL {
-			usage := warpdocker.Usage{Used: scope.Used, Exhausted: scope.Exhausted}
-			if scope.LimitSource == "learned" {
-				usage.Limit = scope.Limit
-			}
+	// The tracker keys on the observed egress, so resolve the relay's current
+	// identity first: looking the proxy label up directly finds only a scope
+	// recorded before the manager discovered the egress, which freezes the
+	// quota column on a re-keyed relay's old numbers.
+	keys := []string{proxyURL}
+	if m.warpDocker != nil {
+		if ip := m.warpDocker.EgressFor(proxyURL); ip != "" {
+			keys = []string{ip, proxyURL}
+		}
+	}
+	scopes := m.freeQuota.Snapshot().Scopes
+	for _, key := range keys {
+		if usage, ok := usageForScope(scopes, key); ok {
 			return usage
 		}
 	}
 	return warpdocker.Usage{}
+}
+
+// usageForScope finds the scope recorded under one key. The tracker keys on
+// the observed egress, so callers pass the relay's current identity first and
+// the proxy label only as a fallback for a scope recorded before discovery.
+func usageForScope(scopes []freequota.Scope, key string) (warpdocker.Usage, bool) {
+	for _, scope := range scopes {
+		if scope.Egress != key {
+			continue
+		}
+		usage := warpdocker.Usage{Used: scope.Used, Exhausted: scope.Exhausted}
+		if scope.LimitSource == "learned" {
+			usage.Limit = scope.Limit
+		}
+		return usage, true
+	}
+	return warpdocker.Usage{}, false
 }
 
 // warpProbe sends one minimal free-model request through proxyURL and reports
