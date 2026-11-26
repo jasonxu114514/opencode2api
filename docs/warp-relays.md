@@ -26,8 +26,10 @@ Observed egress is stable while the tunnel stays up (measured 3/3 identical
 seconds apart), but a restart re-handshakes and can land on a different egress
 (measured `2a09:bac1:27c0:…` → `2a09:bac1:2780:…`). It is read with a Cloudflare
 trace through the relay's SOCKS port (`https://api64.ipify.org`), never with
-`docker exec ip addr`. Because free-quota accounting is keyed by the relay's
-proxy URL, an egress drift never splits or loses a relay's count.
+`docker exec ip addr`. Free-quota accounting is keyed by the **observed egress
+address**, not the relay's proxy URL: a re-key that lands on a new egress starts
+a new bucket, and a recycled address keeps the usage it already accumulated. A
+drift that is only a rename of the same address does not split the count.
 
 ## Rotation rule
 
@@ -68,10 +70,14 @@ fixed 200. Only two facts are observable:
 The floor only ever rises, is remembered per relay across days, and is reported
 as `limit` with `limit_source: "learned"`. Before a relay teaches its floor the
 pool reports `limit: 0` and `limit_source: "unknown"`, and the console shows the
-used count without a denominator. `exhausted` is the observed fact (a genuine
-daily refusal happened today), never a comparison against a guessed limit. Free
-quota is keyed by the relay's proxy URL, so a re-key does not split or lose the
-count.
+used count without a denominator. `exhausted` is the observed fact (the exit
+refused this model), never a comparison against a guessed limit: a refusal
+marks the scope exhausted even when it carries no midnight `Retry-After`, because
+the hint is only needed to learn the allowance floor, not to observe the refusal.
+Free quota is keyed by the observed egress address, and a refusal is also
+remembered per `(egress, model)`: the same exit can refuse one model while still
+serving another, and every refusal benches that pair for an hour so failover
+stops walking drained IPs under one session identity.
 
 Rotation is always a **re-key**, never a plain restart. A restart re-handshakes
 an unchanged registration: the assigned `/128` stays and the egress may or may

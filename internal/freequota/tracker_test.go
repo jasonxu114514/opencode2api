@@ -144,27 +144,29 @@ func TestRefusalAtAssumedLimitLearns(t *testing.T) {
 	}
 }
 
-func TestShortRetryAfterDoesNotTeach(t *testing.T) {
+func TestShortRetryAfterDoesNotTeachAFloor(t *testing.T) {
 	tracker := newTracker(t, 200)
 	ok(tracker, "p1", at(16, 9))
 	tracker.Record(Event{Time: at(16, 10), Egress: "p1", Status: 429, Body: freeLimitBody,
 		RetryAfter: 30 * time.Second})
 
+	// The refusal is an observed fact, so the scope is exhausted even though
+	// the short Retry-After proves nothing about the allowance.
 	scope := tracker.Snapshot().Scopes[0]
-	if scope.Exhausted || scope.Limit != 200 || scope.LimitSource != "assumed" {
-		t.Fatalf("scope = %+v, want an untouched assumed limit", scope)
+	if !scope.Exhausted || scope.Limit != 200 || scope.LimitSource != "assumed" {
+		t.Fatalf("scope = %+v, want an exhausted claim with an untouched assumed limit", scope)
 	}
 }
 
-func TestOffMidnightRefusalDoesNotTeach(t *testing.T) {
+func TestOffMidnightRefusalDoesNotTeachAFloor(t *testing.T) {
 	tracker := newTracker(t, 200)
 	ok(tracker, "p1", at(16, 9))
 	tracker.Record(Event{Time: at(16, 10), Egress: "p1", Status: 429, Body: freeLimitBody,
 		RetryAfter: 8 * time.Hour})
 
 	scope := tracker.Snapshot().Scopes[0]
-	if scope.Exhausted || scope.Limit != 200 || scope.LimitSource != "assumed" {
-		t.Fatalf("scope = %+v, want an untouched assumed limit", scope)
+	if !scope.Exhausted || scope.Limit != 200 || scope.LimitSource != "assumed" {
+		t.Fatalf("scope = %+v, want an exhausted claim with an untouched assumed limit", scope)
 	}
 }
 
@@ -343,5 +345,44 @@ func TestCorruptStateIsNotFatal(t *testing.T) {
 	ok(tracker, "p1", at(16, 9))
 	if tracker.Snapshot().TotalUsed != 1 {
 		t.Fatal("tracker did not start empty after a corrupt file")
+	}
+}
+
+// A refusal benches one (egress, model) pair, not the whole exit: the same IP
+// still serves another model, and a distinct egress is untouched.
+func TestRefusalBenchesOnlyThatModelOnThatEgress(t *testing.T) {
+	tracker := newTracker(t, 200)
+	tracker.Record(Event{Time: at(16, 11), Egress: "2001:db8::1", Model: "m-a", Status: 200})
+	tracker.Record(Event{Time: at(16, 12), Egress: "2001:db8::1", Model: "m-a", Status: 429,
+		Body: freeLimitBody, RetryAfter: 30 * time.Second})
+
+	if !tracker.Drained("2001:db8::1", "m-a") {
+		t.Fatal("the refused model must be benched on that egress")
+	}
+	if tracker.Drained("2001:db8::1", "m-b") {
+		t.Fatal("another model on the same egress must still be usable")
+	}
+	if tracker.Drained("2001:db8::2", "m-a") {
+		t.Fatal("another egress must still be usable")
+	}
+
+	// The bench expires so an exit that recovers is probed again.
+	tracker.now = func() time.Time { return at(16, 12).Add(drainTTL + time.Second) }
+	if tracker.Drained("2001:db8::1", "m-a") {
+		t.Fatal("the bench must expire")
+	}
+}
+
+func TestSuccessClearsTheBench(t *testing.T) {
+	tracker := newTracker(t, 200)
+	tracker.Record(Event{Time: at(16, 11), Egress: "2001:db8::1", Model: "m-a", Status: 200})
+	tracker.Record(Event{Time: at(16, 12), Egress: "2001:db8::1", Model: "m-a", Status: 429,
+		Body: freeLimitBody, RetryAfter: 30 * time.Second})
+	if !tracker.Drained("2001:db8::1", "m-a") {
+		t.Fatal("expected a bench after the refusal")
+	}
+	tracker.Record(Event{Time: at(16, 12), Egress: "2001:db8::1", Model: "m-a", Status: 200})
+	if tracker.Drained("2001:db8::1", "m-a") {
+		t.Fatal("a success must clear the bench immediately")
 	}
 }

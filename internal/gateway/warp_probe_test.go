@@ -97,3 +97,27 @@ func TestWarpRelayProxyURLSurvivesRedaction(t *testing.T) {
 		t.Fatalf("warpUsage after daily refusal = %+v, want learned floor 1 and exhausted", usage)
 	}
 }
+
+// A free-limit refusal must bench that exit for that model only, so failover
+// stops walking drained IPs with one identity while another model on the same
+// exit stays usable.
+func TestQuotaRefusalBenchesTheExitForThatModel(t *testing.T) {
+	manager, proxyURL := warpRelayTestManager()
+	g := &Gateway{
+		catalog:    modelcatalog.Catalog(config.TierZen, nil),
+		freeQuota:  freequota.Open("", freequota.Options{AssumedDailyLimit: 200}),
+		warpDocker: manager,
+	}
+	route := modelcatalog.Route{ID: "free-test-model"}
+	proxy := &proxyTransport{name: proxyURL}
+	quota := &http.Response{StatusCode: http.StatusTooManyRequests, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(freeLimitBody))}
+
+	g.recordUpstreamAttempt(context.Background(), route, identity.RequestIDs{}, 0, "", "", false, proxy, quota, nil, 0)
+
+	if !g.exitDrained(proxy, "free-test-model") {
+		t.Fatal("the refused model was not benched on that exit")
+	}
+	if g.exitDrained(proxy, "another-free-model") {
+		t.Fatal("a different model on the same exit must not be benched")
+	}
+}

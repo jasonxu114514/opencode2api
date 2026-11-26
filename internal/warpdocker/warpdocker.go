@@ -722,6 +722,20 @@ func (m *Manager) stateOf(ctx context.Context, i int) string {
 	return state
 }
 
+// EgressFor returns the public egress observed for a relay's proxy URL, or ""
+// when the relay is unknown or its identity was never discovered. Quota is
+// enforced per egress IP, so callers key their accounting on this rather than
+// on the container's port.
+func (m *Manager) EgressFor(proxyURL string) string {
+	i := m.indexFor(proxyURL)
+	if i == 0 {
+		return ""
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.relayLocked(i).egress
+}
+
 func (m *Manager) indexFor(proxyURL string) int {
 	count := m.count()
 	for i := 1; i <= count; i++ {

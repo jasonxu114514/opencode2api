@@ -445,6 +445,13 @@ func (g *Gateway) handleInference(external wire.Protocol) http.HandlerFunc {
 				wire.WriteError(w, external, http.StatusServiceUnavailable, freeTierBlockedMessage, "free_tier_ip_blocked", ids.Request)
 				return
 			}
+			// Every exit already refused this model. A 502 would read as a
+			// transient fault and invite a retry that cannot succeed, so answer
+			// with the refusal's own status and a cause the client can act on.
+			if errors.Is(err, errFreeQuotaDrained) {
+				wire.WriteError(w, external, http.StatusTooManyRequests, freeQuotaDrainedMessage, "free_tier_quota_exhausted", ids.Request)
+				return
+			}
 			// The anonymous lane's circuit breaker is open. Report the pause
 			// distinctly so the operator does not look for a credential or a
 			// model problem in the upstream error.

@@ -728,3 +728,24 @@ func TestRelaysCachesIdentityAndKeepsOrder(t *testing.T) {
 		t.Fatalf("second call = %+v, want the cached identity of %+v", second, first)
 	}
 }
+
+// Quota is enforced per public IP, so callers must key their accounting on the
+// discovered egress rather than the relay's port: a rekey keeps the port and
+// changes the IP.
+func TestEgressForTracksTheObservedIdentity(t *testing.T) {
+	cfg := testConfig(2)
+	m := New(Options{Config: cfg, Runner: &fakeRunner{}, Now: time.Now, sleep: noSleep})
+	m.mu.Lock()
+	m.relayLocked(2).egress = "2001:db8::2"
+	m.mu.Unlock()
+
+	if got := m.EgressFor(cfg.ProxyURL(2)); got != "2001:db8::2" {
+		t.Fatalf("EgressFor(relay 2) = %q, want the discovered egress", got)
+	}
+	if got := m.EgressFor(cfg.ProxyURL(1)); got != "" {
+		t.Fatalf("EgressFor(relay 1) = %q, want empty before discovery", got)
+	}
+	if got := m.EgressFor("socks5h://127.0.0.1:1"); got != "" {
+		t.Fatalf("EgressFor(unknown) = %q, want empty", got)
+	}
+}

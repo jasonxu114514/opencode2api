@@ -25,6 +25,18 @@ var errFreeTierIPBlocked = errors.New("free tier blocked the egress IP")
 // two ways out.
 const freeTierBlockedMessage = "OpenCode is blocking free-model traffic from the IP this gateway leaves from, so retrying now cannot succeed. Route the request through another exit or wait for the block to expire."
 
+// errFreeQuotaDrained reports that every exit this request could use has
+// already refused this model today, so walking the rest of the cursor would
+// only repeat the refusal from more IPs — the pattern that makes the whole
+// pool look abusive. The refusal is per egress IP and per model, so another
+// model through the same exit is still fine.
+var errFreeQuotaDrained = errors.New("every anonymous exit is drained for this model")
+
+// freeQuotaDrainedMessage is what a client receives when every exit has already
+// refused the requested model. Retrying the same model now cannot succeed;
+// asking for another free model, or waiting for the daily reset, can.
+const freeQuotaDrainedMessage = "Every free-model exit has already used up this model's allowance, so retrying now cannot succeed. Use a different free model, add exits, or wait for the daily reset."
+
 // errAnonymousLanePaused reports that the anonymous lane's circuit breaker has
 // paused the whole lane. Unlike an upstream rejection, another exit or a retry
 // cannot succeed while the lane is paused; the caller should use an

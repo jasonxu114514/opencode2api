@@ -30,6 +30,14 @@ const (
 	// midnightSkew bounds how close a Retry-After must land to the next UTC
 	// midnight to count as a daily-quota refusal.
 	midnightSkew = 5 * time.Minute
+	// drainTTL bounds how long a free-limit refusal benches one (egress,
+	// model) pair. The real refusal can last until the daily reset, but a
+	// guessed day-long bench would strand an exit that recovers, so the entry
+	// expires and the exit is probed again.
+	//
+	// shortcut: a fixed bench instead of the true reset time, because the
+	// refusal carries no usable Retry-After.
+	drainTTL = time.Hour
 )
 
 // Options configures the estimate. AssumedDailyLimit is the per-egress
@@ -37,10 +45,13 @@ const (
 type Options struct{ AssumedDailyLimit int }
 
 // Event is one finished upstream attempt for a free model. Body is only read
-// for a 429 and must already be restored by the caller.
+// for a 429 and must already be restored by the caller. Egress must be the
+// observed public IP when known: the allowance is enforced per egress IP, and
+// a proxy URL hides a rekey behind the same key.
 type Event struct {
 	Time           time.Time
 	Egress         string
+	Model          string
 	Status         int
 	Body           []byte
 	RetryAfter     time.Duration
@@ -84,6 +95,7 @@ type Tracker struct {
 	opts     Options
 	path     string
 	scopes   map[string]*scopeState
+	drained  map[string]time.Time
 	now      func() time.Time
 	lastSave time.Time
 }
@@ -92,10 +104,11 @@ type Tracker struct {
 // only holds an estimate, so it is never fatal.
 func Open(path string, opts Options) *Tracker {
 	t := &Tracker{
-		opts:   opts,
-		path:   strings.TrimSpace(path),
-		scopes: make(map[string]*scopeState),
-		now:    time.Now,
+		opts:    opts,
+		path:    strings.TrimSpace(path),
+		scopes:  make(map[string]*scopeState),
+		drained: make(map[string]time.Time),
+		now:     time.Now,
 	}
 	t.load()
 	return t
@@ -153,18 +166,27 @@ func (t *Tracker) Record(ev Event) {
 	case isSuccess(ev.Status):
 		scope.Used++
 		scope.Exhausted = false
-	case isDailyLimit(ev.Status, ev.Body, ev.RetryAfter, when):
-		// A refusal whose Retry-After lands on the next UTC midnight marks a
-		// daily allowance boundary, so the accepted count at that moment is the
-		// egress's floor. The assumed default must not gate this: real
-		// allowances vary and are often below it. The floor only ever rises, so
-		// a refusal that arrives earlier than a previously learned floor still
-		// marks the day exhausted without corrupting the estimate.
+		delete(t.drained, drainKey(egress, ev.Model))
+	case IsFreeLimit(ev.Status, ev.Body):
+		// The refusal is observed, so the scope is exhausted even when the
+		// response carries no midnight hint. That hint only proves a daily
+		// boundary, which is what a learned floor needs; exhaustion is a fact.
 		if scope.Used > 0 {
+			scope.Exhausted = true
+		}
+		if model := strings.TrimSpace(ev.Model); model != "" {
+			t.drained[drainKey(egress, model)] = when.Add(drainTTL)
+		}
+		if scope.Used > 0 && isDailyLimit(ev.Status, ev.Body, ev.RetryAfter, when) {
+			// A refusal whose Retry-After lands on the next UTC midnight marks a
+			// daily allowance boundary, so the accepted count at that moment is
+			// the egress's floor. The assumed default must not gate this: real
+			// allowances vary and are often below it. The floor only ever rises,
+			// so a refusal that arrives earlier than a previously learned floor
+			// still marks the day exhausted without corrupting the estimate.
 			if scope.Used > scope.Limit {
 				scope.Limit = scope.Used
 			}
-			scope.Exhausted = true
 		}
 	}
 
@@ -176,6 +198,33 @@ func (t *Tracker) Record(ev Event) {
 	if due {
 		t.save()
 	}
+}
+
+// Drained reports whether the egress refused model so recently that another
+// attempt through it would only repeat the refusal. The refusal is per egress
+// IP and per model: the same exit that refuses one model still serves another,
+// so it must not bench the whole relay. Entries expire, so an exit that
+// recovers is probed again rather than benched for the day.
+func (t *Tracker) Drained(egress, model string) bool {
+	if t == nil || strings.TrimSpace(model) == "" {
+		return false
+	}
+	key := drainKey(egress, model)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	until, ok := t.drained[key]
+	if !ok {
+		return false
+	}
+	if t.now().After(until) {
+		delete(t.drained, key)
+		return false
+	}
+	return true
+}
+
+func drainKey(egress, model string) string {
+	return egress + "\x00" + strings.TrimSpace(model)
 }
 
 // Snapshot renders the current UTC day. Only egresses with accepted requests

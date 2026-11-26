@@ -440,6 +440,24 @@ const defaultMaxAnonymousExits = 8
 
 // maxAnonymousExits returns the configured cap, or the built-in default when
 // the operator left the setting unset.
+// exitDrained reports whether this exit has recently refused model. Quota is
+// enforced per egress IP and per model, and upstream remembers the IP, so the
+// lookup goes through the WARP manager's observed identity rather than the
+// relay's port.
+func (g *Gateway) exitDrained(proxy *proxyTransport, model string) bool {
+	if g == nil || g.freeQuota == nil || proxy == nil || g.warpDocker == nil {
+		return false
+	}
+	// Before the WARP manager has discovered the exit's identity, the tracker
+	// key is the proxy label; once it has, it is the IP. Match whichever one
+	// the record path is currently using.
+	egress := config.RedactURL(proxy.name)
+	if ip := g.warpDocker.EgressFor(proxy.name); ip != "" {
+		egress = ip
+	}
+	return g.freeQuota.Drained(egress, model)
+}
+
 func (g *Gateway) maxAnonymousExits() int {
 	if g != nil && g.cfg.Performance.MaxAnonymousExits > 0 {
 		return g.cfg.Performance.MaxAnonymousExits
@@ -484,6 +502,7 @@ func (g *Gateway) doAnonymousUpstream(ctx context.Context, route models.Route, b
 	// then reports errDeterministicClientRejection so the caller keeps this
 	// 4xx instead of replacing it with a later tier's answer.
 	halted := false
+	pinned := false
 	cursor := g.anonymous.CursorForOffset(ids.Session, attemptOffset)
 	limit := min(g.anonymous.Len(), g.maxAnonymousExits())
 	if g.anonymous.HasPool() && g.cfg.Retry.MaxAttempts > limit {
@@ -500,8 +519,10 @@ func (g *Gateway) doAnonymousUpstream(ctx context.Context, route models.Route, b
 		}
 		cursor = g.anonymous.CursorForProxy(proxy)
 		limit = 1
+		pinned = true
 	}
 	proxies := 0
+	skippedDrained := 0
 	attempts := 0
 	rawBody := bodies[config.TierZen]
 	if len(rawBody) == 0 {
@@ -542,6 +563,14 @@ func (g *Gateway) doAnonymousUpstream(ctx context.Context, route models.Route, b
 			// or answer with the block itself.
 			blocked = g.anonymous.blockedExits(time.Now())
 			break
+		}
+		// A pinned diagnostic asks for this relay's answer, so it must not be
+		// skipped even when that relay is known to be drained.
+		if !pinned && g.exitDrained(node.proxy, route.ID) {
+			// This IP already refused this model. Walking it again repeats the
+			// refusal and turns one identity into a burst across many exits.
+			skippedDrained++
+			continue
 		}
 		proxies++
 		var nodeResp *http.Response
@@ -672,6 +701,11 @@ func (g *Gateway) doAnonymousUpstream(ctx context.Context, route models.Route, b
 	}
 	if blocked {
 		return nil, errFreeTierIPBlocked, attempts
+	}
+	if lastErr == nil && skippedDrained > 0 {
+		// Every exit the cursor reached had already refused this model, so no
+		// attempt was made. Report the reason instead of a generic proxy error.
+		return nil, errFreeQuotaDrained, attempts
 	}
 	if lastErr == nil {
 		lastErr = errors.New("no healthy anonymous proxies available")
@@ -1309,22 +1343,29 @@ func (g *Gateway) recordUpstreamAttempt(ctx context.Context, route models.Route,
 		meta.Legs = append(meta.Legs, leg)
 	}
 	if g.freeQuota != nil && g.catalog.IsFreeModel(route.ID) {
-		// The free quota is scoped to the egress block, so the tracker keys on
-		// the same label the request log uses: a proxy URL, "direct", or the
-		// rotated WARP exit's block.
+		// The allowance is enforced per egress IP, so the tracker keys on the
+		// observed public address rather than the proxy URL: a rekeyed relay
+		// appears as a new IP with its own allowance, and a recycled IP keeps
+		// the usage it already accumulated. The request log still uses the
+		// proxy label.
 		egress := "direct"
 		if proxy != nil {
 			egress = config.RedactURL(proxy.name)
+			if g.warpDocker != nil {
+				if ip := g.warpDocker.EgressFor(proxy.name); ip != "" {
+					egress = ip
+				}
+			}
 		}
-		event := freequota.Event{Time: time.Now().UTC(), Egress: egress, Status: status, TransportError: err != nil}
+		event := freequota.Event{Time: time.Now().UTC(), Egress: egress, Model: route.ID, Status: status, TransportError: err != nil}
 		if resp != nil && status == http.StatusTooManyRequests {
 			event.Body = peekResponseBody(resp)
 			event.RetryAfter = parseRetryAfter(resp.Header.Get("Retry-After"))
 		}
 		if !isWarpProbe(ctx) {
 			g.freeQuota.Record(event)
-			if g.warpDocker != nil {
-				g.warpDocker.Observe(event.Egress, status, freequota.IsFreeLimit(status, event.Body))
+			if g.warpDocker != nil && proxy != nil {
+				g.warpDocker.Observe(config.RedactURL(proxy.name), status, freequota.IsFreeLimit(status, event.Body))
 			}
 		}
 	}
