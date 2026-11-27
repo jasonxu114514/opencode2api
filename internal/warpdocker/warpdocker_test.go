@@ -148,7 +148,7 @@ func TestSingle429WaitsThenClearsOnProbe200(t *testing.T) {
 	now := time.Unix(1000, 0)
 	clock := func() time.Time { return now }
 	var probes int
-	probe := func(context.Context, string) (int, bool, error) {
+	probe := func(context.Context, string, string) (int, bool, error) {
 		probes++
 		return 200, false, nil
 	}
@@ -182,7 +182,7 @@ func TestGenuine429RotatesOnce(t *testing.T) {
 	now := time.Unix(1000, 0)
 	clock := func() time.Time { return now }
 	var probes int
-	probe := func(context.Context, string) (int, bool, error) {
+	probe := func(context.Context, string, string) (int, bool, error) {
 		probes++
 		if probes == 1 {
 			return 429, true, nil
@@ -211,7 +211,7 @@ func TestNonQuotaNeverRotates(t *testing.T) {
 	now := time.Unix(1000, 0)
 	clock := func() time.Time { return now }
 	var probes int
-	probe := func(context.Context, string) (int, bool, error) {
+	probe := func(context.Context, string, string) (int, bool, error) {
 		probes++
 		return 500, false, nil
 	}
@@ -265,7 +265,7 @@ func TestNearLimitProbesOncePerMargin(t *testing.T) {
 	used := 89
 	usage := func(string) Usage { return Usage{Used: used, Limit: 100} }
 	var probes int
-	probe := func(context.Context, string) (int, bool, error) {
+	probe := func(context.Context, string, string) (int, bool, error) {
 		probes++
 		return 200, false, nil
 	}
@@ -340,7 +340,7 @@ func TestObserve2xxBeforeDeadlineClears(t *testing.T) {
 	now := time.Unix(1000, 0)
 	clock := func() time.Time { return now }
 	var probes int
-	probe := func(context.Context, string) (int, bool, error) {
+	probe := func(context.Context, string, string) (int, bool, error) {
 		probes++
 		return 200, false, nil
 	}
@@ -367,7 +367,7 @@ func TestSuccessDuringProbeAbortsRotation(t *testing.T) {
 	now := time.Unix(1000, 0)
 	clock := func() time.Time { return now }
 	var m *Manager
-	probe := func(_ context.Context, proxy string) (int, bool, error) {
+	probe := func(_ context.Context, proxy, _ string) (int, bool, error) {
 		m.Observe(proxy, 200, false)
 		return 429, true, nil
 	}
@@ -396,7 +396,7 @@ func TestRepeat429KeepsConfirmClock(t *testing.T) {
 	now := time.Unix(1000, 0)
 	clock := func() time.Time { return now }
 	var probes int
-	probe := func(context.Context, string) (int, bool, error) {
+	probe := func(context.Context, string, string) (int, bool, error) {
 		probes++
 		return 200, false, nil
 	}
@@ -416,7 +416,9 @@ func TestRepeat429KeepsConfirmClock(t *testing.T) {
 func TestPostRekey429ExhaustsAttempts(t *testing.T) {
 	fr := &fakeRunner{}
 	var n int
-	m := newTestManager(testConfig(1), fr, func(context.Context, string) (int, bool, error) {
+	var probedEgress []string
+	m := newTestManager(testConfig(1), fr, func(_ context.Context, _, egress string) (int, bool, error) {
+		probedEgress = append(probedEgress, egress)
 		return 429, true, nil
 	}, nil, time.Now)
 	m.egress = func(context.Context, string) (string, error) {
@@ -433,6 +435,9 @@ func TestPostRekey429ExhaustsAttempts(t *testing.T) {
 	}
 	if calls := fr.matching("restart"); len(calls) != 3 {
 		t.Fatalf("restart calls = %d, want 3", len(calls))
+	}
+	if fmt.Sprint(probedEgress) != "[2001:db8::1 2001:db8::2 2001:db8::3]" {
+		t.Fatalf("probe egresses = %v, want each observed candidate", probedEgress)
 	}
 	m.mu.Lock()
 	strikes := m.relays[1].strikes
@@ -466,7 +471,7 @@ func TestSharedEgressSecondNotCommitted(t *testing.T) {
 
 func TestNearLimit429Rotates(t *testing.T) {
 	var probes int
-	probe := func(context.Context, string) (int, bool, error) {
+	probe := func(context.Context, string, string) (int, bool, error) {
 		probes++
 		if probes == 1 {
 			return 429, true, nil
@@ -490,7 +495,7 @@ func TestNearLimitErrorKeepsWatermark(t *testing.T) {
 	now := time.Unix(1000, 0)
 	clock := func() time.Time { return now }
 	var probes int
-	probe := func(context.Context, string) (int, bool, error) {
+	probe := func(context.Context, string, string) (int, bool, error) {
 		probes++
 		return 0, false, errors.New("probe transport error")
 	}
@@ -518,7 +523,7 @@ func TestNearLimitErrorKeepsWatermark(t *testing.T) {
 // a guess.
 func TestNearLimitSkipsWithoutLearnedFloor(t *testing.T) {
 	var probes int
-	probe := func(context.Context, string) (int, bool, error) {
+	probe := func(context.Context, string, string) (int, bool, error) {
 		probes++
 		return 429, true, nil
 	}
@@ -539,7 +544,7 @@ func TestNearLimitSkipsWithoutLearnedFloor(t *testing.T) {
 // near-limit trigger must not spend another request on it.
 func TestNearLimitSkipsWhenExhausted(t *testing.T) {
 	var probes int
-	probe := func(context.Context, string) (int, bool, error) {
+	probe := func(context.Context, string, string) (int, bool, error) {
 		probes++
 		return 429, true, nil
 	}
@@ -645,7 +650,7 @@ func TestNearLimitDailyDropResetsWatermark(t *testing.T) {
 	used := 95
 	usage := func(string) Usage { return Usage{Used: used, Limit: 100} }
 	var probes int
-	probe := func(context.Context, string) (int, bool, error) {
+	probe := func(context.Context, string, string) (int, bool, error) {
 		probes++
 		return 200, false, nil
 	}

@@ -38,6 +38,19 @@ func relaySuspect(manager *warpdocker.Manager) bool {
 	return len(statuses) == 1 && statuses[0].Suspect
 }
 
+func TestWarpProbeModelUsesCandidateEgress(t *testing.T) {
+	tracker := freequota.Open("", freequota.Options{})
+	tracker.Record(freequota.Event{Egress: "old-egress", Model: "old-drained-model", Status: http.StatusTooManyRequests, Body: freeLimitBody})
+	tracker.Record(freequota.Event{Egress: "candidate-egress", Model: "candidate-drained-model", Status: http.StatusTooManyRequests, Body: freeLimitBody})
+
+	if got := probeModelForEgress(nil, tracker, "old-egress"); got != "old-drained-model" {
+		t.Fatalf("probe model for old egress = %q, want %q", got, "old-drained-model")
+	}
+	if got := probeModelForEgress(nil, tracker, "candidate-egress"); got != "candidate-drained-model" {
+		t.Fatalf("probe model for candidate egress = %q, want %q (not old egress model)", got, "candidate-drained-model")
+	}
+}
+
 // A probe-marked request must be invisible to both freequota and the relay
 // bookkeeping, or the probe's own 429 would confirm itself.
 func TestWarpProbeRequestIsNotRecorded(t *testing.T) {

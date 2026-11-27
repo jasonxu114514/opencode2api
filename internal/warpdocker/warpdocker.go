@@ -31,10 +31,11 @@ type Runner interface {
 	Run(ctx context.Context, args ...string) error
 }
 
-// ProbeFunc performs a real free-model request through proxyURL (socks5h) and
-// reports the upstream HTTP status and whether the body was a genuine quota
-// refusal ("Free usage limit reached" / FreeUsageLimitError).
-type ProbeFunc func(ctx context.Context, proxyURL string) (status int, quota bool, err error)
+// ProbeFunc performs a real free-model request through proxyURL (socks5h),
+// using egress when the caller has just observed a candidate, and reports the
+// upstream HTTP status and whether the body was a genuine quota refusal
+// ("Free usage limit reached" / FreeUsageLimitError).
+type ProbeFunc func(ctx context.Context, proxyURL, egress string) (status int, quota bool, err error)
 
 // Usage is the tracked free-model usage for one relay's proxy URL.
 type Usage struct {
@@ -241,7 +242,7 @@ func (m *Manager) processSuspect(ctx context.Context, i int, now time.Time) bool
 		return false
 	}
 
-	status, quota, err := probe(ctx, proxy)
+	status, quota, err := probe(ctx, proxy, "")
 
 	m.mu.Lock()
 	if r.epoch != epoch {
@@ -306,7 +307,7 @@ func (m *Manager) processNearLimit(ctx context.Context, i int) {
 	if m.stateOf(ctx, i) != "running" {
 		return
 	}
-	status, quota, err := m.probe(ctx, proxy)
+	status, quota, err := m.probe(ctx, proxy, "")
 	m.mu.Lock()
 	if err != nil {
 		r.probeBackoff = nextBackoff(r.probeBackoff)
@@ -620,7 +621,7 @@ func (m *Manager) rotate(ctx context.Context, i int, expect uint64) error {
 			continue
 		}
 		if m.probe != nil {
-			status, quota, perr := m.probe(ctx, proxy)
+			status, quota, perr := m.probe(ctx, proxy, egress)
 			if perr == nil && quota && status == http.StatusTooManyRequests {
 				lastErr = errors.New("rekeyed egress already exhausted")
 				previous = egress

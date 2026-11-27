@@ -350,7 +350,7 @@ func usageForScope(scopes []freequota.Scope, key string) (warpdocker.Usage, bool
 // its status and whether it was a genuine free-limit refusal. It is the
 // warpdocker confirmation probe; it never counts as usage and never feeds the
 // relay's suspect state (see WithWarpProbe).
-func (m *RuntimeController) warpProbe(ctx context.Context, proxyURL string) (int, bool, error) {
+func (m *RuntimeController) warpProbe(ctx context.Context, proxyURL, candidateEgress string) (int, bool, error) {
 	// A probe runs on the manager's maintenance tick: bound it so one stuck
 	// upstream cannot stall every other relay's rotation.
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
@@ -380,25 +380,11 @@ func (m *RuntimeController) warpProbe(ctx context.Context, proxyURL string) (int
 	if index < 0 {
 		return 0, false, fmt.Errorf("warp relay %q is not in the runtime proxy list", proxyURL)
 	}
-	model := ""
-	if runtime.gateway.freeQuota != nil && runtime.gateway.warpDocker != nil {
-		// Probe the model this relay is actually benched for: the first free
-		// model in catalog order may not be the refused one, and confirming the
-		// wrong model would leave the real bench in place.
-		if egress := runtime.gateway.warpDocker.EgressFor(proxyURL); egress != "" {
-			if drained := runtime.gateway.freeQuota.DrainedModels(egress); len(drained) > 0 {
-				model = drained[0]
-			}
-		}
+	egress := candidateEgress
+	if egress == "" && runtime.gateway.warpDocker != nil {
+		egress = runtime.gateway.warpDocker.EgressFor(proxyURL)
 	}
-	if model == "" {
-		for _, candidate := range runtime.gateway.catalog.List() {
-			if runtime.gateway.catalog.IsFreeModel(candidate) {
-				model = candidate
-				break
-			}
-		}
-	}
+	model := probeModelForEgress(runtime.gateway.catalog, runtime.gateway.freeQuota, egress)
 	if model == "" {
 		return 0, false, errors.New("no free model is available to probe")
 	}
@@ -428,6 +414,22 @@ func (m *RuntimeController) warpProbe(ctx context.Context, proxyURL string) (int
 	recorder := &warpProbeRecorder{header: make(http.Header)}
 	runtime.handler.ServeHTTP(recorder, request)
 	return recorder.status, freequota.IsFreeLimit(recorder.status, recorder.body.Bytes()), nil
+}
+
+func probeModelForEgress(catalog *modelcatalog.ModelCatalog, tracker *freequota.Tracker, egress string) string {
+	if tracker != nil && egress != "" {
+		if drained := tracker.DrainedModels(egress); len(drained) > 0 {
+			return drained[0]
+		}
+	}
+	if catalog != nil {
+		for _, candidate := range catalog.List() {
+			if catalog.IsFreeModel(candidate) {
+				return candidate
+			}
+		}
+	}
+	return ""
 }
 
 // warpProbeRecorder captures the gateway's answer to a probe instead of
