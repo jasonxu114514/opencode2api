@@ -207,10 +207,19 @@ func (g *Gateway) oauthProxy(ctx context.Context, connection *oauth.Connection, 
 	if pinned != nil {
 		return pinned, nil
 	}
+	proxies := make([]*proxyTransport, 0, len(g.transports.items))
+	for _, proxy := range g.transports.items {
+		if proxy != nil && !proxy.keysOnly {
+			proxies = append(proxies, proxy)
+		}
+	}
+	if len(proxies) == 0 {
+		return nil, errProxyUnavailable
+	}
 	digest := sha256.Sum256([]byte(oauthAccountID(connection) + "\x00" + affinity))
-	start := int(binary.LittleEndian.Uint64(digest[:8]) % uint64(len(g.transports.items)))
-	for step := range len(g.transports.items) {
-		proxy := g.transports.items[(start+offset+step)%len(g.transports.items)]
+	start := int(binary.LittleEndian.Uint64(digest[:8]) % uint64(len(proxies)))
+	for step := range len(proxies) {
+		proxy := proxies[(start+offset+step)%len(proxies)]
 		if proxy != nil && proxy.healthy.Load() {
 			return proxy, nil
 		}

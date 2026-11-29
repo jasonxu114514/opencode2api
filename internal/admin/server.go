@@ -160,6 +160,7 @@ type ConfigView struct {
 	ZenKeys       []SecretView             `json:"zen_keys"`
 	GoKeys        []SecretView             `json:"go_keys"`
 	Anonymous     bool                     `json:"anonymous"`
+	KeysDirect    bool                     `json:"keys_direct"`
 	Warp          config.WarpConfig        `json:"warp"`
 	Proxies       []SecretView             `json:"proxies"`
 	ProxyFile     string                   `json:"proxyfile"`
@@ -209,6 +210,7 @@ type ConfigUpdate struct {
 	ZenKeys       []SecretInput            `json:"zen_keys"`
 	GoKeys        []SecretInput            `json:"go_keys"`
 	Anonymous     bool                     `json:"anonymous"`
+	KeysDirect    *bool                    `json:"keys_direct,omitempty"`
 	Warp          config.WarpConfig        `json:"warp"`
 	Proxies       []SecretInput            `json:"proxies"`
 	ProxyFile     string                   `json:"proxyfile"`
@@ -277,6 +279,7 @@ func (a *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		ZenOAuth:          current.ZenOAuth,
 		Listen:            update.Listen, ServerKeys: serverKeys, ZenKeys: zenKeys, GoKeys: goKeys, Anonymous: update.Anonymous, Warp: update.Warp, Proxies: proxies, ProxyFile: update.ProxyFile,
 		ProxyBindings: proxyBindings,
+		KeysDirect:    current.KeysDirect,
 		Upstream:      update.Upstream, Retry: update.Retry, Models: update.Models, Performance: update.Performance, Logging: update.Logging, Prefer: update.Prefer,
 		Reasoning: reasoning,
 		WebUI:     config.WebUIConfig{Enabled: update.WebUI.Enabled, Listen: update.WebUI.Listen, Username: current.WebUI.Username, PasswordHash: current.WebUI.PasswordHash, SessionTTLMinutes: update.WebUI.SessionTTLMinutes},
@@ -289,6 +292,10 @@ func (a *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		candidate.ZenOAuth = latest.ZenOAuth
 		candidate.ServerKeyMetadata = latest.ServerKeyMetadata
 		candidate.Rotation = latest.Rotation
+		candidate.KeysDirect = latest.KeysDirect
+		if update.KeysDirect != nil {
+			candidate.KeysDirect = *update.KeysDirect
+		}
 		candidate.WebUI.Username = latest.WebUI.Username
 		candidate.WebUI.PasswordHash = latest.WebUI.PasswordHash
 		if update.Reasoning == nil {
@@ -459,7 +466,7 @@ func (a *Server) configView() ConfigView {
 	upstream.Anonymous = config.RedactURL(upstream.Anonymous)
 	return ConfigView{
 		Listen: cfg.Listen, ServerKeys: maskSecrets(cfg.ServerKeys, false), ZenKeys: maskSecrets(cfg.ZenKeys, false), GoKeys: maskSecrets(cfg.GoKeys, false), Anonymous: cfg.Anonymous, Warp: cfg.Warp,
-		Proxies: maskSecrets(cfg.Proxies, true), ProxyFile: cfg.ProxyFile, ProxyBindings: proxyBindings, Upstream: upstream, Retry: cfg.Retry, Models: cfg.Models,
+		Proxies: maskSecrets(cfg.Proxies, true), ProxyFile: cfg.ProxyFile, ProxyBindings: proxyBindings, KeysDirect: cfg.KeysDirect, Upstream: upstream, Retry: cfg.Retry, Models: cfg.Models,
 		Performance: cfg.Performance, Logging: cfg.Logging, Prefer: cfg.Prefer, Reasoning: cfg.Reasoning,
 		WebUI:     WebUIView{Enabled: cfg.WebUI.Enabled, Listen: cfg.WebUI.Listen, Username: cfg.WebUI.Username, SessionTTLMinutes: cfg.WebUI.SessionTTLMinutes},
 		Effective: EffectiveView{Listen: effective.API, WebUIListen: effective.WebUI, WebUIEnabled: effective.WebUIEnabled},

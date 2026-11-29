@@ -78,6 +78,7 @@ Common management defaults:
 | `logging.ring_size` | `2000`; range 100–50,000. |
 | `logging.dump_request_bodies` | `false`; also requires debug logging, capped at 64 KiB per prepared body. |
 | `models.active_probes` | `false`; real traffic supplies default availability observations. |
+| `keys_direct` | `false`; pins unbound manual Zen/Go keys to dual-stack direct egress; explicit bindings win. Anonymous/OAuth routing is unchanged. |
 
 ## Go OAuth and Zen PAYG OAuth
 

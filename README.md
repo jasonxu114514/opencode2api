@@ -190,6 +190,8 @@ OAuth routes follow separate rules: the selected OAuth tier owns the request, us
 
 Mark a provider-managed rotating endpoint with `pool+https://proxy.example:8443` or `https://proxy.example:8443#pool`. Each attempt then opens a fresh connection without keep-alive/HTTP/2 reuse; these entries do not use static-node cooldown or health eviction. The provider must actually rotate its exits. Static proxies retain connection reuse, health tracking, and key bindings. `proxy_bindings` can pin a key fingerprint to a configured proxy.
 
+`keys_direct: true` pins unbound manual Zen/Go keys to dual-stack `direct`, including model discovery and active probes, without failover to proxies or WARP. Explicit `proxy_bindings` take priority, including `direct4`/`direct6` bindings. The default is `false`. If needed, a key-only direct transport is created at runtime without changing `proxies` or copying `proxyfile` entries into the saved file. This injected route is never added to anonymous or automatic OAuth routing; explicitly configured direct routes remain available to them. OAuth connections retain their own routing policy. This setting does not disable anonymous-first routing for free models; disable `anonymous` separately if all inference must use keys.
+
 To choose a direct address family per upstream key, first include the routes in `proxies` or `proxyfile`, then bind the key fingerprints:
 
 ```json

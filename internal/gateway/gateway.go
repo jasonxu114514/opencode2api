@@ -117,16 +117,35 @@ func New(cfg config.Config, logger *slog.Logger, monitor *telemetry.Metrics, war
 	if err != nil {
 		return nil, err
 	}
-	transports, err := transportPool(cfg.RuntimeProxies(), cfg.Performance, cfg.Performance.AttemptTimeout(time.Duration(cfg.Retry.TimeoutSeconds)*time.Second))
+	proxyNames := append([]string(nil), cfg.RuntimeProxies()...)
+	injectedDirect := false
+	hasManualKeys := cfg.ZenOAuth == nil && len(cfg.ZenKeys) > 0 || cfg.GoOAuth == nil && len(cfg.GoKeys) > 0
+	if cfg.KeysDirect && hasManualKeys {
+		hasDirect := false
+		for _, name := range proxyNames {
+			if name == "direct" {
+				hasDirect = true
+				break
+			}
+		}
+		if !hasDirect {
+			proxyNames = append(proxyNames, "direct")
+			injectedDirect = true
+		}
+	}
+	transports, err := transportPool(proxyNames, cfg.Performance, cfg.Performance.AttemptTimeout(time.Duration(cfg.Retry.TimeoutSeconds)*time.Second))
 	if err != nil {
 		return nil, err
+	}
+	if injectedDirect {
+		transports.items[len(transports.items)-1].keysOnly = true
 	}
 	cooldown := time.Duration(cfg.Performance.FailureCooldownSeconds) * time.Second
 	zenKeys := cfg.ZenKeys
 	if cfg.ZenOAuth != nil {
 		zenKeys = nil
 	}
-	zenNodes, err := nodePool(zenKeys, transports, cooldown, cfg.ProxyBindings)
+	zenNodes, err := nodePool(zenKeys, transports, cooldown, cfg.ProxyBindings, cfg.KeysDirect)
 	if err != nil {
 		return nil, fmt.Errorf("zen node pool: %w", err)
 	}
@@ -134,7 +153,7 @@ func New(cfg config.Config, logger *slog.Logger, monitor *telemetry.Metrics, war
 	if cfg.GoOAuth != nil {
 		goKeys = nil
 	}
-	goNodes, err := nodePool(goKeys, transports, cooldown, cfg.ProxyBindings)
+	goNodes, err := nodePool(goKeys, transports, cooldown, cfg.ProxyBindings, cfg.KeysDirect)
 	if err != nil {
 		return nil, fmt.Errorf("go node pool: %w", err)
 	}

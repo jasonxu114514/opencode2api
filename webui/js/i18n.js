@@ -268,6 +268,7 @@ const DICTIONARY = {
         "Sensitive values are masked by default; a cleared value only takes effect after saving.",
       "config.secrets.reveal": "Reveal after re-verification",
       "config.secrets.anonymous": "Enable the Zen anonymous channel",
+      "config.secrets.keysDirect": "Pin manual upstream keys to direct egress (explicit proxy bindings take priority)",
       "config.secrets.anonymousWarning": "Anonymous access is disabled by default and may be heavily blocked upstream. Prefer a Zen API key. Enabling anonymous access does not guarantee availability or automatically change your current settings.",
       "config.secrets.add": "One key per line",
       "config.proxy.title": "Proxy nodes",
@@ -945,6 +946,7 @@ const DICTIONARY = {
         "Giá trị nhạy cảm mặc định chỉ hiện dạng che; chỉ lưu sau khi gỡ bỏ mới có hiệu lực.",
       "config.secrets.reveal": "Xem sau khi xác minh lại",
       "config.secrets.anonymous": "Bật kênh ẩn danh Zen",
+      "config.secrets.keysDirect": "Ghim khóa thượng nguồn thủ công vào kết nối trực tiếp (ưu tiên liên kết proxy rõ ràng)",
       "config.secrets.add": "Mỗi dòng thêm một key",
       "config.proxy.title": "Nút Proxy",
       "config.proxy.caption":
@@ -1533,6 +1535,7 @@ const DICTIONARY = {
         "I valori sensibili sono mascherati per impostazione predefinita; un valore svuotato ha effetto solo dopo il salvataggio.",
       "config.secrets.reveal": "Mostra dopo nuova verifica",
       "config.secrets.anonymous": "Abilita il canale anonimo Zen",
+      "config.secrets.keysDirect": "Vincola le chiavi upstream manuali alla connessione diretta (i vincoli proxy espliciti hanno priorità)",
       "config.secrets.add": "Una chiave per riga",
       "config.proxy.title": "Nodi proxy",
       "config.proxy.caption":

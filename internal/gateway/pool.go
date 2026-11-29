@@ -33,6 +33,7 @@ type proxyTransport struct {
 	index        int
 	name         string
 	pool         bool
+	keysOnly     bool
 	client       *http.Client
 	bun          *http.Client
 	healthy      atomic.Bool
@@ -116,6 +117,9 @@ func anonymousPool(enabled bool, transports *proxyTransports, cooldown time.Dura
 	}
 	pool.nodes = make([]*anonymousNode, 0, len(transports.items))
 	for _, proxy := range transports.items {
+		if proxy.keysOnly {
+			continue
+		}
 		if proxy.pool {
 			pool.hasPool = true
 		}
@@ -684,7 +688,7 @@ type upstreamNodes struct {
 // configured, bound keys are permanently pinned to their specified proxy and
 // fail closed if that proxy fails. Unbound keys are distributed in round-robin
 // order and can fail over to other proxies.
-func nodePool(keys []string, transports *proxyTransports, cooldown time.Duration, bindings map[string]string) (*upstreamNodes, error) {
+func nodePool(keys []string, transports *proxyTransports, cooldown time.Duration, bindings map[string]string, keysDirect bool) (*upstreamNodes, error) {
 	if transports == nil || len(transports.items) == 0 {
 		return nil, fmt.Errorf("at least one proxy transport is required")
 	}
@@ -709,6 +713,9 @@ func nodePool(keys []string, transports *proxyTransports, cooldown time.Duration
 		targetProxy, hasBinding := bindings[fp]
 		if !hasBinding {
 			targetProxy, hasBinding = bindings[key]
+		}
+		if !hasBinding && keysDirect {
+			targetProxy, hasBinding = "direct", true
 		}
 
 		var proxyIndex int

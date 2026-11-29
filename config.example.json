@@ -5,6 +5,7 @@
   "go_keys": [],
   // Anonymous traffic may be heavily blocked upstream. Prefer a Zen API Key.
   "anonymous": false,
+  "keys_direct": false,
   "warp": {
     "enabled": false,
     "pool_size": 2,

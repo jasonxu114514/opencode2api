@@ -37,6 +37,7 @@ type Config struct {
 	GoOAuth           *oauth.Connection            `json:"go_oauth,omitempty"`
 	ZenOAuth          *oauth.Connection            `json:"zen_oauth,omitempty"`
 	Anonymous         bool                         `json:"anonymous"`
+	KeysDirect        bool                         `json:"keys_direct"`
 	Warp              WarpConfig                   `json:"warp"`
 	Proxies           []string                     `json:"proxies"`
 	ProxyFile         string                       `json:"proxyfile"`

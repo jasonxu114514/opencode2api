@@ -70,6 +70,12 @@ type healthWarp struct {
 func (g *Gateway) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	_, models := g.availableModels()
 	proxyTotal, proxyHealthy := g.transports.healthCounts()
+	sharedHealthy := proxyHealthy
+	for _, proxy := range g.transports.items {
+		if proxy.keysOnly && proxy.healthy.Load() {
+			sharedHealthy--
+		}
+	}
 	zenKeys, goKeys := g.zenNodes.Len(), g.goNodes.Len()
 	if g.cfg.ZenOAuth != nil {
 		zenKeys = 1
@@ -130,6 +136,11 @@ func (g *Gateway) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	// Proxies carry Go-tier traffic whenever Go keys exist, and every lane
 	// while WARP is off; free-model traffic alone does not need them.
 	proxyBlocking := proxyHealthy == 0 && (g.warp == nil || goKeys > 0 || g.cfg.ZenOAuth != nil)
+	sharedRequired := g.cfg.GoOAuth != nil || g.cfg.ZenOAuth != nil || g.cfg.Anonymous && g.warp == nil
+	if sharedRequired && sharedHealthy == 0 {
+		proxyBlocking = true
+		issues = append(issues, "no_healthy_shared_proxies")
+	}
 	if proxyHealthy == 0 {
 		issues = append(issues, "no_healthy_proxies")
 	}

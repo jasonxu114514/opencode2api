@@ -92,6 +92,7 @@ function fillConfig(value) {
   $("#c-session").value = value.webui.session_ttl_minutes;
   $("#c-web-enabled").checked = value.webui.enabled;
   $("#c-anonymous").checked = !!value.anonymous;
+  $("#c-keys-direct").checked = !!value.keys_direct;
   const warp = value.warp || {};
   $("#c-warp-enabled").checked = !!warp.enabled;
   $("#c-warp-pool").value = warp.pool_size || 2;
@@ -155,6 +156,7 @@ async function save(event) {
       zen_keys: secretInputs("zen_keys"),
       go_keys: secretInputs("go_keys"),
       anonymous: $("#c-anonymous").checked,
+      keys_direct: $("#c-keys-direct").checked,
       warp: {
         enabled: $("#c-warp-enabled").checked,
         pool_size: numberValue("#c-warp-pool"),

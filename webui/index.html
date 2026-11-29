@@ -888,6 +888,12 @@
                       <p class="config-warning" data-i18n="config.secrets.anonymousWarning">匿名通道默认关闭，可能已被上游重点封堵。建议优先配置 Zen API Key；启用匿名不保证可用，也不会自动修改当前设置。</p>
                     </div>
                     <div class="field full">
+                      <label class="check">
+                        <input id="c-keys-direct" type="checkbox" />
+                        <span data-i18n="config.secrets.keysDirect">手动上游密钥默认固定直连（显式代理绑定优先）</span>
+                      </label>
+                    </div>
+                    <div class="field full">
                       <label for="server_keys-new">Server Keys</label>
                       <div id="server_keys-chips" class="chips"></div>
                       <textarea
