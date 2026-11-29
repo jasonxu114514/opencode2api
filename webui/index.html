@@ -1059,6 +1059,23 @@
                       <label for="c-timeout" data-i18n="config.upstream.timeout">请求超时（秒）</label>
                       <input id="c-timeout" type="number" />
                     </div>
+                    <div class="field full">
+                      <label class="check">
+                        <input id="c-stream-resume" type="checkbox" />
+                        <span data-i18n="config.upstream.streamResume">续传意外中断的匿名 Chat 文本流（默认关闭）</span>
+                      </label>
+                      <p class="section-caption" data-i18n="config.upstream.streamResumeHint">
+                        仅 Chat → Chat；工具调用、取消或上游错误后不续传。每段独立计时，Token 用量累加，可能增加请求成本。
+                      </p>
+                    </div>
+                    <div class="field">
+                      <label for="c-stream-resume-attempts" data-i18n="config.upstream.streamResumeAttempts">最多续传段数</label>
+                      <input id="c-stream-resume-attempts" type="number" min="1" max="10" />
+                    </div>
+                    <div class="field">
+                      <label for="c-stream-resume-timeout" data-i18n="config.upstream.streamResumeTimeout">每段续传总超时（秒）</label>
+                      <input id="c-stream-resume-timeout" type="number" min="1" max="86400" />
+                    </div>
                     <div class="field">
                       <label for="c-refresh" data-i18n="config.upstream.refresh">模型刷新（秒）</label>
                       <input id="c-refresh" type="number" />

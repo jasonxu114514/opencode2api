@@ -402,6 +402,10 @@ func (g *Gateway) handleInference(external wire.Protocol) http.HandlerFunc {
 		stream := jsonutil.BoolAt(payload, "stream")
 		requestCtx, cancel := context.WithTimeout(r.Context(), time.Duration(g.cfg.Retry.TimeoutSeconds)*time.Second)
 		defer cancel()
+		var streamState *anonymousStreamState
+		if stream && external == wire.Chat && g.cfg.Retry.StreamResumeEnabled && !isDiagnosticRequest(r.Context()) {
+			requestCtx, streamState = withAnonymousStreamState(requestCtx)
+		}
 		resp, upstreamRoute, err := g.doUpstream(requestCtx, route, bodies, ids)
 		if err != nil {
 			// The error branch never forwards the last response body, so close
@@ -506,7 +510,15 @@ func (g *Gateway) handleInference(external wire.Protocol) http.HandlerFunc {
 				if flusher, ok := w.(http.Flusher); ok {
 					streamWriter = &deferredStreamWriter{ResponseWriter: w, flusher: flusher, status: resp.StatusCode}
 				}
-				usage, usageReported, err = wire.ForwardStream(r.Context(), streamWriter, streamBody, upstreamRoute.Protocol, publicModel)
+				var resumer wire.StreamResumer
+				if streamState != nil && upstreamRoute.Anonymous && upstreamRoute.Tier == config.TierZen && upstreamRoute.Protocol == wire.Chat {
+					resumer = &gatewayStreamResumer{
+						g: g, requestCtx: requestCtx, clientCtx: r.Context(), streamState: streamState,
+						continuationTimeout: time.Duration(g.cfg.Retry.StreamResumeTimeout) * time.Second,
+						route:               upstreamRoute, ids: ids, zenBody: bodies[config.TierZen],
+					}
+				}
+				usage, usageReported, err = wire.ForwardStreamResumable(r.Context(), streamWriter, streamBody, upstreamRoute.Protocol, publicModel, resumer, g.cfg.Retry.StreamResumeMaxAttempts)
 			} else {
 				w.WriteHeader(resp.StatusCode)
 				usage, usageReported, err = wire.TranscodeStream(r.Context(), w, streamBody, upstreamRoute.Protocol, external, publicModel)

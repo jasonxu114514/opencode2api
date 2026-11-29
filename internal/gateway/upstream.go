@@ -528,6 +528,9 @@ func (g *Gateway) doAnonymousUpstream(ctx context.Context, route models.Route, b
 			blocked = g.anonymous.blockedExits(time.Now())
 			break
 		}
+		if skipAnonymousStreamNode(ctx, node) {
+			continue
+		}
 		proxies++
 		var nodeResp *http.Response
 		var nodeErr error
@@ -571,6 +574,7 @@ func (g *Gateway) doAnonymousUpstream(ctx context.Context, route models.Route, b
 			g.recordUpstreamAttempt(ctx, route, ids, attemptOffset+attempts, "anonymous", "anonymous", true, node.proxy, resp, err, duration)
 			if err == nil && resp.StatusCode/100 == 2 {
 				g.observeAnonymousResult(ctx, node, resp, nil)
+				rememberAnonymousStream(ctx, node, resp.Body)
 				g.logger.Debug("anonymous upstream accepted request", "component", "upstream", "event", "anonymous_attempt_succeeded", "request_id", ids.Request, "attempt", attempts, "tier", config.TierZen, "upstream", config.RedactURL(baseURL), "key_id", "anonymous", "channel", "anonymous", "anonymous", true, "proxy", config.RedactURL(node.proxy.name), "status", resp.StatusCode, "duration_ms", duration.Milliseconds())
 				return resp, nil, attempts
 			}

@@ -180,7 +180,10 @@ OAuth 另有规则：请求选择 OAuth 路由后，只使用该 Tier 已确认�
 | 配置项 | 默认值 | 含义 |
 | --- | --- | --- |
 | `retry.max_attempts` | `3` | Key 重试循环预算；匿名与轮转有各自选择规则。 |
-| `retry.timeout_seconds` | `300` | 整个推理请求预算，含流式消费。 |
+| `retry.timeout_seconds` | `300` | 首段推理预算，含流式消费；显式启用的续传段使用独立预算。 |
+| `retry.stream_resume_enabled` | `false` | 尽力续传意外中断的匿名 Chat → Chat 文本流；工具调用、客户端取消、上游错误事件或不支持的流结构后不续传。 |
+| `retry.stream_resume_max_attempts` | `1` | 每个流最多续传段数，范围 `1`–`10`；每段必须送出新内容才可再次续传。 |
+| `retry.stream_resume_timeout` | `60` | 每个续传段的总秒数，含出口获取、请求与正文消费，范围 `1`–`86400`。 |
 | `performance.attempt_timeout_seconds` | `0` | 可选的较短单次尝试上限；零沿用请求超时。 |
 | `performance.first_event_timeout_seconds` | `0` | 可选的首事件等待上限；零关闭。 |
 | `performance.connect_timeout_seconds` | `5` | 建立连接超时。 |
@@ -191,6 +194,8 @@ OAuth 另有规则：请求选择 OAuth 路由后，只使用该 Tier 已确认�
 | `performance.max_idle_conns_per_host` | `256` | 每个 host/transport 的空闲连接上限。 |
 | `performance.max_conns_per_host` | `0` | 连接数上限；零表示不限。 |
 | `performance.idle_conn_timeout_seconds` | `120` | 空闲连接寿命。 |
+
+流式续传默认关闭，也不是上游原生断点恢复：它把已送出的部分回答和续写指令放入新的匿名请求。下游响应 ID 与公开模型别名保持不变，仅裁剪短小的精确文本重叠，无法保证措辞一致或完全去重。Token 用量按各段实际报告累加，含重复输入的 Prompt。Key 通道、跨协议、非流式、诊断、多 choice 和非文本流不续传；续传段的工具调用仍原样送出，且禁止进一步续传。每一段仍校验完整 SSE 帧并使用通用错误信息，避免泄露上游错误中的秘密。
 
 `proxies` 支持 `direct`（双栈）、`direct4`（仅 IPv4）、`direct6`（仅 IPv6）、HTTP、HTTPS、SOCKS5、SOCKS5H URL。双栈沿用 Go 的地址选择与 Happy Eyeballs，不代表 IPv4/IPv6 轮流发送；单栈直连不会回退另一地址族。`proxyfile` 从配置目录相对路径读取，每个非空行一个路由，合并后去重；最终为空时仍使用双栈 `direct`。行首或空白后的 `#`、`;`、`//` 表示注释。代理 URL 中的账号密码属于敏感信息。
 

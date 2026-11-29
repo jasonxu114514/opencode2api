@@ -103,6 +103,9 @@ function fillConfig(value) {
   $("#c-up-go").value = value.upstream.go;
   $("#c-attempts").value = value.retry.max_attempts;
   $("#c-timeout").value = value.retry.timeout_seconds;
+  $("#c-stream-resume").checked = !!value.retry.stream_resume_enabled;
+  $("#c-stream-resume-attempts").value = value.retry.stream_resume_max_attempts || 1;
+  $("#c-stream-resume-timeout").value = value.retry.stream_resume_timeout || 60;
   $("#c-refresh").value = value.models.refresh_seconds;
   $("#c-protocols").value = JSON.stringify(value.models.protocols || {}, null, 2);
   $("#c-model-aliases").value = JSON.stringify(value.models.aliases || {}, null, 2);
@@ -170,7 +173,14 @@ async function save(event) {
       proxyfile: $("#c-proxyfile").value,
       prefer: $("#c-prefer").value,
       upstream: { ...current.upstream, zen: $("#c-up-zen").value, go: $("#c-up-go").value },
-      retry: { max_attempts: numberValue("#c-attempts"), timeout_seconds: numberValue("#c-timeout") },
+      retry: {
+        ...current.retry,
+        max_attempts: numberValue("#c-attempts"),
+        timeout_seconds: numberValue("#c-timeout"),
+        stream_resume_enabled: $("#c-stream-resume").checked,
+        stream_resume_max_attempts: numberValue("#c-stream-resume-attempts"),
+        stream_resume_timeout: numberValue("#c-stream-resume-timeout"),
+      },
       models: {
         ...current.models,
         refresh_seconds: numberValue("#c-refresh"),

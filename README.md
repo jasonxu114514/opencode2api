@@ -180,7 +180,10 @@ OAuth routes follow separate rules: the selected OAuth tier owns the request, us
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `retry.max_attempts` | `3` | Retry budget for keyed loops; anonymous and rotation paths have their own selection rules. |
-| `retry.timeout_seconds` | `300` | Whole inference budget, including stream consumption. |
+| `retry.timeout_seconds` | `300` | Initial inference budget, including stream consumption. Opt-in continuation segments have their own budget. |
+| `retry.stream_resume_enabled` | `false` | Best-effort continuation of interrupted anonymous Chat-to-Chat text streams only; never retries after tool calls, client cancellation, upstream error events, or unsupported stream shapes. |
+| `retry.stream_resume_max_attempts` | `1` | Maximum continuation segments per stream, from `1` to `10`. Each segment must deliver new output before another continuation is allowed. |
+| `retry.stream_resume_timeout` | `60` | Total seconds per continuation segment, including acquisition, request, and body consumption; from `1` to `86400`. |
 | `performance.attempt_timeout_seconds` | `0` | Optional shorter attempt bound; zero leaves the request timeout. |
 | `performance.first_event_timeout_seconds` | `0` | Optional first-event wait; zero disables it. |
 | `performance.connect_timeout_seconds` | `5` | Connection establishment timeout. |
@@ -191,6 +194,8 @@ OAuth routes follow separate rules: the selected OAuth tier owns the request, us
 | `performance.max_idle_conns_per_host` | `256` | Idle connections per host/transport. |
 | `performance.max_conns_per_host` | `0` | Connection cap; zero means unlimited. |
 | `performance.idle_conn_timeout_seconds` | `120` | Idle connection lifetime. |
+
+Stream continuation is off by default and is not a resumable upstream protocol: it sends a new anonymous request containing the delivered partial answer and a continuation instruction. It preserves downstream response IDs and public model aliases, trims only a small exact text overlap, and cannot guarantee identical wording or perfect deduplication. Reported token usage is summed across all segments, including repeated prompt input. Keyed, cross-protocol, non-streaming, diagnostic, multi-choice, and non-text streams are not continued; resumed tool calls are delivered unchanged and disable further continuation. Validated SSE framing and generic error redaction remain active for every segment.
 
 `proxies` accepts `direct` (dual stack), `direct4` (IPv4 only), `direct6` (IPv6 only), HTTP, HTTPS, SOCKS5, and SOCKS5H URLs. Dual stack uses the normal Go address selection and Happy Eyeballs behavior, not alternating IPv4/IPv6 requests. Single-family direct routes never fall back to the other family. `proxyfile` adds one route per nonempty line, relative to the configuration directory; entries are deduplicated and an empty resolved list still means dual-stack `direct`. Line comments start with `#`, `;`, or `//` at the beginning or after whitespace. Credentials embedded in proxy URLs are secrets.
 

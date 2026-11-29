@@ -212,6 +212,13 @@ type LoggingUpdate struct {
 	FilePath *string `json:"file_path,omitempty"`
 }
 
+type RetryUpdate struct {
+	config.RetryConfig
+	StreamResumeEnabled     *bool `json:"stream_resume_enabled,omitempty"`
+	StreamResumeMaxAttempts *int  `json:"stream_resume_max_attempts,omitempty"`
+	StreamResumeTimeout     *int  `json:"stream_resume_timeout,omitempty"`
+}
+
 // ConfigUpdate is the body of PUT /api/config. Secrets carry either a new
 // value or the ID of the existing one. The WebUI username and password are
 // not changed here; they go through /api/account.
@@ -227,7 +234,7 @@ type ConfigUpdate struct {
 	ProxyFile     string                   `json:"proxyfile"`
 	ProxyBindings map[string]string        `json:"proxy_bindings,omitempty"`
 	Upstream      config.UpstreamConfig    `json:"upstream"`
-	Retry         config.RetryConfig       `json:"retry"`
+	Retry         RetryUpdate              `json:"retry"`
 	Models        ModelsUpdate             `json:"models"`
 	Performance   config.PerformanceConfig `json:"performance"`
 	Logging       LoggingUpdate            `json:"logging"`
@@ -291,7 +298,7 @@ func (a *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		Listen:            update.Listen, ServerKeys: serverKeys, ZenKeys: zenKeys, GoKeys: goKeys, Anonymous: update.Anonymous, Warp: update.Warp, Proxies: proxies, ProxyFile: update.ProxyFile,
 		ProxyBindings: proxyBindings,
 		KeysDirect:    current.KeysDirect,
-		Upstream:      update.Upstream, Retry: update.Retry, Models: update.Models.ModelsConfig, Performance: update.Performance, Logging: update.Logging.LoggingConfig, Prefer: update.Prefer,
+		Upstream:      update.Upstream, Retry: update.Retry.RetryConfig, Models: update.Models.ModelsConfig, Performance: update.Performance, Logging: update.Logging.LoggingConfig, Prefer: update.Prefer,
 		Reasoning: reasoning,
 		WebUI:     config.WebUIConfig{Enabled: update.WebUI.Enabled, Listen: update.WebUI.Listen, Username: current.WebUI.Username, PasswordHash: current.WebUI.PasswordHash, SessionTTLMinutes: update.WebUI.SessionTTLMinutes},
 	}
@@ -303,6 +310,18 @@ func (a *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		candidate.ZenOAuth = latest.ZenOAuth
 		candidate.ServerKeyMetadata = latest.ServerKeyMetadata
 		candidate.Rotation = latest.Rotation
+		candidate.Retry.StreamResumeEnabled = latest.Retry.StreamResumeEnabled
+		if update.Retry.StreamResumeEnabled != nil {
+			candidate.Retry.StreamResumeEnabled = *update.Retry.StreamResumeEnabled
+		}
+		candidate.Retry.StreamResumeMaxAttempts = latest.Retry.StreamResumeMaxAttempts
+		if update.Retry.StreamResumeMaxAttempts != nil {
+			candidate.Retry.StreamResumeMaxAttempts = *update.Retry.StreamResumeMaxAttempts
+		}
+		candidate.Retry.StreamResumeTimeout = latest.Retry.StreamResumeTimeout
+		if update.Retry.StreamResumeTimeout != nil {
+			candidate.Retry.StreamResumeTimeout = *update.Retry.StreamResumeTimeout
+		}
 		candidate.KeysDirect = latest.KeysDirect
 		if update.KeysDirect != nil {
 			candidate.KeysDirect = *update.KeysDirect

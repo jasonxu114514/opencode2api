@@ -22,7 +22,10 @@
   },
   "retry": {
     "max_attempts": 3,
-    "timeout_seconds": 300
+    "timeout_seconds": 300,
+    "stream_resume_enabled": false,
+    "stream_resume_max_attempts": 1,
+    "stream_resume_timeout": 60
   },
   "models": {
     "refresh_seconds": 300,

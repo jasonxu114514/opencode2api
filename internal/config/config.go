@@ -186,8 +186,11 @@ func (environment *PromptEnvironmentConfig) Normalize() error {
 // for how many rotating proxies may be drawn. TimeoutSeconds is the deadline
 // of the whole client request, retries included.
 type RetryConfig struct {
-	MaxAttempts    int `json:"max_attempts"`
-	TimeoutSeconds int `json:"timeout_seconds"`
+	MaxAttempts             int  `json:"max_attempts"`
+	TimeoutSeconds          int  `json:"timeout_seconds"`
+	StreamResumeEnabled     bool `json:"stream_resume_enabled"`
+	StreamResumeMaxAttempts int  `json:"stream_resume_max_attempts"`
+	StreamResumeTimeout     int  `json:"stream_resume_timeout"`
 }
 
 // ModelsConfig controls model discovery and routing. RefreshSeconds is the
@@ -350,7 +353,7 @@ func Load(path string) (Config, error) {
 		Anonymous:   false,
 		Warp:        WarpConfig{PoolSize: 2, Stack: string(warp.DefaultStack)},
 		Upstream:    UpstreamConfig{Zen: "https://opencode.ai/zen", Go: "https://opencode.ai/zen/go", Anonymous: "https://opencode.ai/inference"},
-		Retry:       RetryConfig{MaxAttempts: 3, TimeoutSeconds: 300},
+		Retry:       RetryConfig{MaxAttempts: 3, TimeoutSeconds: 300, StreamResumeMaxAttempts: 1, StreamResumeTimeout: 60},
 		Models:      ModelsConfig{RefreshSeconds: 300, Protocols: map[string]string{}},
 		Performance: PerformanceConfig{MaxIdleConns: 2048, MaxIdleConnsPerHost: 256, MaxConnsPerHost: 0, IdleConnTimeoutSeconds: 120, ConnectTimeoutSeconds: 5, FailureCooldownSeconds: 15},
 		Logging:     LoggingConfig{Level: "info", RingSize: 2000},
@@ -464,6 +467,18 @@ func Normalize(path string, cfg Config) (Config, error) {
 	}
 	if cfg.Retry.TimeoutSeconds < 1 {
 		return Config{}, errors.New("retry.timeout_seconds must be at least 1")
+	}
+	if cfg.Retry.StreamResumeMaxAttempts == 0 {
+		cfg.Retry.StreamResumeMaxAttempts = 1
+	}
+	if cfg.Retry.StreamResumeMaxAttempts < 1 || cfg.Retry.StreamResumeMaxAttempts > 10 {
+		return Config{}, errors.New("retry.stream_resume_max_attempts must be between 1 and 10")
+	}
+	if cfg.Retry.StreamResumeTimeout == 0 {
+		cfg.Retry.StreamResumeTimeout = 60
+	}
+	if cfg.Retry.StreamResumeTimeout < 1 || cfg.Retry.StreamResumeTimeout > 86400 {
+		return Config{}, errors.New("retry.stream_resume_timeout must be between 1 and 86400 seconds")
 	}
 	if cfg.Models.RefreshSeconds < 1 {
 		return Config{}, errors.New("models.refresh_seconds must be at least 1")
