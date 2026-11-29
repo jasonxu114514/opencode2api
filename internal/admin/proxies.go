@@ -35,7 +35,7 @@ func (a *Server) handleCheckProxy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := config.ValidateProxyEntry(value); err != nil {
-		writeAdminError(w, http.StatusBadRequest, "invalid_proxy", "proxy must be direct or an HTTP, HTTPS, SOCKS5 or SOCKS5H URL")
+		writeAdminError(w, http.StatusBadRequest, "invalid_proxy", "proxy must be direct (dual stack), direct4 (IPv4), direct6 (IPv6), or an HTTP, HTTPS, SOCKS5 or SOCKS5H URL")
 		return
 	}
 	select {

@@ -159,6 +159,8 @@ Generated keys contain 192 random bits. Custom keys accept 16–256 letters, dig
 
 Configuration supports bulk import of inline proxies, individual checks, and staged removal. Manage `proxyfile` entries in their source file; relative paths are resolved against the configuration directory. Removal remains a draft until the complete configuration is saved.
 
+Direct routes are `direct` (dual stack), `direct4` (IPv4 only), and `direct6` (IPv6 only). Add one per line in the proxy form or `proxyfile`; checks use that route's address family. List a route before using it as a `proxy_bindings` target. Bound keys retain fail-closed routing if the selected family is unavailable; dual stack uses Go's normal address selection, not round-robin across families. Saves and reloads apply route changes to new requests without restarting. The existing WARP selection rules are unchanged. Go quota reads and OAuth device authorization/token refresh use separate control-plane clients and are not pinned by these routes.
+
 `POST /api/proxies/check` requires a session and CSRF. Submit exactly one of these requests:
 
 ```json

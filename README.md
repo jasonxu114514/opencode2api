@@ -186,9 +186,17 @@ OAuth routes follow separate rules: the selected OAuth tier owns the request, us
 | `performance.max_conns_per_host` | `0` | Connection cap; zero means unlimited. |
 | `performance.idle_conn_timeout_seconds` | `120` | Idle connection lifetime. |
 
-`proxies` accepts `direct`, HTTP, HTTPS, SOCKS5, and SOCKS5H URLs. `proxyfile` adds one proxy per nonempty line, relative to the configuration directory; entries are deduplicated and an empty resolved list means direct access. Line comments start with `#`, `;`, or `//` at the beginning or after whitespace. Credentials embedded in proxy URLs are secrets.
+`proxies` accepts `direct` (dual stack), `direct4` (IPv4 only), `direct6` (IPv6 only), HTTP, HTTPS, SOCKS5, and SOCKS5H URLs. Dual stack uses the normal Go address selection and Happy Eyeballs behavior, not alternating IPv4/IPv6 requests. Single-family direct routes never fall back to the other family. `proxyfile` adds one route per nonempty line, relative to the configuration directory; entries are deduplicated and an empty resolved list still means dual-stack `direct`. Line comments start with `#`, `;`, or `//` at the beginning or after whitespace. Credentials embedded in proxy URLs are secrets.
 
 Mark a provider-managed rotating endpoint with `pool+https://proxy.example:8443` or `https://proxy.example:8443#pool`. Each attempt then opens a fresh connection without keep-alive/HTTP/2 reuse; these entries do not use static-node cooldown or health eviction. The provider must actually rotate its exits. Static proxies retain connection reuse, health tracking, and key bindings. `proxy_bindings` can pin a key fingerprint to a configured proxy.
+
+To choose a direct address family per upstream key, first include the routes in `proxies` or `proxyfile`, then bind the key fingerprints:
+
+```json
+{"proxies":["direct4","direct6","direct"],"proxy_bindings":{"KEY_A_FINGERPRINT":"direct4","KEY_B_FINGERPRINT":"direct6","KEY_C_FINGERPRINT":"direct"}}
+```
+
+Both regular and Bun-shaped traffic use the chosen family, including manual-key model discovery and route health checks. Bound keys fail closed rather than migrating to another route or family; unbound keys retain normal failover. This is a per-key restriction: request policy may still select the anonymous lane or another key/tier with its own route. These routes do not configure host networking, select a particular source address, or guarantee extra upstream allowance. `#pool` is only for proxy URLs, not direct routes.
 
 An explicit `x-session-id` provides conversation affinity. OpenCode session headers and supported conversation fields also work; otherwise the initial system/user content supplies a seed. Generated identities are scoped to the local API key and process lifetime. Valid official OpenCode session IDs are preserved. Separate independent conversations with explicit IDs and use separate keys where user isolation is required; identical starts under one key can share affinity.
 

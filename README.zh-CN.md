@@ -186,9 +186,17 @@ OAuth 另有规则：请求选择 OAuth 路由后，只使用该 Tier 已确认�
 | `performance.max_conns_per_host` | `0` | 连接数上限；零表示不限。 |
 | `performance.idle_conn_timeout_seconds` | `120` | 空闲连接寿命。 |
 
-`proxies` 支持 `direct`、HTTP、HTTPS、SOCKS5、SOCKS5H URL。`proxyfile` 从配置目录相对路径读取，每个非空行一个代理，合并后去重；最终为空时使用直连。行首或空白后的 `#`、`;`、`//` 表示注释。代理 URL 中的账号密码属于敏感信息。
+`proxies` 支持 `direct`（双栈）、`direct4`（仅 IPv4）、`direct6`（仅 IPv6）、HTTP、HTTPS、SOCKS5、SOCKS5H URL。双栈沿用 Go 的地址选择与 Happy Eyeballs，不代表 IPv4/IPv6 轮流发送；单栈直连不会回退另一地址族。`proxyfile` 从配置目录相对路径读取，每个非空行一个路由，合并后去重；最终为空时仍使用双栈 `direct`。行首或空白后的 `#`、`;`、`//` 表示注释。代理 URL 中的账号密码属于敏感信息。
 
 供应商负责轮换出口时，可写成 `pool+https://proxy.example:8443` 或 `https://proxy.example:8443#pool`。每次尝试新建连接，不复用 keep-alive/HTTP/2，也不采用静态节点的冷却和健康淘汰。实际出口轮换由供应商提供。静态代理保留连接复用、健康跟踪与 Key 绑定；`proxy_bindings` 可按 Key 指纹绑定已配置代理。
+
+若要为不同上游 Key 选择直连地址族，先在 `proxies` 或 `proxyfile` 声明路由，再按 Key 指纹绑定：
+
+```json
+{"proxies":["direct4","direct6","direct"],"proxy_bindings":{"KEY_A_FINGERPRINT":"direct4","KEY_B_FINGERPRINT":"direct6","KEY_C_FINGERPRINT":"direct"}}
+```
+
+普通与 Bun 伪装传输都会遵守所选地址族，包括手动 Key 的模型目录查询和路由健康检查。已绑定 Key 失败时不会迁移到其他路由或地址族，未绑定 Key 保留原有故障转移行为。这是每 Key 的限制，请求策略仍可能选择匿名通道或使用其他路由的 Key/Tier。这不会配置主机网络、指定源地址或保证额外上游额度；`#pool` 只适用于代理 URL，不适用于直连路由。
 
 建议为独立会话发送 `x-session-id`。同时支持 OpenCode 会话头和既有 conversation 字段；未指定时使用初始 system/user 内容生成种子。网关生成的身份按本地 API Key 与进程生命周期隔离，有效的官方 OpenCode 会话 ID 原样保留。同一 Key 下相同开头可能共享亲和性，需要用户隔离时使用独立 Key。
 

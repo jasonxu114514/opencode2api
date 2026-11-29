@@ -272,7 +272,7 @@ const DICTIONARY = {
       "config.secrets.add": "One key per line",
       "config.proxy.title": "Proxy nodes",
       "config.proxy.caption":
-        "Supports direct, HTTP(S), and SOCKS URLs. Suffix an entry with #pool to mark it as a rotating proxy pool: the gateway then opens a fresh connection per attempt, skips its cooldown and health eviction, and retries it up to retry.max_attempts times.",
+        "Supports direct (dual stack), direct4 (IPv4 only), direct6 (IPv6 only), HTTP(S), and SOCKS URLs. Suffix a proxy URL with #pool to mark it as a rotating proxy pool: each attempt opens a fresh connection without node cooldown or health eviction.",
       "config.proxy.add": "Add proxies (one per line)",
       "config.proxy.warning": "Checks only test unauthenticated connectivity from the specified proxy to Zen. They do not send inference, verify quota, use upstream keys, or depend on the anonymous-access switch. HTTP 401 means the upstream was reached and requires authentication. Upstream rejection or rate limiting does not prove a permanent proxy fault; only confirmed proxy faults enter Select confirmed failures.",
       "config.proxy.scope": "Checks and removals apply only to the inline proxies and drafts below. Manage proxyfile entries in that file. Removals take effect after saving; validation never silently removes proxy bindings.",
@@ -948,7 +948,7 @@ const DICTIONARY = {
       "config.secrets.add": "Mỗi dòng thêm một key",
       "config.proxy.title": "Nút Proxy",
       "config.proxy.caption":
-        "Hỗ trợ direct, HTTP(S) và URL SOCKS. Thêm hậu tố #pool để đánh dấu mục đó là proxy pool luân chuyển: gateway sẽ mở kết nối mới cho mỗi lần thử, bỏ qua cooldown và loại bỏ theo sức khoẻ, và thử lại tối đa retry.max_attempts lần.",
+        "Hỗ trợ direct (hai ngăn xếp), direct4 (chỉ IPv4), direct6 (chỉ IPv6), HTTP(S) và URL SOCKS. Thêm #pool vào URL proxy để dùng pool luân chuyển: mỗi lần thử mở kết nối mới, không áp dụng cooldown hoặc loại bỏ theo sức khoẻ.",
       "config.proxy.add": "Thêm Proxy (mỗi dòng một cái)",
       "config.warp.title": "Đầu ra WARP",
       "config.warp.caption":
@@ -1536,7 +1536,7 @@ const DICTIONARY = {
       "config.secrets.add": "Una chiave per riga",
       "config.proxy.title": "Nodi proxy",
       "config.proxy.caption":
-        "Supporta URL direct, HTTP(S) e SOCKS. Aggiungi il suffisso #pool a una voce per contrassegnarla come pool proxy rotante: il gateway apre allora una nuova connessione per ogni tentativo, salta il cooldown e l'eviction dei nodi non integri, e la ritenta fino a retry.max_attempts volte.",
+        "Supporta direct (dual stack), direct4 (solo IPv4), direct6 (solo IPv6), HTTP(S) e URL SOCKS. Aggiungi #pool a un URL proxy per usare un pool rotante: ogni tentativo apre una nuova connessione senza cooldown o esclusione dei nodi non integri.",
       "config.proxy.add": "Aggiungi proxy (uno per riga)",
       "config.warp.title": "Uscita WARP",
       "config.warp.caption":

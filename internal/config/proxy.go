@@ -14,7 +14,7 @@ import (
 // dial URL alongside whether the entry is a rotating proxy pool (such as Resin).
 func ParseProxyEntry(raw string) (clean string, pool bool) {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || trimmed == "direct" {
+	if trimmed == "" || DirectNetwork(trimmed) != "" {
 		return trimmed, false
 	}
 	lower := strings.ToLower(trimmed)
@@ -35,8 +35,21 @@ func ParseProxyEntry(raw string) (clean string, pool bool) {
 	return trimmed, pool
 }
 
+func DirectNetwork(raw string) string {
+	switch strings.TrimSpace(raw) {
+	case "direct":
+		return "tcp"
+	case "direct4":
+		return "tcp4"
+	case "direct6":
+		return "tcp6"
+	default:
+		return ""
+	}
+}
+
 func ValidateProxyEntry(raw string) error {
-	if raw == "direct" {
+	if DirectNetwork(raw) != "" {
 		return nil
 	}
 	clean, _ := ParseProxyEntry(raw)

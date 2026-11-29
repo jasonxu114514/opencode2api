@@ -57,7 +57,8 @@ function reasonLabel(reason) {
 function draftDisplay(value) {
   const pooled = /^pool\+/i.test(value) || /#pool$/i.test(value);
   const clean = value.replace(/^pool\+/i, "").replace(/#pool$/i, "");
-  if (clean === "direct") return `direct${pooled ? "#pool" : ""}`;
+  if (["direct", "direct4", "direct6"].includes(clean))
+    return pooled ? t("无效代理地址", "config.proxy.invalid") : clean;
   try {
     const address = new URL(clean);
     if (!["http:", "https:", "socks5:", "socks5h:"].includes(address.protocol) || !address.host)

@@ -504,13 +504,19 @@ func transportPool(proxies []string, cfg config.PerformanceConfig, responseHeade
 				transport.TLSClientConfig = tlsCfg
 			}
 		}
-		transport.DialContext = (&net.Dialer{
+		dialer := &net.Dialer{
 			Timeout:   time.Duration(cfg.ConnectTimeoutSeconds) * time.Second,
 			KeepAlive: 30 * time.Second,
-		}).DialContext
+		}
+		transport.DialContext = dialer.DialContext
 		var proxyURL *url.URL
-		if clean == "direct" {
+		var directDial func(context.Context, string, string) (net.Conn, error)
+		if network := config.DirectNetwork(clean); network != "" {
 			transport.Proxy = nil
+			directDial = func(ctx context.Context, _ string, address string) (net.Conn, error) {
+				return dialer.DialContext(ctx, network, address)
+			}
+			transport.DialContext = directDial
 		} else {
 			u, err := url.Parse(clean)
 			if err != nil {
@@ -521,6 +527,7 @@ func transportPool(proxies []string, cfg config.PerformanceConfig, responseHeade
 		}
 		bun, err := httpx.NewBunTransport(httpx.BunOptions{
 			Proxy:                 proxyURL,
+			DialContext:           directDial,
 			ConnectTimeout:        time.Duration(cfg.ConnectTimeoutSeconds) * time.Second,
 			ResponseHeaderTimeout: responseHeaderTimeout,
 			IdleConnTimeout:       transport.IdleConnTimeout,

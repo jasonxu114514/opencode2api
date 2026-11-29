@@ -925,6 +925,7 @@
                       <h2 class="section-title" data-i18n="config.proxy.title">Proxy 节点</h2>
                     </div>
                   </div>
+                  <p class="section-caption" data-i18n="config.proxy.caption">支持 direct（双栈）、direct4（仅 IPv4）、direct6（仅 IPv6）、HTTP(S) 和 SOCKS URL。代理 URL 可添加 #pool 标记为轮换代理池，每次尝试新建连接，不使用节点冷却或健康淘汰。</p>
                   <p class="config-warning" data-i18n="config.proxy.warning">仅检查指定代理到 Zen 的无认证连通性，不发模型推理、不验证额度、不使用上游 Key，也不依赖匿名通道开关。401 表示已到达上游且需认证；上游拒绝或限流不代表代理永久损坏，只有确认代理故障才会进入「选中确认故障」。</p>
                   <p class="section-caption" data-i18n="config.proxy.scope">检查与移除仅管理下列内联代理和新增草稿；proxyfile 条目请在文件中管理。移除需保存后生效，绑定验证失败时不会自动删除绑定。</p>
                   <div class="proxy-actions">
@@ -967,7 +968,7 @@
                       <label for="proxies-new" data-i18n="config.proxy.add">新增 Proxy（每行一个）</label>
                       <textarea
                         id="proxies-new"
-                        placeholder="direct&#10;http://user:pass@host:port&#10;http://127.0.0.1:7890#pool"
+                        placeholder="direct&#10;direct4&#10;direct6&#10;http://user:pass@host:port&#10;http://127.0.0.1:7890#pool"
                       ></textarea>
                     </div>
                     <div class="field">
