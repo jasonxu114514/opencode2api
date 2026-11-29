@@ -317,7 +317,11 @@ func (g *Gateway) handleInference(external wire.Protocol) http.HandlerFunc {
 			// upstream retired (it answers 410 Gone) looked like a gateway
 			// capability bug and clients retried forever.
 			if g.catalog.Known(model) {
-				wire.WriteError(w, external, http.StatusBadRequest, "the model uses an upstream protocol that opencode2api does not expose", "invalid_request_error", "model")
+				if g.catalog.HasUnsupportedProtocol(model) {
+					wire.WriteError(w, external, http.StatusBadRequest, "the model uses an upstream protocol that opencode2api does not expose", "invalid_request_error", "model")
+				} else {
+					wire.WriteError(w, external, http.StatusGone, fmt.Sprintf("model %q is deprecated or currently unavailable upstream", model), "model_not_found", "model")
+				}
 			} else {
 				wire.WriteError(w, external, http.StatusNotFound, fmt.Sprintf("model %q was not found in the upstream model catalog", model), "model_not_found", "model")
 			}

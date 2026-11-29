@@ -65,6 +65,7 @@ type capabilityProvider struct {
 
 type capabilityModel struct {
 	ID               string                     `json:"id"`
+	Status           string                     `json:"status"`
 	Provider         *capabilityModelProvider   `json:"provider"`
 	Limit            *capabilityModelLimit      `json:"limit"`
 	Reasoning        bool                       `json:"reasoning"`
@@ -174,6 +175,9 @@ func FetchCapabilities(ctx context.Context, client *http.Client, endpoint string
 			continue
 		}
 		for modelID, model := range provider.Models {
+			if strings.EqualFold(strings.TrimSpace(model.Status), "deprecated") {
+				continue
+			}
 			if model.ID != "" {
 				modelID = model.ID
 			}

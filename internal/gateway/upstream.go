@@ -432,7 +432,45 @@ func (g *Gateway) maxAnonymousExits() int {
 	return defaultMaxAnonymousExits
 }
 
-// doAnonymousUpstream walks the session's anonymous proxy cursor. Each static
+// doAnonymousUpstream starts on WARP when enabled for free models, and falls
+// back to the configured proxy/direct pool if WARP exits are exhausted with
+// 429, blocked by the free-tier IP gate, or unavailable.
+func (g *Gateway) doAnonymousUpstream(ctx context.Context, route models.Route, bodies map[config.Tier][]byte, ids identity.RequestIDs, attemptOffset int) (response *http.Response, resultErr error, resultAttempts int) {
+	if !g.usesWARP(route.ID, config.TierZen, true) {
+		return g.doAnonymousProxyUpstream(ctx, route, bodies, ids, attemptOffset)
+	}
+	warpResp, warpErr, warpAttempts := g.doWarpAnonymousUpstream(ctx, route, bodies, ids, attemptOffset)
+	if (warpErr == nil && warpResp != nil && warpResp.StatusCode/100 == 2) ||
+		errors.Is(warpErr, errDeterministicClientRejection) ||
+		errors.Is(warpErr, errAnonymousLanePaused) ||
+		ctx.Err() != nil ||
+		g.anonymous == nil || g.anonymous.Len() == 0 ||
+		(warpResp != nil && warpResp.StatusCode != http.StatusTooManyRequests && !errors.Is(warpErr, errFreeTierIPBlocked) && !errors.Is(warpErr, errWARPUnavailable)) {
+		return warpResp, warpErr, warpAttempts
+	}
+	g.logger.Warn("WARP anonymous exits exhausted or blocked; falling back to configured proxies", "component", "upstream", "event", "warp_proxy_fallback", "request_id", ids.Request, "warp_attempts", warpAttempts, "warp_status", upstreamStatus(warpResp), "warp_error", warpErr)
+	bufferRetryResponse(warpResp)
+	proxyResp, proxyErr, proxyAttempts := g.doAnonymousProxyUpstream(ctx, route, bodies, ids, attemptOffset+warpAttempts)
+	totalAttempts := warpAttempts + proxyAttempts
+	if proxyResp != nil {
+		if warpResp != nil && warpResp != proxyResp {
+			httpx.DrainAndClose(warpResp.Body)
+		}
+		return proxyResp, proxyErr, totalAttempts
+	}
+	if warpResp != nil {
+		if proxyErr != nil {
+			return warpResp, proxyErr, totalAttempts
+		}
+		return warpResp, warpErr, totalAttempts
+	}
+	if proxyErr != nil {
+		return nil, proxyErr, totalAttempts
+	}
+	return nil, warpErr, totalAttempts
+}
+
+// doAnonymousProxyUpstream walks the session's anonymous proxy cursor. Each static
 // proxy is tried at most once, up to performance.max_anonymous_exits proxies;
 // rotating #pool proxies may be drawn again until Retry.MaxAttempts proxies
 // were used. For each proxy it tries the upstreams in anonymousUpstreams
@@ -444,10 +482,7 @@ func (g *Gateway) maxAnonymousExits() int {
 // exhausting the proxy cursor returns control to the preferred authenticated
 // tiers. It returns the last response (body still open), else the last error,
 // plus the number of attempts made.
-func (g *Gateway) doAnonymousUpstream(ctx context.Context, route models.Route, bodies map[config.Tier][]byte, ids identity.RequestIDs, attemptOffset int) (response *http.Response, resultErr error, resultAttempts int) {
-	if g.usesWARP(route.ID, config.TierZen, true) {
-		return g.doWarpAnonymousUpstream(ctx, route, bodies, ids, attemptOffset)
-	}
+func (g *Gateway) doAnonymousProxyUpstream(ctx context.Context, route models.Route, bodies map[config.Tier][]byte, ids identity.RequestIDs, attemptOffset int) (response *http.Response, resultErr error, resultAttempts int) {
 	// The breaker holds the lane shut for an hour-scale window after repeated
 	// failures: poking a flagged upstream again would only extend the block.
 	if !g.anonymous.AllowAttempt() {

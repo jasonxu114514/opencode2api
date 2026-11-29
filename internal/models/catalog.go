@@ -650,6 +650,17 @@ func (c *ModelCatalog) Known(model string) bool {
 	return false
 }
 
+// HasUnsupportedProtocol reports whether the capability catalog explicitly
+// flagged model as using an unsupported SDK protocol on all known tiers.
+func (c *ModelCatalog) HasUnsupportedProtocol(model string) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.protocols[model] != "" {
+		return false
+	}
+	return c.unsupported[config.TierZen][model] || c.unsupported[config.TierGo][model]
+}
+
 // MetadataForTier returns the rich per-model metadata (context window,
 // reasoning, tool call, modalities) captured from the OpenCode capability
 // catalog for the tier that will actually serve the request. Same-named models
