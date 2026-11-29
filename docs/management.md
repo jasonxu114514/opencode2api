@@ -76,9 +76,14 @@ Common management defaults:
 | `webui.listen` | `0.0.0.0:8081`. |
 | `logging.level` | `info`; supports `debug`, `info`, `warn`, and `error`. |
 | `logging.ring_size` | `2000`; range 100–50,000. |
+| `logging.file_path` | Empty disables file logging; relative paths resolve beside the configuration file. Hot-applied. |
 | `logging.dump_request_bodies` | `false`; also requires debug logging, capped at 64 KiB per prepared body. |
 | `models.active_probes` | `false`; real traffic supplies default availability observations. |
 | `keys_direct` | `false`; pins unbound manual Zen/Go keys to dual-stack direct egress; explicit bindings win. Anonymous/OAuth routing is unchanged. |
+
+File logging mirrors the same redacted JSON records sent to stdout. The UI accepts a file path; clearing it disables the sink. Older API clients that omit `logging.file_path` retain the current value, while an explicit empty string disables it. Saving and disk reload apply path changes without restarting. A failed open or retarget reports `log_file_open_failed` and keeps the previous sink; write/rotation failures report `log_file_error` through the independent console/in-memory handler, not recursively through the file sink.
+
+Rotation occurs at record boundaries around 32 MiB, retaining `<path>.1` only; an oversized record is not split. Parent directories are created with mode `0700` and files use `0600` where supported. Configure Windows ACLs separately. File/backup targets cannot overwrite the configuration, its backup, configured proxy file, or known runtime data files. Symlink/non-regular file targets are rejected. Request-body dumps still contain conversation content; treat disk logs as private. Writes are not individually synced, so operating-system/power failure durability is not guaranteed.
 
 ## Go OAuth and Zen PAYG OAuth
 

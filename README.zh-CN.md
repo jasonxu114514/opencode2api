@@ -275,7 +275,7 @@ API Key 页面支持创建、命名、启用、停用、删除。自动 Key 使�
 | 模型及元数据缓存 | `config.json.models.catalog.json`、`config.json.models.dev.json`。 |
 | 可用性及轮转 | `config.json.<upstream-fingerprint>.availability.json`、`config.json.rotation.json`。 |
 | Session、用量、近期请求/尝试、日志环形缓冲、最近 Playground 结果 | 内存，进程重启清空。 |
-| 结构化日志 | stdout JSON，需外部收集才能长期保存。 |
+| 结构化日志 | stdout JSON；可用 `logging.file_path` 同步写入磁盘，并保留一份 `.1` 备份。 |
 
 文件名以实际配置路径为前缀。监控保留跨热重载数据，不跨进程共享；Token 只统计上游报告值，不估算缺失用量。完整请求结果与收到响应头为止的尝试指标是不同口径。Playground 用量单独归类。最近一小时最多保留 10,000 请求/20,000 尝试，接口各返回最多 500 条。
 
@@ -284,6 +284,8 @@ API Key 页面支持创建、命名、启用、停用、删除。自动 Key 使�
 本地使用将 API 与管理监听在 loopback。网络访问须使用 HTTPS 并限制管理入口；可信反向代理应正确设置 `X-Forwarded-Proto`。限流使用直连对端地址，同一反向代理后的客户端共享限制。可执行文件本身提供 HTTP。
 
 配置和备份包含上游 Key、代理密码、OAuth Token，密码哈希不加密这些内容。限制文件权限，Windows 使用 ACL，分享源码时排除运行文件。`logging.dump_request_bodies` 默认关闭且需 debug 才输出，即使截断与脱敏仍可能暴露对话内容。Playground 和主动可用性探测会发送真实上游请求，可能消耗额度或 credits。
+
+`logging.file_path` 默认为空（关闭），可在日志设置中热更新。相对路径以配置文件所在目录为基准，保存时不会反复拼接目录。文件接收与 stdout 相同的已脱敏 JSON 记录，在约 32 MiB 的记录边界轮转为 `<路径>.1`，只保留一份备份；单条超大记录可超过阈值。打开或轮转失败不会中断控制台与内存日志，切换目标失败会保留原有 sink。文件在支持的平台使用 `0600` 权限，Windows 仍需单独限制 ACL。请求体转储仍可能包含敏感对话，普通文件追加不保证系统或断电故障下的持久性。
 
 ## 本地开发与核对
 

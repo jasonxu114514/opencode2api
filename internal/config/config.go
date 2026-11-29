@@ -9,6 +9,8 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 	"unicode"
@@ -250,6 +252,7 @@ func (b *AnonymousBackoffConfig) Normalize() error {
 type LoggingConfig struct {
 	Level    string `json:"level"`
 	RingSize int    `json:"ring_size"`
+	FilePath string `json:"file_path,omitempty"`
 	// DumpRequestBodies logs the exact bytes sent upstream (redacted, capped)
 	// so retry and translation problems can be diagnosed without patching the
 	// binary. Off by default: the bodies contain conversation content.
@@ -486,6 +489,10 @@ func Normalize(path string, cfg Config) (Config, error) {
 	if cfg.Logging.RingSize < 100 || cfg.Logging.RingSize > 50000 {
 		return Config{}, errors.New("logging.ring_size must be between 100 and 50000")
 	}
+	cfg.Logging.FilePath = strings.TrimSpace(cfg.Logging.FilePath)
+	if err := cfg.validateLogFilePath(path); err != nil {
+		return Config{}, err
+	}
 	if cfg.WebUI.Password != "" && len(cfg.WebUI.Password) < 10 {
 		return Config{}, errors.New("webui.password must contain at least 10 characters")
 	}
@@ -546,6 +553,45 @@ func remapServerKeyMetadata(cfg *Config) {
 		}
 		delete(cfg.ServerKeyMetadata, oldID)
 	}
+}
+
+func (cfg Config) LogFilePath(configPath string) string {
+	if cfg.Logging.FilePath == "" || filepath.IsAbs(cfg.Logging.FilePath) {
+		return cfg.Logging.FilePath
+	}
+	return filepath.Join(filepath.Dir(configPath), cfg.Logging.FilePath)
+}
+
+func (cfg Config) validateLogFilePath(configPath string) error {
+	if cfg.Logging.FilePath == "" || configPath == "" {
+		return nil
+	}
+	target, err := filepath.Abs(cfg.LogFilePath(configPath))
+	if err != nil {
+		return errors.New("logging.file_path could not be resolved")
+	}
+	base, err := filepath.Abs(configPath)
+	if err != nil {
+		return errors.New("configuration path could not be resolved")
+	}
+	protected := []string{base, base + ".bak", base + ".rotation.json", base + ".models.catalog.json", base + ".models.dev.json"}
+	fingerprint := Fingerprint(cfg.Upstream.Zen)
+	protected = append(protected, base+"."+fingerprint+".availability.json", base+"."+fingerprint[:10]+".availability.json")
+	if cfg.ProxyFile != "" {
+		proxyPath := cfg.ProxyFile
+		if !filepath.IsAbs(proxyPath) {
+			proxyPath = filepath.Join(filepath.Dir(base), proxyPath)
+		}
+		protected = append(protected, filepath.Clean(proxyPath))
+	}
+	for _, reserved := range protected {
+		for _, candidate := range []string{target, target + ".1"} {
+			if candidate == reserved || runtime.GOOS == "windows" && strings.EqualFold(candidate, reserved) {
+				return errors.New("logging.file_path and its rotation backup must not overwrite configuration or runtime data files")
+			}
+		}
+	}
+	return nil
 }
 
 // normalizeReasoning validates and canonicalizes the forced thinking level.

@@ -369,6 +369,8 @@ const DICTIONARY = {
       "config.performance.firstEvent": "First SSE event timeout (seconds, 0 disables)",
       "config.performance.level": "Log level",
       "config.performance.ring": "Log ring size",
+      "config.logging.file": "Log file path",
+      "config.logging.fileHint": "Empty disables file logging; relative paths resolve beside the configuration file. Rotates at record boundaries around 32 MiB, retaining one .1 backup.",
       "config.performance.dump":
         "Write outbound request dumps (masked, for tracing retries and conversions only)",
       "config.reload": "Reload from disk",
@@ -998,6 +1000,8 @@ const DICTIONARY = {
         "Timeout sự kiện SSE đầu tiên (giây, 0 để tắt)",
       "config.performance.level": "Mức log",
       "config.performance.ring": "Kích thước ring log",
+      "config.logging.file": "Đường dẫn tệp log",
+      "config.logging.fileHint": "Để trống để tắt; đường dẫn tương đối tính từ thư mục tệp cấu hình. Xoay log theo bản ghi khoảng 32 MiB, giữ một bản sao .1.",
       "config.performance.dump":
         "Ghi dump request đi ra (đã che, chỉ dùng để truy vết retry và chuyển đổi)",
       "config.reload": "Nạp lại từ đĩa",
@@ -1591,6 +1595,8 @@ const DICTIONARY = {
       "config.performance.firstEvent": "Timeout del primo evento SSE (secondi, 0 disabilita)",
       "config.performance.level": "Livello di log",
       "config.performance.ring": "Dimensione ring di log",
+      "config.logging.file": "Percorso del file di log",
+      "config.logging.fileHint": "Vuoto disattiva il log su file; i percorsi relativi partono dalla cartella della configurazione. Rotazione tra record intorno a 32 MiB, con una copia .1.",
       "config.performance.dump":
         "Scrivi i dump delle richieste in uscita (mascherati, solo per tracciare retry e conversioni)",
       "config.reload": "Ricarica dal disco",

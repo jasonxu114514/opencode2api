@@ -277,7 +277,7 @@ Configuration saves validate and construct a replacement runtime before applying
 | Model and metadata caches | `config.json.models.catalog.json`, `config.json.models.dev.json`. |
 | Availability and rotation | `config.json.<upstream-fingerprint>.availability.json`, `config.json.rotation.json`. |
 | Sessions, usage, recent requests/attempts, log ring, last Playground result | Memory; reset on process restart. |
-| Structured logs | JSON on stdout; retention requires an external collector. |
+| Structured logs | JSON on stdout; optional `logging.file_path` mirrors them to disk with one `.1` backup. |
 
 Names use the actual configuration path. Monitoring survives hot reloads but is not shared across processes. Token counts use upstream-reported usage; missing usage is not estimated. Request completion and upstream header-attempt metrics measure different things. Playground has a separate usage bucket. The recent-hour buffers retain at most 10,000 requests/20,000 attempts and return at most 500 of each.
 
@@ -286,6 +286,8 @@ Names use the actual configuration path. Monitoring survives hot reloads but is 
 Keep API and management listeners on loopback for local use. For network access, use HTTPS and restrict access to management. A trusted reverse proxy must set `X-Forwarded-Proto` consistently; rate limiting uses the direct peer, so clients behind one proxy share its limits. The executable itself serves HTTP.
 
 Configuration files and backups hold upstream keys, proxy passwords, and OAuth tokens; password hashing does not encrypt them. Restrict filesystem permissions (Windows ACLs when applicable) and exclude runtime files from source sharing. `logging.dump_request_bodies` is off by default and requires debug logging; even redacted, capped body dumps can reveal conversation content. Playground and availability probes send real upstream requests and can consume quota or credits.
+
+`logging.file_path` defaults to empty (disabled) and can be changed in the logging settings without restarting. Relative paths resolve beside the configuration file and stay relative when saved. The file receives the same redacted JSON records as stdout and rotates at record boundaries around 32 MiB to `<path>.1`, retaining one backup; one oversized record may exceed the threshold. Open or rotation failures do not stop console/in-memory logging; a failed retarget keeps the previous sink. Files use mode `0600` where supported; restrict Windows ACLs separately. Request-body dumps can still contain sensitive conversation text, and file appends do not guarantee durability through an operating-system or power failure.
 
 ## Local development and verification
 

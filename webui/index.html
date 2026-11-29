@@ -1214,6 +1214,11 @@
                       <input id="c-ring" type="number" />
                     </div>
                     <div class="field full">
+                      <label for="c-log-file" data-i18n="config.logging.file">日志文件路径</label>
+                      <input id="c-log-file" autocomplete="off" spellcheck="false" placeholder="logs/gateway.log" />
+                      <p class="section-caption" data-i18n="config.logging.fileHint">留空关闭；相对路径以配置文件所在目录为基准。32 MiB 按记录轮转，保留一份 .1 备份。</p>
+                    </div>
+                    <div class="field full">
                       <label class="check">
                         <input id="c-dump-bodies" type="checkbox" />
                         <span data-i18n="config.performance.dump">

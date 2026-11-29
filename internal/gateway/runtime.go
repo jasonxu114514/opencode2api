@@ -62,6 +62,7 @@ type RuntimeController struct {
 	hub                *telemetry.LogBroker
 	redactor           *config.Redactor
 	level              *slog.LevelVar
+	logFile            *telemetry.LogFile
 	current            atomic.Pointer[gatewayRuntime]
 	updateMu           sync.Mutex
 	oauthMu            sync.Mutex
@@ -94,9 +95,9 @@ type EffectiveListeners struct {
 // loads the persisted rotation state and the model catalog cache; and starts
 // the pricing metadata refresh and the free-model availability checks. It
 // fails when the rotation config does not validate against the catalog.
-func RuntimeManager(root context.Context, configPath string, cfg config.Config, logger *slog.Logger, monitor *telemetry.Metrics, hub *telemetry.LogBroker, redactor *config.Redactor, level *slog.LevelVar) (*RuntimeController, error) {
+func RuntimeManager(root context.Context, configPath string, cfg config.Config, logger *slog.Logger, monitor *telemetry.Metrics, hub *telemetry.LogBroker, redactor *config.Redactor, level *slog.LevelVar, logFile *telemetry.LogFile) (*RuntimeController, error) {
 	manager := &RuntimeController{
-		configPath: configPath, root: root, logger: logger, monitor: monitor, hub: hub, redactor: redactor, level: level,
+		configPath: configPath, root: root, logger: logger, monitor: monitor, hub: hub, redactor: redactor, level: level, logFile: logFile,
 		effective: EffectiveListeners{API: cfg.Listen, WebUI: cfg.WebUI.Listen, WebUIEnabled: cfg.WebUI.Enabled},
 	}
 	manager.metadata = modelcatalog.PricingStore(configPath, logger)
@@ -446,6 +447,11 @@ func (m *RuntimeController) applyLocked(candidate config.Config, persist bool) (
 	result.RestartRequired = len(result.RestartFields) > 0
 	m.redactor.Replace(normalized)
 	telemetry.SetLogLevel(m.level, normalized.Logging.Level)
+	if m.logFile != nil {
+		if err := m.logFile.Apply(normalized.LogFilePath(m.configPath)); err != nil {
+			m.logger.Warn("log file path could not be applied; previous sink retained", "component", "logging", "event", "log_file_open_failed", "error", err)
+		}
+	}
 	if current == nil || normalized.Logging.RingSize != current.config.Logging.RingSize {
 		m.hub.Resize(normalized.Logging.RingSize)
 	}

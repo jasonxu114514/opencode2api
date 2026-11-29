@@ -76,8 +76,13 @@ Key、代理、上游、超时、模型、偏好、reasoning 和日志设置热�
 | `webui.listen` | `0.0.0.0:8081`。 |
 | `logging.level` | `info`；支持 `debug`、`info`、`warn`、`error`。 |
 | `logging.ring_size` | `2000`；范围 100–50,000。 |
+| `logging.file_path` | 留空关闭落盘；相对路径以配置文件所在目录为基准，支持热更新。 |
 | `logging.dump_request_bodies` | `false`；还需 debug 才输出，每个准备好的请求体最多 64 KiB。 |
 | `models.active_probes` | `false`；真实流量提供默认可用性观察。 |
+
+日志文件接收与 stdout 相同的已脱敏 JSON 记录。页面可填写路径，清空即关闭；旧 API 客户端省略 `logging.file_path` 时保留当前值，明确传空字符串则关闭。保存与磁盘重载无需重启。打开或切换失败报告 `log_file_open_failed` 并保留原有 sink；写入或轮转失败通过独立的控制台/内存 handler 报告 `log_file_error`，不会递归写入故障文件。
+
+在约 32 MiB 的记录边界轮转，只保留 `<路径>.1`，不会拆开单条超大记录。新目录使用 `0700`、文件使用 `0600`（限平台支持），Windows 需单独配置 ACL。活动文件及备份不能覆盖配置、配置备份、已配置的代理文件与已知运行数据文件；拒绝符号链接和非普通文件目标。请求体转储仍含对话内容，磁盘日志应视为私密数据。每次追加不单独执行同步，不保证系统或断电故障下的持久性。
 
 ## Go OAuth 与 Zen PAYG OAuth
 
