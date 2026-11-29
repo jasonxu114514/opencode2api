@@ -27,6 +27,8 @@
   "models": {
     "refresh_seconds": 300,
     "protocols": {},
+    "aliases": {},
+    "strip_free_suffix": false,
     "free_only": false,
     "active_probes": false
   },

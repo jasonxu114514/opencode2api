@@ -192,8 +192,10 @@ type RetryConfig struct {
 // catalog refresh interval, and Protocols maps a model ID to the wire protocol
 // used upstream, overriding the one the catalog reports.
 type ModelsConfig struct {
-	RefreshSeconds int               `json:"refresh_seconds"`
-	Protocols      map[string]string `json:"protocols"`
+	RefreshSeconds  int               `json:"refresh_seconds"`
+	Protocols       map[string]string `json:"protocols"`
+	Aliases         map[string]string `json:"aliases,omitempty"`
+	StripFreeSuffix bool              `json:"strip_free_suffix,omitempty"`
 	// FreeOnly limits discovery and routing to free models, even when Zen or
 	// Go keys could serve paid ones. Free models may still fall back to keys.
 	FreeOnly bool `json:"free_only"`
@@ -511,6 +513,9 @@ func Normalize(path string, cfg Config) (Config, error) {
 	if err := cfg.Models.AnonymousBackoff.Normalize(); err != nil {
 		return Config{}, err
 	}
+	if err := normalizeModelAliases(&cfg); err != nil {
+		return Config{}, err
+	}
 	for model, protocol := range cfg.Models.Protocols {
 		if model == "" || !wire.Valid(wire.Protocol(protocol)) {
 			return Config{}, fmt.Errorf("models.protocols contains invalid mapping %q: %q", model, protocol)
@@ -648,6 +653,13 @@ func Clone(cfg Config) Config {
 			protocols[key] = value
 		}
 		cfg.Models.Protocols = protocols
+	}
+	if cfg.Models.Aliases != nil {
+		aliases := make(map[string]string, len(cfg.Models.Aliases))
+		for public, model := range cfg.Models.Aliases {
+			aliases[public] = model
+		}
+		cfg.Models.Aliases = aliases
 	}
 	if cfg.Reasoning.EffortByModel != nil {
 		efforts := make(map[string]string, len(cfg.Reasoning.EffortByModel))

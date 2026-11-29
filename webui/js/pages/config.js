@@ -105,6 +105,8 @@ function fillConfig(value) {
   $("#c-timeout").value = value.retry.timeout_seconds;
   $("#c-refresh").value = value.models.refresh_seconds;
   $("#c-protocols").value = JSON.stringify(value.models.protocols || {}, null, 2);
+  $("#c-model-aliases").value = JSON.stringify(value.models.aliases || {}, null, 2);
+  $("#c-strip-free-suffix").checked = !!value.models.strip_free_suffix;
   $("#c-free-only").checked = !!value.models.free_only;
   $("#c-active-probes").checked = !!value.models.active_probes;
   const reasoning = value.reasoning || {};
@@ -172,6 +174,8 @@ async function save(event) {
         ...current.models,
         refresh_seconds: numberValue("#c-refresh"),
         protocols: JSON.parse($("#c-protocols").value || "{}"),
+        aliases: JSON.parse($("#c-model-aliases").value || "{}"),
+        strip_free_suffix: $("#c-strip-free-suffix").checked,
         free_only: $("#c-free-only").checked,
         active_probes: $("#c-active-probes").checked,
       },

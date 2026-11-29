@@ -156,6 +156,8 @@ The gateway does not implement embeddings, file uploads, image generation, or Re
 | `upstream.anonymous` | `https://opencode.ai/inference` for anonymous traffic. |
 | `models.refresh_seconds` | `300`; model discovery interval. |
 | `models.protocols` | Per-model native-protocol overrides: `chat`, `responses`, `anthropic`, or `systemone`. |
+| `models.aliases` | `{}`; public model names mapped to upstream IDs. Discovery and responses use the requested alias; routing and metadata retain the upstream ID. |
+| `models.strip_free_suffix` | `false`; automatically publish routable `*-free` models without `-free` when the name is not reserved or already a known upstream ID. |
 | `models.free_only` | `false`; filters both model discovery and routing to free models. |
 | `models.active_probes` | `false`; optional synthetic free-model inference probes. |
 | `reasoning.effort` | Unset in built-in defaults; the example sets `high`. |
@@ -166,6 +168,10 @@ The gateway does not implement embeddings, file uploads, image generation, or Re
 Discovery combines upstream model lists with the OpenCode capability and price catalog at `https://models.opencode.ai/api.json`. It tracks native protocols per tier and exposes available context/token limits, prices, `native_protocol`, `supported_endpoints`, and reasoning metadata through `/v1/models`. Price/deprecation metadata refreshes every 24 hours; failed refreshes retain existing data. Prices are metadata, not a billing estimate or account balance.
 
 With manual keys, eligible free models can first use the anonymous lane when explicitly enabled, then the available keyed tiers in `prefer` order. Without anonymous access they use configured keys. Free eligibility comes from a case-insensitive `free` in the model ID or non-deprecated metadata with zero input and output cost; eligibility does not guarantee acceptance upstream. Paid models require an appropriate authenticated route. `models.free_only` also filters members of rotation groups.
+
+Model aliases only change client-facing names. For example, `"models": {"strip_free_suffix": true, "aliases": {"beam-pro": "beam-free"}}` publishes `beam-pro` for `beam-free` and strips `-free` from other available models when safe. Explicit aliases take priority; if several aliases point to one model, discovery publishes the lexicographically first and accepts all of them. Requests using original upstream IDs remain supported and echo that original name. Chat, Responses, Anthropic and System One replies preserve the requested alias, including model fields nested in streaming events. Pricing, reasoning overrides, quota tracking and rotation members continue to use upstream IDs.
+
+Alias names and targets must be nonempty and must not use a rotation group alias. Alias chains and names that shadow another configured or known upstream ID are rejected when the configuration is validated. Automatic names never shadow upstream IDs, explicit aliases or rotation group aliases. If a later catalog refresh introduces an upstream ID that conflicts with a saved alias, the upstream ID takes priority and that conflicting alias is no longer published; rename the alias before applying the configuration again. Automatic aliases are available only after their target is discovered and routable.
 
 OAuth routes follow separate rules: the selected OAuth tier owns the request, uses only its confirmed routes, and does not fall back to anonymous traffic, manual keys, or another tier after failure. Selecting Go OAuth never triggers a PAYG request on authorization failure, quota exhaustion, or 429. When both tiers serve a model, explicitly choosing `prefer: "zen"` permits the connected Zen PAYG route.
 

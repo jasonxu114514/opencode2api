@@ -1067,6 +1067,16 @@
                       <label for="c-protocols" data-i18n="config.upstream.protocols">模型协议覆盖（JSON）</label>
                       <textarea id="c-protocols" spellcheck="false">{}</textarea>
                     </div>
+                    <div class="field">
+                      <label for="c-model-aliases" data-i18n="config.upstream.aliases">模型公开别名（JSON：公开名 → 上游 ID）</label>
+                      <textarea id="c-model-aliases" spellcheck="false">{}</textarea>
+                    </div>
+                    <div class="field full">
+                      <label class="check">
+                        <input id="c-strip-free-suffix" type="checkbox" />
+                        <span data-i18n="config.upstream.stripFreeSuffix">自动去掉公开模型名的 -free 后缀（保留原始 ID 兼容）</span>
+                      </label>
+                    </div>
                     <div class="field full">
                       <label class="check">
                         <input id="c-free-only" type="checkbox" />

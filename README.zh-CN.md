@@ -156,6 +156,8 @@ Responses 历史中的 assistant reasoning、文本和函数调用会合并为 a
 | `upstream.anonymous` | 匿名通道默认使用 `https://opencode.ai/inference`。 |
 | `models.refresh_seconds` | `300`；模型发现间隔。 |
 | `models.protocols` | 按模型覆盖原生协议：`chat`、`responses`、`anthropic`、`systemone`。 |
+| `models.aliases` | `{}`；公开模型名到上游 ID 的映射，发现与响应使用别名，路由和元数据仍使用上游 ID。 |
+| `models.strip_free_suffix` | `false`；自动去掉可路由模型的 `-free` 后缀，但不占用保留名或已知上游 ID。 |
 | `models.free_only` | `false`；发现与路由均仅允许免费模型。 |
 | `models.active_probes` | `false`；可选的免费模型合成推理探测。 |
 | `reasoning.effort` | 内置默认未设置；示例设为 `high`。 |
@@ -166,6 +168,10 @@ Responses 历史中的 assistant reasoning、文本和函数调用会合并为 a
 模型发现结合上游目录与 `https://models.opencode.ai/api.json` 的 OpenCode 能力和价格目录，按 Tier 保存原生协议，并通过 `/v1/models` 提供已知的上下文/Token 上限、价格、`native_protocol`、`supported_endpoints` 与 reasoning 信息。价格及弃用元数据每 24 小时刷新，失败保留已有数据；价格元数据不是账单估算或账户余额。
 
 使用手动 Key 时，明确开启匿名后，符合条件的免费模型可先尝试匿名通道，再按 `prefer` 尝试可用 Key 池；匿名关闭时使用已配置 Key。模型 ID 不区分大小写包含 `free`，或元数据表明未弃用且输入/输出价格均为零，即可判为免费，但不保证上游接受。付费模型需要适当的认证通道。`models.free_only` 同时限制轮转组成员。
+
+模型别名只改变面向客户端的名称。例如 `"models": {"strip_free_suffix": true, "aliases": {"beam-pro": "beam-free"}}` 会把 `beam-free` 发布为 `beam-pro`，并在无冲突时为其他可用模型自动去掉 `-free`。手动别名优先；多个别名指向同一模型时，发现列表使用字典序最小的别名，所有别名均可请求。原始上游 ID 仍可使用，响应也保持该原始名称。Chat、Responses、Anthropic 和 System One 均回显请求别名，包括流式事件的嵌套模型字段。计价、思考强度覆盖、配额与轮转成员仍按上游 ID 处理。
+
+别名和目标不能为空，也不能使用轮转组别名。别名链以及遮蔽另一已配置或已知上游 ID 的名称会在配置校验时被拒绝。自动名称不会占用上游 ID、手动别名或轮转组别名。若后续目录刷新引入与已保存别名重名的上游 ID，原始上游 ID 优先，该冲突别名不再发布；再次应用配置前需修改别名。自动别名仅在目标已发现且可路由后可用。
 
 OAuth 另有规则：请求选择 OAuth 路由后，只使用该 Tier 已确认的路由，不因失败改走匿名、手动 Key 或其他 Tier。Go OAuth 授权失败、额度耗尽或返回 429，均不会触发 PAYG 请求。两类通道都能服务同一模型时，明确选择 `prefer: "zen"` 允许使用已连接的 Zen PAYG 通道。
 

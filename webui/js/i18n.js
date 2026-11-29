@@ -347,6 +347,8 @@ const DICTIONARY = {
       "config.upstream.timeout": "Request timeout (seconds)",
       "config.upstream.refresh": "Model refresh interval (seconds)",
       "config.upstream.protocols": "Model protocol overrides (JSON)",
+      "config.upstream.aliases": "Public model aliases (JSON: public name → upstream ID)",
+      "config.upstream.stripFreeSuffix": "Strip -free from public model names (upstream IDs remain accepted)",
       "config.reasoning.title": "Thinking effort",
       "config.reasoning.caption":
         "Applied only when the client does not specify an effort; per-model overrides take priority. Choosing “Off” removes reasoning for requests that do not ask for it.",
@@ -973,6 +975,8 @@ const DICTIONARY = {
       "config.upstream.timeout": "Timeout của request (giây)",
       "config.upstream.refresh": "Làm mới mô hình (giây)",
       "config.upstream.protocols": "Ghi đè giao thức mô hình (JSON)",
+      "config.upstream.aliases": "Bí danh mô hình (JSON: tên công khai → ID upstream)",
+      "config.upstream.stripFreeSuffix": "Bỏ hậu tố -free khỏi tên công khai (vẫn nhận ID upstream)",
       "config.reasoning.title": "Cường độ Thinking",
       "config.reasoning.caption":
         "Chỉ áp dụng khi client không chỉ định rõ; có thể ghi đè theo từng mô hình. Chọn “Tắt” sẽ bỏ reasoning cho các request không yêu cầu rõ.",
@@ -1564,6 +1568,8 @@ const DICTIONARY = {
       "config.upstream.timeout": "Timeout richiesta (secondi)",
       "config.upstream.refresh": "Intervallo di refresh modelli (secondi)",
       "config.upstream.protocols": "Override protocollo modello (JSON)",
+      "config.upstream.aliases": "Alias pubblici (JSON: nome pubblico → ID upstream)",
+      "config.upstream.stripFreeSuffix": "Rimuovi -free dai nomi pubblici (gli ID upstream restano validi)",
       "config.reasoning.title": "Livello di ragionamento",
       "config.reasoning.caption":
         "Applicato solo quando il client non specifica un livello di ragionamento; gli override per modello hanno priorità. Scegliere “Disattivo” rimuove il ragionamento per le richieste che non lo richiedono.",

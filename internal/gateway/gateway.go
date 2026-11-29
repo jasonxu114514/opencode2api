@@ -319,6 +319,13 @@ func (g *Gateway) handleInference(external wire.Protocol) http.HandlerFunc {
 			g.handleRotation(w, r, external, payload, id, model)
 			return
 		}
+		model, publicModel := g.resolveModel(model)
+		if model != publicModel {
+			payload["model"] = model
+			if meta != nil {
+				meta.Model, meta.ModelAlias = model, publicModel
+			}
+		}
 		oauthModel := false
 		for _, connection := range []*oauth.Connection{g.cfg.GoOAuth, g.cfg.ZenOAuth} {
 			if connection != nil {
@@ -371,15 +378,15 @@ func (g *Gateway) handleInference(external wire.Protocol) http.HandlerFunc {
 				wire.WriteError(w, external, http.StatusBadRequest, "this model uses System One decisions, not chat; send state and typed questions to /v1/systemone", "invalid_request_error", "model")
 				return
 			}
-			if strippedEnvironment {
+			if strippedEnvironment || model != publicModel {
 				// This path forwards raw bytes rather than converting payload.
-				body, err = jsonutil.Marshal(payload)
+				body, err = rewriteModelBody(body, model, strippedEnvironment)
 				if err != nil {
 					wire.WriteError(w, external, http.StatusBadRequest, "request body could not be encoded", "invalid_request_error", "")
 					return
 				}
 			}
-			g.forwardSystemOne(w, r, body, payload, model, route)
+			g.forwardSystemOne(w, r, body, payload, model, publicModel, route)
 			return
 		}
 		bodies, err := g.prepareRouteBodies(external, route, payload)
@@ -491,6 +498,7 @@ func (g *Gateway) handleInference(external wire.Protocol) http.HandlerFunc {
 			w.Header().Set("Cache-Control", "no-cache")
 			w.Header().Set("X-Accel-Buffering", "no")
 			streamBody := wire.RenameStreamReader(resp.Body, upstreamRoute.Protocol, toolRenames)
+			streamBody = wire.RenameStreamModel(streamBody, model, publicModel)
 			var usage wire.Usage
 			var usageReported bool
 			if external == upstreamRoute.Protocol {
@@ -498,10 +506,10 @@ func (g *Gateway) handleInference(external wire.Protocol) http.HandlerFunc {
 				if flusher, ok := w.(http.Flusher); ok {
 					streamWriter = &deferredStreamWriter{ResponseWriter: w, flusher: flusher, status: resp.StatusCode}
 				}
-				usage, usageReported, err = wire.ForwardStream(r.Context(), streamWriter, streamBody, upstreamRoute.Protocol, model)
+				usage, usageReported, err = wire.ForwardStream(r.Context(), streamWriter, streamBody, upstreamRoute.Protocol, publicModel)
 			} else {
 				w.WriteHeader(resp.StatusCode)
-				usage, usageReported, err = wire.TranscodeStream(r.Context(), w, streamBody, upstreamRoute.Protocol, external, model)
+				usage, usageReported, err = wire.TranscodeStream(r.Context(), w, streamBody, upstreamRoute.Protocol, external, publicModel)
 			}
 			if meta != nil {
 				meta.Usage, meta.UsageReported = usage, usageReported
@@ -551,6 +559,7 @@ func (g *Gateway) handleInference(external wire.Protocol) http.HandlerFunc {
 				return
 			}
 		}
+		responseBody = wire.RenameResponseModel(responseBody, model, publicModel)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(resp.StatusCode)
 		_, _ = w.Write(responseBody)
@@ -604,13 +613,6 @@ func (g *Gateway) handleSystemOne(w http.ResponseWriter, r *http.Request) {
 		wire.WriteError(w, wire.SystemOne, http.StatusBadRequest, err.Error(), "invalid_request_error", "client_environment")
 		return
 	}
-	if strippedEnvironment {
-		body, err = jsonutil.Marshal(payload)
-		if err != nil {
-			wire.WriteError(w, wire.SystemOne, http.StatusBadRequest, "request body could not be encoded", "invalid_request_error", "")
-			return
-		}
-	}
 	model := jsonutil.StringAt(payload, "model")
 	if meta := telemetry.MetaFromRequest(r); meta != nil {
 		meta.Model = model
@@ -618,6 +620,17 @@ func (g *Gateway) handleSystemOne(w http.ResponseWriter, r *http.Request) {
 	if model == "" {
 		wire.WriteError(w, wire.SystemOne, http.StatusBadRequest, "model is required", "invalid_request_error", "model")
 		return
+	}
+	model, publicModel := g.resolveModel(model)
+	if model != publicModel {
+		payload["model"] = model
+	}
+	if strippedEnvironment || model != publicModel {
+		body, err = rewriteModelBody(body, model, strippedEnvironment)
+		if err != nil {
+			wire.WriteError(w, wire.SystemOne, http.StatusBadRequest, "request body could not be encoded", "invalid_request_error", "")
+			return
+		}
 	}
 	if !g.catalog.Supported(model) {
 		// Same split as the chat path: a model the catalog has never heard of
@@ -639,7 +652,7 @@ func (g *Gateway) handleSystemOne(w http.ResponseWriter, r *http.Request) {
 		wire.WriteError(w, wire.SystemOne, http.StatusBadRequest, fmt.Sprintf("the model does not use the %s protocol", wire.SystemOne), "invalid_request_error", "model")
 		return
 	}
-	g.forwardSystemOne(w, r, body, payload, model, route)
+	g.forwardSystemOne(w, r, body, payload, model, publicModel, route)
 }
 
 // forwardSystemOne relays a System One decision payload verbatim to the
@@ -647,10 +660,13 @@ func (g *Gateway) handleSystemOne(w http.ResponseWriter, r *http.Request) {
 // The payload pairs a free-form state with typed questions, which no
 // message-shaped upstream protocol accepts, so it is never translated. Answers
 // are non-streaming today; a streaming upstream reply is still relayed.
-func (g *Gateway) forwardSystemOne(w http.ResponseWriter, r *http.Request, body []byte, payload map[string]any, model string, route models.Route) {
+func (g *Gateway) forwardSystemOne(w http.ResponseWriter, r *http.Request, body []byte, payload map[string]any, model, publicModel string, route models.Route) {
 	meta := telemetry.MetaFromRequest(r)
 	if meta != nil {
 		meta.Model = model
+		if model != publicModel {
+			meta.ModelAlias = publicModel
+		}
 		meta.Tier = string(route.Tier)
 		meta.Protocol = route.Protocol
 	}
@@ -720,7 +736,7 @@ func (g *Gateway) forwardSystemOne(w http.ResponseWriter, r *http.Request, body 
 		w.Header().Set("Content-Type", contentType)
 		w.Header().Set("Cache-Control", "no-cache")
 		w.WriteHeader(resp.StatusCode)
-		_, _ = io.Copy(w, resp.Body)
+		_, _ = io.Copy(w, wire.RenameStreamModel(resp.Body, model, publicModel))
 		return
 	}
 	responseBody, err := io.ReadAll(io.LimitReader(resp.Body, (64<<20)+1))
@@ -735,6 +751,7 @@ func (g *Gateway) forwardSystemOne(w http.ResponseWriter, r *http.Request, body 
 	if usage, reported := wire.ResponseUsage(upstreamRoute.Protocol, responseBody); meta != nil {
 		meta.Usage, meta.UsageReported = usage, reported
 	}
+	responseBody = wire.RenameResponseModel(responseBody, model, publicModel)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(responseBody)

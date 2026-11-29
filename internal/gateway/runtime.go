@@ -146,6 +146,12 @@ func RuntimeManager(root context.Context, configPath string, cfg config.Config, 
 		}
 	}
 	runtime.gateway.restoreOAuthCatalog()
+	if err := runtime.gateway.validateModelAliases(); err != nil {
+		if runtime.warpCreated && runtime.warpPool != nil {
+			runtime.warpPool.Close()
+		}
+		return nil, err
+	}
 	if err := cfg.Rotation.Validate(runtime.gateway.catalog.List()); err != nil {
 		if runtime.warpCreated && runtime.warpPool != nil {
 			runtime.warpPool.Close()
@@ -405,6 +411,12 @@ func (m *RuntimeController) applyLocked(candidate config.Config, persist bool) (
 		next.gateway.catalog.CopyState(current.gateway.catalog)
 	}
 	next.gateway.restoreOAuthCatalog()
+	if err := next.gateway.validateModelAliases(); err != nil {
+		if next.warpCreated && next.warpPool != nil {
+			next.warpPool.Close()
+		}
+		return ApplyResult{}, err
+	}
 	if err := normalized.Rotation.Validate(next.gateway.catalog.List()); err != nil {
 		if next.warpCreated && next.warpPool != nil {
 			next.warpPool.Close()
