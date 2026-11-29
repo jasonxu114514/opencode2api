@@ -192,6 +192,8 @@ Key、代理、上游、超时、模型、偏好、reasoning 和日志设置热�
 
 WARP 默认关闭。开启后免费匿名/手动 Zen 请求及对应目录/探测使用进程内隧道；Go、付费与 OAuth 保持代理路由。需要 Cloudflare UDP `2408`，不需要 TUN 或改路由表。`warp.pool_size` 为 1–32 的并发出口上限（默认 2），`warp.stack` 默认为 `ipv6`，也可 `ipv4`/`dual`。初始化失败拒绝启动或候选配置，不静默改走代理。
 
+配置页面可显式开启 `warp.proxy_fallback`（默认 `false`），仅在客户端／请求预算仍有效，且匿名推理遇到 WARP 429、IP 滥用封锁或明确出口不可用时回退。已配置直连可能暴露主机公网 IP。内部密钥专用直连、OAuth／手动 Key 策略、目录／探测与固定出口诊断不受影响；不绕过 WARP 初始化失败，也不保证等待出口耗尽预算后仍有回退机会。
+
 出口 403/429 可触发退役与补充，重试仍受预算限制；更换出口不保证额外额度。IPv6 `/64`、IPv4 `/32` 出口按网段去重/冷却。`warp.source_ipv6` 要求 IPv6 堆栈、`/64` 或更短前缀；Linux 使用 `IPV6_FREEBIND`，Windows 必须已分配所选源地址。该设置不会配置主机网络。`/healthz` 只提供 WARP 状态/数量，`/api/monitor` 的 `resources.warp` 另含出口信息。
 
 ## SOTA / Sweet 轮转

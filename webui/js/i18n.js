@@ -269,6 +269,7 @@ const DICTIONARY = {
       "config.secrets.reveal": "Reveal after re-verification",
       "config.secrets.anonymous": "Enable the Zen anonymous channel",
       "config.secrets.keysDirect": "Pin manual upstream keys to direct egress (explicit proxy bindings take priority)",
+      "config.warp.fallback": "Allow anonymous WARP fallback to configured proxies/direct on rate limits, IP blocks or explicit unavailability",
       "config.secrets.anonymousWarning": "Anonymous access is disabled by default and may be heavily blocked upstream. Prefer a Zen API key. Enabling anonymous access does not guarantee availability or automatically change your current settings.",
       "config.secrets.add": "One key per line",
       "config.proxy.title": "Proxy nodes",
@@ -955,6 +956,7 @@ const DICTIONARY = {
       "config.secrets.reveal": "Xem sau khi xác minh lại",
       "config.secrets.anonymous": "Bật kênh ẩn danh Zen",
       "config.secrets.keysDirect": "Ghim khóa thượng nguồn thủ công vào kết nối trực tiếp (ưu tiên liên kết proxy rõ ràng)",
+      "config.warp.fallback": "Cho phép WARP ẩn danh chuyển sang proxy/kết nối trực tiếp đã cấu hình khi bị giới hạn, chặn IP hoặc không khả dụng",
       "config.secrets.add": "Mỗi dòng thêm một key",
       "config.proxy.title": "Nút Proxy",
       "config.proxy.caption":
@@ -1552,6 +1554,7 @@ const DICTIONARY = {
       "config.secrets.reveal": "Mostra dopo nuova verifica",
       "config.secrets.anonymous": "Abilita il canale anonimo Zen",
       "config.secrets.keysDirect": "Vincola le chiavi upstream manuali alla connessione diretta (i vincoli proxy espliciti hanno priorità)",
+      "config.warp.fallback": "Consenti il ripiego WARP anonimo sui proxy/connessioni dirette configurati in caso di limiti, blocchi IP o indisponibilità esplicita",
       "config.secrets.add": "Una chiave per riga",
       "config.proxy.title": "Nodi proxy",
       "config.proxy.caption":

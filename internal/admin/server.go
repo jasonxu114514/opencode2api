@@ -212,6 +212,11 @@ type LoggingUpdate struct {
 	FilePath *string `json:"file_path,omitempty"`
 }
 
+type WarpUpdate struct {
+	config.WarpConfig
+	ProxyFallback *bool `json:"proxy_fallback,omitempty"`
+}
+
 type RetryUpdate struct {
 	config.RetryConfig
 	StreamResumeEnabled     *bool `json:"stream_resume_enabled,omitempty"`
@@ -229,7 +234,7 @@ type ConfigUpdate struct {
 	GoKeys        []SecretInput            `json:"go_keys"`
 	Anonymous     bool                     `json:"anonymous"`
 	KeysDirect    *bool                    `json:"keys_direct,omitempty"`
-	Warp          config.WarpConfig        `json:"warp"`
+	Warp          WarpUpdate               `json:"warp"`
 	Proxies       []SecretInput            `json:"proxies"`
 	ProxyFile     string                   `json:"proxyfile"`
 	ProxyBindings map[string]string        `json:"proxy_bindings,omitempty"`
@@ -295,7 +300,7 @@ func (a *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		Rotation:          current.Rotation,
 		GoOAuth:           current.GoOAuth,
 		ZenOAuth:          current.ZenOAuth,
-		Listen:            update.Listen, ServerKeys: serverKeys, ZenKeys: zenKeys, GoKeys: goKeys, Anonymous: update.Anonymous, Warp: update.Warp, Proxies: proxies, ProxyFile: update.ProxyFile,
+		Listen:            update.Listen, ServerKeys: serverKeys, ZenKeys: zenKeys, GoKeys: goKeys, Anonymous: update.Anonymous, Warp: update.Warp.WarpConfig, Proxies: proxies, ProxyFile: update.ProxyFile,
 		ProxyBindings: proxyBindings,
 		KeysDirect:    current.KeysDirect,
 		Upstream:      update.Upstream, Retry: update.Retry.RetryConfig, Models: update.Models.ModelsConfig, Performance: update.Performance, Logging: update.Logging.LoggingConfig, Prefer: update.Prefer,
@@ -310,6 +315,10 @@ func (a *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		candidate.ZenOAuth = latest.ZenOAuth
 		candidate.ServerKeyMetadata = latest.ServerKeyMetadata
 		candidate.Rotation = latest.Rotation
+		candidate.Warp.ProxyFallback = latest.Warp.ProxyFallback
+		if update.Warp.ProxyFallback != nil {
+			candidate.Warp.ProxyFallback = *update.Warp.ProxyFallback
+		}
 		candidate.Retry.StreamResumeEnabled = latest.Retry.StreamResumeEnabled
 		if update.Retry.StreamResumeEnabled != nil {
 			candidate.Retry.StreamResumeEnabled = *update.Retry.StreamResumeEnabled

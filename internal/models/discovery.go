@@ -65,6 +65,7 @@ type capabilityProvider struct {
 
 type capabilityModel struct {
 	ID               string                     `json:"id"`
+	Status           string                     `json:"status"`
 	Provider         *capabilityModelProvider   `json:"provider"`
 	Limit            *capabilityModelLimit      `json:"limit"`
 	Reasoning        bool                       `json:"reasoning"`
@@ -168,6 +169,7 @@ func FetchCapabilities(ctx context.Context, client *http.Client, endpoint string
 		Unsupported: map[config.Tier]map[string]bool{config.TierZen: {}, config.TierGo: {}},
 		Metadata:    map[config.Tier]map[string]Metadata{config.TierZen: {}, config.TierGo: {}},
 	}
+	deprecated := map[config.Tier]map[string]bool{config.TierZen: {}, config.TierGo: {}}
 	for providerID, provider := range providers {
 		tier, ok := capabilityTier(providerID, provider.API)
 		if !ok {
@@ -176,6 +178,10 @@ func FetchCapabilities(ctx context.Context, client *http.Client, endpoint string
 		for modelID, model := range provider.Models {
 			if model.ID != "" {
 				modelID = model.ID
+			}
+			if strings.EqualFold(strings.TrimSpace(model.Status), "deprecated") {
+				deprecated[tier][modelID] = true
+				continue
 			}
 			npm := provider.NPM
 			if model.Provider != nil && model.Provider.NPM != "" {
@@ -187,6 +193,13 @@ func FetchCapabilities(ctx context.Context, client *http.Client, endpoint string
 				result.Unsupported[tier][modelID] = true
 			}
 			result.Metadata[tier][modelID] = model.metadata()
+		}
+	}
+	for tier, models := range deprecated {
+		for modelID := range models {
+			delete(result.Protocols[tier], modelID)
+			delete(result.Unsupported[tier], modelID)
+			delete(result.Metadata[tier], modelID)
 		}
 	}
 	// The machine catalog is the primary source. The upstream endpoint tables
@@ -207,11 +220,14 @@ func FetchCapabilities(ctx context.Context, client *http.Client, endpoint string
 			continue
 		}
 		for modelID, protocol := range protocols {
+			if deprecated[doc.tier][modelID] {
+				continue
+			}
 			result.Protocols[doc.tier][modelID] = protocol
 			delete(result.Unsupported[doc.tier], modelID)
 		}
 	}
-	if len(result.Protocols[config.TierZen]) == 0 && len(result.Protocols[config.TierGo]) == 0 && len(result.Unsupported[config.TierZen]) == 0 && len(result.Unsupported[config.TierGo]) == 0 {
+	if len(result.Protocols[config.TierZen]) == 0 && len(result.Protocols[config.TierGo]) == 0 && len(result.Unsupported[config.TierZen]) == 0 && len(result.Unsupported[config.TierGo]) == 0 && len(deprecated[config.TierZen]) == 0 && len(deprecated[config.TierGo]) == 0 {
 		return Capabilities{}, errors.New("OpenCode capability endpoint returned no Zen or Go models")
 	}
 	return result, nil

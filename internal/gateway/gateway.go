@@ -334,16 +334,10 @@ func (g *Gateway) handleInference(external wire.Protocol) http.HandlerFunc {
 			}
 		}
 		if !oauthModel && !g.catalog.Supported(model) {
-			// A model the catalog has never heard of is a bad model NAME: 404
-			// tells a client to pick a different model. A model the catalog
-			// knows but cannot serve is a capability or routing problem, and
-			// the old 400 phrasing ("the model uses an upstream protocol that
-			// opencode2api does not expose") is accurate for it. The old code
-			// returned that 400 for BOTH, so a request for a model the
-			// upstream retired (it answers 410 Gone) looked like a gateway
-			// capability bug and clients retried forever.
-			if g.catalog.Known(model) {
+			if g.catalog.HasUnsupportedProtocol(model) {
 				wire.WriteError(w, external, http.StatusBadRequest, "the model uses an upstream protocol that opencode2api does not expose", "invalid_request_error", "model")
+			} else if g.catalog.Known(model) {
+				wire.WriteError(w, external, http.StatusGone, fmt.Sprintf("model %q is retired or unavailable in the upstream catalog", publicModel), "model_not_found", "model")
 			} else {
 				wire.WriteError(w, external, http.StatusNotFound, fmt.Sprintf("model %q was not found in the upstream model catalog", model), "model_not_found", "model")
 			}
@@ -645,11 +639,10 @@ func (g *Gateway) handleSystemOne(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if !g.catalog.Supported(model) {
-		// Same split as the chat path: a model the catalog has never heard of
-		// is a bad model NAME (404), a model it knows but cannot serve is a
-		// capability or routing problem (400).
-		if g.catalog.Known(model) {
+		if g.catalog.HasUnsupportedProtocol(model) {
 			wire.WriteError(w, wire.SystemOne, http.StatusBadRequest, "the model uses an upstream protocol that opencode2api does not expose", "invalid_request_error", "model")
+		} else if g.catalog.Known(model) {
+			wire.WriteError(w, wire.SystemOne, http.StatusGone, fmt.Sprintf("model %q is retired or unavailable in the upstream catalog", publicModel), "model_not_found", "model")
 		} else {
 			wire.WriteError(w, wire.SystemOne, http.StatusNotFound, fmt.Sprintf("model %q was not found in the upstream model catalog", model), "model_not_found", "model")
 		}

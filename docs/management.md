@@ -193,6 +193,8 @@ For bulk cleanup, only `unavailable` is a confirmed-unavailable filter for that 
 
 WARP is disabled by default. When enabled, free anonymous/manual-Zen requests and their discovery/probe paths use an in-process tunnel. Go, paid, and OAuth routes retain proxy routing. It needs outbound Cloudflare UDP on port `2408`, without TUN or routing-table changes. `warp.pool_size` is a concurrency-driven exit ceiling of 1–32 (default 2). `warp.stack` defaults to `ipv6`, with `ipv4`/`dual` also available. Initialization failure rejects startup or the candidate configuration without silently falling back to proxies.
 
+The configuration page can explicitly enable `warp.proxy_fallback` (default `false`) for anonymous inference only. Eligible failures are WARP 429, an IP-abuse block, or explicit egress unavailability, while the original client/request budget remains active. Configured direct routes may reveal the host's public IP. Key-only injected direct routes, OAuth/manual-key policy, catalog/probe paths, and pinned diagnostics are unaffected. This does not bypass WARP initialization failure or guarantee fallback when waiting for an exit exhausts the request budget.
+
 Exit statuses 403/429 can trigger retirement and replacement, with retries still bounded by their budget. A new exit does not guarantee additional quota. IPv6 `/64` and IPv4 `/32` egress blocks are deduplicated/cooled. `warp.source_ipv6` requires the IPv6 stack and a prefix of `/64` or shorter. Linux uses `IPV6_FREEBIND`; Windows requires the selected source addresses to be assigned already. This setting does not configure host networking. `/healthz` reports WARP state/counts only; `resources.warp` in `/api/monitor` also contains exit information.
 
 ## SOTA / Sweet rotation

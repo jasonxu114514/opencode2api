@@ -1021,6 +1021,12 @@
                         仅在使用 IPv6 网络栈时生效。每个 WARP 出口从该前缀取一个源地址出网，换出口即换公网地址；留空则共用本机默认源地址。
                       </p>
                     </div>
+                    <div class="field full">
+                      <label class="check">
+                        <input id="c-warp-fallback" type="checkbox" />
+                        <span data-i18n="config.warp.fallback">匿名 WARP 限流、IP 封锁或明确不可用时，允许回退至已配置代理／直连</span>
+                      </label>
+                    </div>
                   </div>
                 </section>
               </div>

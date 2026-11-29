@@ -81,9 +81,10 @@ type ReasoningConfig struct {
 // is fail-closed: a configuration that enables WARP is rejected when no exit
 // can be established.
 type WarpConfig struct {
-	Enabled  bool   `json:"enabled"`
-	PoolSize int    `json:"pool_size,omitempty"`
-	Stack    string `json:"stack,omitempty"`
+	Enabled       bool   `json:"enabled"`
+	PoolSize      int    `json:"pool_size,omitempty"`
+	Stack         string `json:"stack,omitempty"`
+	ProxyFallback bool   `json:"proxy_fallback,omitempty"`
 	// SourceIPv6 is an outer IPv6 prefix (usually a routed /64) each WARP exit
 	// binds its WireGuard socket to. Rotating the source is what gives a
 	// replacement exit a new public egress; without it, exits share one

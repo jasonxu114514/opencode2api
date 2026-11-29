@@ -445,15 +445,44 @@ func (g *Gateway) maxAnonymousExits() int {
 // tiers. It returns the last response (body still open), else the last error,
 // plus the number of attempts made.
 func (g *Gateway) doAnonymousUpstream(ctx context.Context, route models.Route, bodies map[config.Tier][]byte, ids identity.RequestIDs, attemptOffset int) (response *http.Response, resultErr error, resultAttempts int) {
-	if g.usesWARP(route.ID, config.TierZen, true) {
-		return g.doWarpAnonymousUpstream(ctx, route, bodies, ids, attemptOffset)
-	}
-	// The breaker holds the lane shut for an hour-scale window after repeated
-	// failures: poking a flagged upstream again would only extend the block.
 	if !g.anonymous.AllowAttempt() {
 		return nil, errAnonymousLanePaused, 0
 	}
 	defer g.anonymous.ReleaseProbe()
+	if !g.usesWARP(route.ID, config.TierZen, true) {
+		return g.doAnonymousProxyUpstream(ctx, route, bodies, ids, attemptOffset)
+	}
+	fallback := g.cfg.Warp.ProxyFallback && g.anonymous.Len() > 0 && !isDiagnosticRequest(ctx)
+	if _, pinned := relayOverrideFrom(ctx); pinned {
+		fallback = false
+	}
+	warpResponse, warpErr, warpAttempts := g.doWarpAnonymousUpstream(ctx, route, bodies, ids, attemptOffset, fallback)
+	if !fallback || !shouldFallbackWARP(ctx, warpResponse, warpErr) {
+		return warpResponse, warpErr, warpAttempts
+	}
+	g.logger.Warn("WARP anonymous egress exhausted; trying explicitly enabled proxy fallback", "component", "upstream", "event", "warp_proxy_fallback", "request_id", ids.Request, "warp_attempts", warpAttempts, "warp_status", upstreamStatus(warpResponse))
+	bufferRetryResponse(warpResponse)
+	proxyResponse, proxyErr, proxyAttempts := g.doAnonymousProxyUpstream(ctx, route, bodies, ids, attemptOffset+warpAttempts)
+	if proxyResponse != nil {
+		if warpResponse != nil && warpResponse != proxyResponse {
+			_ = warpResponse.Body.Close()
+		}
+		return proxyResponse, proxyErr, warpAttempts + proxyAttempts
+	}
+	if proxyErr != nil {
+		return warpResponse, proxyErr, warpAttempts + proxyAttempts
+	}
+	return warpResponse, warpErr, warpAttempts + proxyAttempts
+}
+
+func shouldFallbackWARP(ctx context.Context, response *http.Response, err error) bool {
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errDeterministicClientRejection) || errors.Is(err, errAnonymousLanePaused) {
+		return false
+	}
+	return response != nil && response.StatusCode == http.StatusTooManyRequests || errors.Is(err, errFreeTierIPBlocked) || errors.Is(err, errWARPUnavailable)
+}
+
+func (g *Gateway) doAnonymousProxyUpstream(ctx context.Context, route models.Route, bodies map[config.Tier][]byte, ids identity.RequestIDs, attemptOffset int) (response *http.Response, resultErr error, resultAttempts int) {
 	var lastResponse *http.Response
 	defer func() {
 		if lastResponse != nil && lastResponse != response {

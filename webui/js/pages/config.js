@@ -95,6 +95,7 @@ function fillConfig(value) {
   $("#c-keys-direct").checked = !!value.keys_direct;
   const warp = value.warp || {};
   $("#c-warp-enabled").checked = !!warp.enabled;
+  $("#c-warp-fallback").checked = !!warp.proxy_fallback;
   $("#c-warp-pool").value = warp.pool_size || 2;
   $("#c-warp-stack").value = warp.stack || "ipv6";
   $("#c-warp-source").value = warp.source_ipv6 || "";
@@ -165,6 +166,7 @@ async function save(event) {
       keys_direct: $("#c-keys-direct").checked,
       warp: {
         enabled: $("#c-warp-enabled").checked,
+        proxy_fallback: $("#c-warp-fallback").checked,
         pool_size: numberValue("#c-warp-pool"),
         stack: $("#c-warp-stack").value,
         source_ipv6: $("#c-warp-source").value.trim(),
