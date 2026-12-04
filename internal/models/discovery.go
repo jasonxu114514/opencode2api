@@ -22,8 +22,8 @@ import (
 // FetchProtocolDocs.
 const (
 	CapabilitiesURL = "https://models.opencode.ai/api.json"
-	ZenDocsURL      = "https://raw.githubusercontent.com/anomalyco/opencode/dev/packages/web/src/content/docs/zen.mdx"
-	GoDocsURL       = "https://raw.githubusercontent.com/anomalyco/opencode/dev/packages/web/src/content/docs/go.mdx"
+	ZenDocsURL      = "https://raw.githubusercontent.com/anomalyco/opencode/dev/services/site/src/docs/content/console/models.mdx"
+	GoDocsURL       = "https://raw.githubusercontent.com/anomalyco/opencode/dev/services/site/src/docs/content/console/go.mdx"
 	// V1Base is the v1 lane's origin: the /zen console (serving /zen/v1/*) that
 	// expects the OpenCode 1.x request shape. It is the default keyed Zen
 	// upstream and the anonymous lane's fallback after the v2 /inference
