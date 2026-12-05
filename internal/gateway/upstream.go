@@ -1396,8 +1396,11 @@ func v2EndpointPath(baseURL string, protocol wire.Protocol) string {
 		return wire.Path(protocol)
 	}
 	family := "openai"
-	if protocol == wire.Anthropic {
+	switch protocol {
+	case wire.Anthropic:
 		family = "anthropic"
+	case wire.SystemOne:
+		family = "systemone"
 	}
 	return "/" + family + wire.Path(protocol)
 }
