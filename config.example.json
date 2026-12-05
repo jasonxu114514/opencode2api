@@ -64,7 +64,9 @@
   "prefer": "go",
   "reasoning": {
     "effort": "high",
-    "effort_by_model": {}
+    "effort_by_model": {
+      "tinsel-alpha-free": "max"
+    }
   },
   "rotation": {
     "sota": {
