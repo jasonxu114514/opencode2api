@@ -11,9 +11,14 @@ import (
 
 // The free tier accepts only agent-shaped requests, and its abuse checks expect
 // the system prompt the official CLI sends. These assets are the CLI's own
-// wording: the v1 text for /zen (OpenCode 1.x tool names) and the v2 text for
-// /inference and /zen/go (OpenCode 2.x tool names). The v2 file is the v1 file
-// with the tool names the 2.x CLI uses.
+// wording, captured from the releases the gateway claims to be on: the 1.19.3
+// text for /zen and the 2.1.1 text for /inference and /zen/go.
+//
+// The 2.x prompt is not the 1.x prompt with renamed tools. It is a shorter
+// harness-oriented text, and the CLI composes it with a separate date part, an
+// <env> block without the "You are powered by" line, and a skill listing keyed
+// by id instead of location. Serving the 1.x wording on a body that reports a
+// 2.x User-Agent is what made shaped requests read as non-OpenCode traffic.
 //
 //go:embed opencode_prompt_v1.txt
 var opencodePromptV1 string
@@ -21,13 +26,21 @@ var opencodePromptV1 string
 //go:embed opencode_prompt_v2.txt
 var opencodePromptV2 string
 
-// opencodePromptMarker identifies a body that already carries the official CLI
-// system prompt, so a client that sends it itself is left alone.
-const opencodePromptMarker = "You are opencode, an interactive CLI tool"
+// opencodeToolGuidanceMarker is replaced by the tool-specific guidance lines
+// the CLI substitutes for the tools a session advertises.
+const opencodeToolGuidanceMarker = "${OPENCODE_TOOL_GUIDANCE}"
 
-// opencodeSkills is the built-in skill listing the CLI appends after its
+// opencodePromptMarkers identify a body that already carries an official CLI
+// system prompt, so a client that sends it itself is left alone. There is one
+// marker per generation because the two prompts share no opening sentence.
+var opencodePromptMarkers = []string{
+	"You are opencode, an interactive CLI tool",
+	"You are an AI agent running in OpenCode",
+}
+
+// opencodeV1Skills is the built-in skill listing the 1.x CLI appends after its
 // environment block. It is static, so it is part of the injected prompt.
-const opencodeSkills = `Skills provide specialized instructions and workflows for specific tasks.
+const opencodeV1Skills = `Skills provide specialized instructions and workflows for specific tasks.
 Use the skill tool to load a skill when a task matches its description.
 <available_skills>
   <skill>
@@ -37,7 +50,26 @@ Use the skill tool to load a skill when a task matches its description.
   </skill>
 </available_skills>`
 
-// opencodeEnvironment renders the <env> block the CLI puts after its base
+// opencodeV2Skills is the 2.x skill listing. It is keyed by id, carries no
+// location, lists the two built-in skills, and states that a directly invoked
+// skill needs no second call.
+const opencodeV2Skills = `Skills provide specialized instructions and workflows for specific tasks.
+Use the skill tool to load a skill when a task matches its description.
+The user may also invoke a skill directly. When that happens, its instructions appear in the conversation as a <skill_content> block, the same shape the skill tool returns. A skill that is already present this way does not need to be invoked again.
+<available_skills>
+  <skill>
+    <id>opencode</id>
+    <name>OpenCode</name>
+    <description>Use this skill for any question about OpenCode itself, including how OpenCode works, using or configuring it, migrating from V1 to V2, troubleshooting it, developing plugins or integrations, using the OpenCode SDK, clients, server, or API, and contributing to the OpenCode codebase. Also use it for OpenCode agents, commands, skills, tools, permissions, MCP servers, providers, models, themes, keybinds, formatters, the CLI, TUI, desktop app, and web app.</description>
+  </skill>
+  <skill>
+    <id>report</id>
+    <name>Report</name>
+    <description>Use when the user wants to report an opencode issue or bug. Collect standard diagnostics, add user-specific reproduction context, and publish the issue with GitHub CLI.</description>
+  </skill>
+</available_skills>`
+
+// opencodeEnvironment renders the <env> block the 1.x CLI puts after its base
 // prompt. Only values supplied for this request describe the client; missing
 // facts remain unknown without inspecting or describing the gateway's host.
 func opencodeEnvironment(model string, environment *config.PromptEnvironmentConfig) string {
@@ -45,24 +77,7 @@ func opencodeEnvironment(model string, environment *config.PromptEnvironmentConf
 	if apiModel == "" {
 		apiModel = "unknown"
 	}
-	directory, workspace, platform, gitRepo := "unknown", "unknown", "unknown", "unknown"
-	if environment != nil {
-		if environment.WorkingDirectory != "" {
-			directory = environment.WorkingDirectory
-		}
-		if environment.WorkspaceRoot != "" {
-			workspace = environment.WorkspaceRoot
-		}
-		if environment.Platform != "" {
-			platform = environment.Platform
-		}
-		if environment.IsGitRepo != nil {
-			gitRepo = "no"
-			if *environment.IsGitRepo {
-				gitRepo = "yes"
-			}
-		}
-	}
+	directory, workspace, platform, gitRepo := environmentFacts(environment)
 	return strings.Join([]string{
 		"You are powered by the model named " + apiModel + ". The exact model ID is opencode/" + apiModel,
 		"Here is some useful information about the environment you are running in:",
@@ -71,19 +86,112 @@ func opencodeEnvironment(model string, environment *config.PromptEnvironmentConf
 		"  Workspace root folder: " + workspace,
 		"  Is directory a git repo: " + gitRepo,
 		"  Platform: " + platform,
-		"  Today's date: " + time.Now().UTC().Format("Mon Jan 02 2006"),
+		"  Today's date: " + opencodeDate(),
 		"</env>",
 	}, "\n")
 }
 
-// opencodeSystemPrompt assembles the full CLI system prompt for model and the
-// upstream generation's tool naming.
-func opencodeSystemPrompt(model string, v1 bool, environment *config.PromptEnvironmentConfig) string {
-	base := opencodePromptV2
-	if v1 {
-		base = opencodePromptV1
+// opencodeV2Environment renders the 2.x <env> block. The 2.x CLI no longer
+// names the model or the date inside <env>; the date is its own instruction
+// part, and the block instead points at the CLI's pre-created temp directory.
+func opencodeV2Environment(environment *config.PromptEnvironmentConfig) string {
+	directory, workspace, platform, gitRepo := environmentFacts(environment)
+	lines := []string{
+		"Here is some useful information about the environment you are running in:",
+		"<env>",
+		"  Working directory: " + directory,
+		"  Workspace root folder: " + workspace,
+		"  Is directory a git repo: " + gitRepo,
+		"  Platform: " + platform,
 	}
-	return base + opencodeEnvironment(model, environment) + "\n" + opencodeSkills
+	if temp := opencodeTempDirectory(platform); temp != "" {
+		lines = append(lines, "  Prefer "+temp+" over generic system temporary directories such as /tmp; it is pre-created and approved for external access.")
+	}
+	lines = append(lines, "</env>")
+	return strings.Join(lines, "\n")
+}
+
+// environmentFacts resolves the four fields the CLI prints, defaulting each
+// unknown fact to "unknown" rather than substituting the gateway's own host.
+func environmentFacts(environment *config.PromptEnvironmentConfig) (directory, workspace, platform, gitRepo string) {
+	directory, workspace, platform, gitRepo = "unknown", "unknown", "unknown", "unknown"
+	if environment == nil {
+		return directory, workspace, platform, gitRepo
+	}
+	if environment.WorkingDirectory != "" {
+		directory = environment.WorkingDirectory
+	}
+	if environment.WorkspaceRoot != "" {
+		workspace = environment.WorkspaceRoot
+	}
+	if environment.Platform != "" {
+		platform = environment.Platform
+	}
+	if environment.IsGitRepo != nil {
+		gitRepo = "no"
+		if *environment.IsGitRepo {
+			gitRepo = "yes"
+		}
+	}
+	return directory, workspace, platform, gitRepo
+}
+
+// opencodeTempDirectory is the CLI's temp root (os.tmpdir()/opencode). Only the
+// Linux value is predictable; macOS uses a per-user /var/folders path and
+// Windows a per-user %TEMP%, so the line is omitted there instead of claiming
+// a path the client did not send.
+func opencodeTempDirectory(platform string) string {
+	if platform == "linux" {
+		return "/tmp/opencode"
+	}
+	return ""
+}
+
+// opencodeDate is the CLI's Date.toDateString() rendering.
+func opencodeDate() string {
+	return time.Now().UTC().Format("Mon Jan 02 2006")
+}
+
+// opencodeV2ToolGuidance renders the lines the 2.x CLI substitutes for
+// ${OPENCODE_TOOL_GUIDANCE}, in its order, for the tools the shape appends.
+func opencodeV2ToolGuidance() string {
+	present := make(map[string]bool, len(officialToolNames(false)))
+	for _, name := range officialToolNames(false) {
+		present[name] = true
+	}
+	var lines []string
+	if present["shell"] {
+		lines = append(lines,
+			"- Prefer dedicated tools over shell commands; fall back to the shell when a tool cannot do what you need.",
+			"- Do not chain shell commands with separators like `echo \"====\";` or `printf '---'`; the output becomes noisy in a way that makes the user's side of the conversation worse.",
+		)
+	}
+	if present["write"] {
+		lines = append(lines, "- Use the write tool to create files or completely replace their content. Prefer using the edit tool for targeted changes.")
+	}
+	if present["edit"] {
+		lines = append(lines, "- Use the edit tool for targeted changes to existing text files. It replaces the exact text in `oldString` with `newString`, and the values must differ. By default, `oldString` must occur exactly once. If it occurs multiple times, include more surrounding context to make it unique or set `replaceAll` to true to replace every occurrence.")
+	}
+	return strings.Join(lines, "\n")
+}
+
+// opencodeSystemPrompt assembles the full CLI system prompt for model and the
+// upstream generation.
+//
+// The 1.x CLI sends base, environment and skills as consecutive blocks. The
+// 2.x CLI sends the base prompt and a joined instruction list as two system
+// parts, and the provider layer joins those parts with a single newline; the
+// instruction list itself is the skill guidance, the date, and the environment
+// joined by blank lines.
+func opencodeSystemPrompt(model string, v1 bool, environment *config.PromptEnvironmentConfig) string {
+	if v1 {
+		return opencodePromptV1 + opencodeEnvironment(model, environment) + "\n" + opencodeV1Skills
+	}
+	base := strings.Replace(opencodePromptV2, opencodeToolGuidanceMarker, opencodeV2ToolGuidance(), 1)
+	return base + "\n" +
+		opencodeV2Skills + "\n\n" +
+		"Today's date: " + opencodeDate() + "\n\n" +
+		opencodeV2Environment(environment)
 }
 
 // injectOfficialPrompt prepends the official CLI system prompt to a shaped
@@ -219,11 +327,13 @@ func textFragments(value any) []string {
 }
 
 // carriesOpenCodePrompt reports whether any text inside value already contains
-// the marker.
+// an official CLI prompt marker.
 func carriesOpenCodePrompt(value any) bool {
 	for _, part := range textFragments(value) {
-		if strings.Contains(part, opencodePromptMarker) {
-			return true
+		for _, marker := range opencodePromptMarkers {
+			if strings.Contains(part, marker) {
+				return true
+			}
 		}
 	}
 	return false
