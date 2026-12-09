@@ -219,7 +219,7 @@ An optional `models.anonymous_backoff` object pauses the anonymous lane after re
 
 ### Free-model request shaping and reasoning
 
-Free-model compatibility can inject the official OpenCode system prompt and tool definitions, rename client tools on the wire, and restore their names in responses. This also affects free models served by keys. The gateway relays tool calls; it does not execute tools on the host. System One is excluded from message/tool shaping.
+Free-model compatibility can inject the official OpenCode system prompt and tool definitions, rename client tools on the wire, and restore their names in responses. This also affects free models served by keys. The gateway relays tool calls; it does not execute tools on the host. System One is excluded from message/tool shaping. When the client declares its own tools, the injected prompt ends with a note naming the appended official tools that no client tool answers for, as not connected. A call the model still makes to one of them is passed through unchanged, and it stays in later request history together with the client's reply, so the model sees the client's own error instead of repeating the call.
 
 During shaping, ordinary ASCII spaces in client tools' top-level descriptions are replaced with non-breaking spaces (`U+00A0`, NBSP) by default. Schemas, parameter descriptions, and the appended official tool definitions are unchanged by this conversion. Spaces inside code examples in those descriptions also change; upstream matching rules may change over time.
 
