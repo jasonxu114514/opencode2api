@@ -172,7 +172,8 @@ func foldToolName(name string) string {
 	return builder.String()
 }
 
-// HasPrefix reports whether any wire name starts with prefix.
+// HasPrefix reports whether any wire name, or official name bound to a client
+// tool, starts with prefix.
 func (r *ToolRenames) HasPrefix(prefix string) bool {
 	if r == nil || prefix == "" {
 		return false
@@ -182,18 +183,29 @@ func (r *ToolRenames) HasPrefix(prefix string) bool {
 			return true
 		}
 	}
+	for official := range r.official {
+		if strings.HasPrefix(official, prefix) {
+			return true
+		}
+	}
 	return false
 }
 
-// HasLongerPrefix reports whether any wire name is longer than prefix and
-// starts with it. A stream fragment builder uses this to hold a partial name
-// back until the next chunk resolves it.
+// HasLongerPrefix reports whether any wire name, or official name bound to a
+// client tool, is longer than prefix and starts with it. A stream fragment
+// builder uses this to hold a partial name back until the next chunk resolves
+// it, so an official name split across deltas ("sh", "ell") is still restored.
 func (r *ToolRenames) HasLongerPrefix(prefix string) bool {
 	if r == nil || prefix == "" {
 		return false
 	}
 	for wire := range r.toClient {
 		if len(wire) > len(prefix) && strings.HasPrefix(wire, prefix) {
+			return true
+		}
+	}
+	for official := range r.official {
+		if len(official) > len(prefix) && strings.HasPrefix(official, prefix) {
 			return true
 		}
 	}

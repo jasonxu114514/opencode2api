@@ -87,10 +87,18 @@ func officialToolNames(v1 bool) []string {
 }
 
 // OfficialToolCandidates returns client tool names equivalent to an official name.
+//
+// Besides Claude Code's names, it lists the Hermes Agent tools whose arguments
+// match the official tool's: shell/bash → terminal (command, background,
+// workdir, timeout), read → read_file (path, offset, limit) and write →
+// write_file (path, content). Without them a Hermes request gets back a call
+// to the appended official "shell" or "read", which Hermes never declared and
+// rejects. Tools whose arguments differ (skill's id vs skill_view's name,
+// edit's camelCase strings) are deliberately left out.
 func OfficialToolCandidates(officialName string) []string {
 	switch strings.ToLower(officialName) {
 	case "bash", "shell":
-		return []string{"Bash"}
+		return []string{"Bash", "terminal"}
 	case "edit":
 		return []string{"Edit"}
 	case "glob":
@@ -100,7 +108,7 @@ func OfficialToolCandidates(officialName string) []string {
 	case "question":
 		return []string{"AskUserQuestion"}
 	case "read":
-		return []string{"Read"}
+		return []string{"Read", "read_file"}
 	case "skill":
 		return []string{"Skill"}
 	case "subagent", "task":
@@ -112,7 +120,7 @@ func OfficialToolCandidates(officialName string) []string {
 	case "websearch":
 		return []string{"WebSearch"}
 	case "write":
-		return []string{"Write"}
+		return []string{"Write", "write_file"}
 	case "patch":
 		return []string{"Patch"}
 	default:
