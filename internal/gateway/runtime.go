@@ -70,6 +70,7 @@ type RuntimeController struct {
 	hub                *telemetry.LogBroker
 	redactor           *config.Redactor
 	level              *slog.LevelVar
+	logFile            *telemetry.LogFile
 	current            atomic.Pointer[gatewayRuntime]
 	updateMu           sync.Mutex
 	oauthMu            sync.Mutex
@@ -109,9 +110,9 @@ type EffectiveListeners struct {
 // loads the persisted rotation state and the model catalog cache; and starts
 // the pricing metadata refresh and the free-model availability checks. It
 // fails when the rotation config does not validate against the catalog.
-func RuntimeManager(root context.Context, configPath string, cfg config.Config, logger *slog.Logger, monitor *telemetry.Metrics, hub *telemetry.LogBroker, redactor *config.Redactor, level *slog.LevelVar) (*RuntimeController, error) {
+func RuntimeManager(root context.Context, configPath string, cfg config.Config, logger *slog.Logger, monitor *telemetry.Metrics, hub *telemetry.LogBroker, redactor *config.Redactor, level *slog.LevelVar, logFile *telemetry.LogFile) (*RuntimeController, error) {
 	manager := &RuntimeController{
-		configPath: configPath, root: root, logger: logger, monitor: monitor, hub: hub, redactor: redactor, level: level,
+		configPath: configPath, root: root, logger: logger, monitor: monitor, hub: hub, redactor: redactor, level: level, logFile: logFile,
 		effective: EffectiveListeners{API: cfg.Listen, WebUI: cfg.WebUI.Listen, WebUIEnabled: cfg.WebUI.Enabled},
 	}
 	manager.metadata = modelcatalog.PricingStore(configPath, logger)
@@ -130,7 +131,7 @@ func RuntimeManager(root context.Context, configPath string, cfg config.Config, 
 		}
 		clients := make([]*http.Client, 0, len(runtime.gateway.transports.items))
 		for _, proxy := range runtime.gateway.transports.items {
-			if proxy != nil && proxy.healthy.Load() {
+			if proxy != nil && !proxy.keysOnly && proxy.healthy.Load() {
 				clients = append(clients, proxy.client)
 			}
 		}
@@ -166,6 +167,12 @@ func RuntimeManager(root context.Context, configPath string, cfg config.Config, 
 		}
 	}
 	runtime.gateway.restoreOAuthCatalog()
+	if err := runtime.gateway.validateModelAliases(); err != nil {
+		if runtime.warpCreated && runtime.warpPool != nil {
+			runtime.warpPool.Close()
+		}
+		return nil, err
+	}
 	if err := cfg.Rotation.Validate(runtime.gateway.catalog.List()); err != nil {
 		if runtime.warpCreated && runtime.warpPool != nil {
 			runtime.warpPool.Close()
@@ -617,6 +624,12 @@ func (m *RuntimeController) applyLocked(candidate config.Config, persist bool) (
 		next.gateway.catalog.CopyState(current.gateway.catalog)
 	}
 	next.gateway.restoreOAuthCatalog()
+	if err := next.gateway.validateModelAliases(); err != nil {
+		if next.warpCreated && next.warpPool != nil {
+			next.warpPool.Close()
+		}
+		return ApplyResult{}, err
+	}
 	if err := normalized.Rotation.Validate(next.gateway.catalog.List()); err != nil {
 		if next.warpCreated && next.warpPool != nil {
 			next.warpPool.Close()
@@ -655,6 +668,11 @@ func (m *RuntimeController) applyLocked(candidate config.Config, persist bool) (
 	result.RestartRequired = len(result.RestartFields) > 0
 	m.redactor.Replace(normalized)
 	telemetry.SetLogLevel(m.level, normalized.Logging.Level)
+	if m.logFile != nil {
+		if err := m.logFile.Apply(normalized.LogFilePath(m.configPath)); err != nil {
+			m.logger.Warn("log file path could not be applied; previous sink retained", "component", "logging", "event", "log_file_open_failed", "error", err)
+		}
+	}
 	if current == nil || normalized.Logging.RingSize != current.config.Logging.RingSize {
 		m.hub.Resize(normalized.Logging.RingSize)
 	}
@@ -829,7 +847,7 @@ func (m *RuntimeController) Resources() ResourceSnapshot {
 	goBindings := append([]int(nil), gateway.goNodes.bindingCount...)
 	gateway.goNodes.bindingsMu.Unlock()
 	for _, proxy := range gateway.transports.items {
-		status := ProxyStatus{Index: proxy.index, Address: config.RedactURL(proxy.name), Healthy: proxy.healthy.Load(), Checking: proxy.checking.Load(), Anonymous: gateway.cfg.Anonymous}
+		status := ProxyStatus{Index: proxy.index, Address: config.RedactURL(proxy.name), Healthy: proxy.healthy.Load(), Checking: proxy.checking.Load(), Anonymous: gateway.cfg.Anonymous && !proxy.keysOnly}
 		if proxy.index < len(zenBindings) {
 			status.ZenKeys = zenBindings[proxy.index]
 		}

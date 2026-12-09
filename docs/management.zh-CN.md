@@ -76,6 +76,7 @@ Key、代理、上游、超时、模型、偏好、reasoning 和日志设置热�
 | `webui.listen` | `0.0.0.0:8081`。 |
 | `logging.level` | `info`；支持 `debug`、`info`、`warn`、`error`。 |
 | `logging.ring_size` | `2000`；范围 100–50,000。 |
+| `logging.file_path` | 留空关闭落盘；相对路径以配置文件所在目录为基准，支持热更新。 |
 | `logging.dump_request_bodies` | `false`；还需 debug 才输出，每个准备好的请求体最多 64 KiB。 |
 | `models.active_probes` | `false`；真实流量提供默认可用性观察。 |
 
@@ -89,6 +90,10 @@ Key、代理、上游、超时、模型、偏好、reasoning 和日志设置热�
 - `free_quota.assumed_daily_limit`（默认 200，`0` 表示未知）用于尚未学到下限的出口。该字段只能在 `config.json` 中修改，管理页面保存其他配置时会保留它。
 - 本地计数在 UTC 零点重置；上游是否同时重置未经验证。已用尽的出口不会在零点立即重新列出，而是在新一天的首个 2xx 请求后重新出现，且只反映本网关的观测。
 - 状态保存在配置文件旁的 `config.json.freequota.json`；文件缺失或损坏只会清空估计。
+
+日志文件接收与 stdout 相同的已脱敏 JSON 记录。页面可填写路径，清空即关闭；旧 API 客户端省略 `logging.file_path` 时保留当前值，明确传空字符串则关闭。保存与磁盘重载无需重启。打开或切换失败报告 `log_file_open_failed` 并保留原有 sink；写入或轮转失败通过独立的控制台/内存 handler 报告 `log_file_error`，不会递归写入故障文件。
+
+在约 32 MiB 的记录边界轮转，只保留 `<路径>.1`，不会拆开单条超大记录。新目录使用 `0700`、文件使用 `0600`（限平台支持），Windows 需单独配置 ACL。活动文件及备份不能覆盖配置、配置备份、已配置的代理文件与已知运行数据文件；拒绝符号链接和非普通文件目标。请求体转储仍含对话内容，磁盘日志应视为私密数据。每次追加不单独执行同步，不保证系统或断电故障下的持久性。
 
 ## Go OAuth 与 Zen PAYG OAuth
 
@@ -170,6 +175,8 @@ Key、代理、上游、超时、模型、偏好、reasoning 和日志设置热�
 
 配置中心支持批量导入内联代理、逐项检查及暂存移除。代理文件 `proxyfile` 的内容应在来源文件管理；相对路径以配置目录为准。移除仅为草稿，保存完整配置后才生效。
 
+直连路由支持 `direct`（双栈）、`direct4`（仅 IPv4）、`direct6`（仅 IPv6），可在代理表单或 `proxyfile` 中每行填写一个，连通性检查也遵守所选地址族。作为 `proxy_bindings` 目标前须先声明该路由；已绑定 Key 在所选地址族不可用时保持 fail-closed，不会改走另一地址族。双栈使用 Go 的正常地址选择，不是轮流分配 IPv4/IPv6。保存或重载后新请求立即使用新路由，无需重启。既有 WARP 选择规则不变。Go 额度读取及 OAuth 设备授权、Token 刷新使用独立控制面客户端，不受这些路由绑定。
+
 `POST /api/proxies/check` 要求 Session、CSRF，以下两种请求只能选一种：
 
 ```json
@@ -195,6 +202,8 @@ Key、代理、上游、超时、模型、偏好、reasoning 和日志设置热�
 批量清理只应把本次 `unavailable` 作为确认不可用筛选，不能把限流、拒绝、超时都当成永久损坏；正式推理仍可能受模型、认证、额度和策略限制。
 
 WARP 默认关闭。开启后免费匿名/手动 Zen 请求及对应目录/探测使用进程内隧道；Go、付费与 OAuth 保持代理路由。需要 Cloudflare UDP `2408`，不需要 TUN 或改路由表。`warp.pool_size` 为 1–32 的并发出口上限（默认 2），`warp.stack` 默认为 `ipv6`，也可 `ipv4`/`dual`。初始化失败拒绝启动或候选配置，不静默改走代理。
+
+配置页面可显式开启 `warp.proxy_fallback`（默认 `false`），仅在客户端／请求预算仍有效，且匿名推理遇到 WARP 429、IP 滥用封锁或明确出口不可用时回退。已配置直连可能暴露主机公网 IP。内部密钥专用直连、OAuth／手动 Key 策略、目录／探测与固定出口诊断不受影响；不绕过 WARP 初始化失败，也不保证等待出口耗尽预算后仍有回退机会。
 
 出口 403/429 可触发退役与补充，重试仍受预算限制；更换出口不保证额外额度。IPv6 `/64`、IPv4 `/32` 出口按网段去重/冷却。`warp.source_ipv6` 要求 IPv6 堆栈、`/64` 或更短前缀；Linux 使用 `IPV6_FREEBIND`，Windows 必须已分配所选源地址。该设置不会配置主机网络。`/healthz` 只提供 WARP 状态/数量，`/api/monitor` 的 `resources.warp` 另含出口信息。
 

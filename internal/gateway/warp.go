@@ -227,11 +227,15 @@ func warpProxy(label string) *proxyTransport {
 // proxy. The lane breaker still applies; per-proxy cooldowns and the block
 // cursor do not, because a block is a property of the WARP exit and rotation
 // replaces it.
-func (g *Gateway) doWarpAnonymousUpstream(ctx context.Context, route models.Route, bodies map[config.Tier][]byte, ids identity.RequestIDs, attemptOffset int) (response *http.Response, resultErr error, resultAttempts int) {
-	if !g.anonymous.AllowAttempt() {
-		return nil, errAnonymousLanePaused, 0
-	}
-	defer g.anonymous.ReleaseProbe()
+func (g *Gateway) doWarpAnonymousUpstream(ctx context.Context, route models.Route, bodies map[config.Tier][]byte, ids identity.RequestIDs, attemptOffset int, proxyFallback bool) (response *http.Response, resultErr error, resultAttempts int) {
+	deferredFailure := false
+	defer func() {
+		if deferredFailure && ctx.Err() == nil && !shouldFallbackWARP(ctx, response, resultErr) && (response == nil || response.StatusCode/100 != 2) && !errors.Is(resultErr, errDeterministicClientRejection) {
+			if pause, tripped := g.anonymous.NoteFailure(); tripped {
+				g.logger.Warn("anonymous lane circuit breaker opened", "component", "upstream", "event", "anonymous_breaker_open", "paused_for", pause.String())
+			}
+		}
+	}()
 	rawBody := bodies[config.TierZen]
 	if len(rawBody) == 0 {
 		return nil, errors.New("no prepared Zen request body"), 0
@@ -304,6 +308,7 @@ func (g *Gateway) doWarpAnonymousUpstream(ctx context.Context, route models.Rout
 			g.recordUpstreamAttempt(ctx, route, ids, attemptOffset+attempts, "anonymous", "anonymous", true, warpProxy(egress), resp, err, duration)
 			if err == nil && status/100 == 2 {
 				g.anonymous.NoteSuccess()
+				rememberAnonymousStream(ctx, nil, resp.Body)
 				g.logger.Debug("anonymous WARP upstream accepted request", "component", "upstream", "event", "anonymous_attempt_succeeded", "request_id", ids.Request, "attempt", attempts, "tier", config.TierZen, "upstream", config.RedactURL(baseURL), "key_id", "anonymous", "channel", "anonymous", "anonymous", true, "proxy", egress, "status", status, "duration_ms", duration.Milliseconds())
 				return resp, nil, attempts
 			}
@@ -347,6 +352,10 @@ func (g *Gateway) doWarpAnonymousUpstream(ctx context.Context, route models.Rout
 			}
 		}
 		if !leaseBlocked && lastStatus != http.StatusTooManyRequests {
+			if proxyFallback {
+				deferredFailure = true
+				continue
+			}
 			if pause, tripped := g.anonymous.NoteFailure(); tripped {
 				g.logger.Warn("anonymous lane circuit breaker opened", "component", "upstream", "event", "anonymous_breaker_open", "status", lastStatus, "paused_for", pause.String())
 				break
@@ -357,6 +366,7 @@ func (g *Gateway) doWarpAnonymousUpstream(ctx context.Context, route models.Rout
 		return nil, ctx.Err(), attempts
 	}
 	if halted {
+		g.anonymous.NoteNeutral()
 		return lastResponse, errDeterministicClientRejection, attempts
 	}
 	if isTitle {

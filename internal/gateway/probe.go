@@ -149,7 +149,7 @@ func (g *Gateway) probeFreeModel(ctx context.Context, model string) probeResult 
 	}
 	cursor := g.zenNodes.CursorFor(ids.Session)
 	if node := cursor.Next(); node != nil {
-		if g.usesWARP(model, config.TierZen, false) {
+		if !node.bound && g.usesWARP(model, config.TierZen, false) {
 			lanes = append(lanes, lane{key: node.key, name: "zen", baseURL: g.cfg.Upstream.Zen, warp: true})
 		} else if proxy := g.zenNodes.Proxy(node); proxy != nil {
 			lanes = append(lanes, lane{key: node.key, name: "zen", baseURL: g.cfg.Upstream.Zen, client: g.inferenceClient(proxy, g.cfg.Upstream.Zen, model)})

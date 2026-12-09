@@ -650,6 +650,22 @@ func (c *ModelCatalog) Known(model string) bool {
 	return false
 }
 
+func (c *ModelCatalog) HasUnsupportedProtocol(model string) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.protocols[model] != "" {
+		return false
+	}
+	unsupported := false
+	for _, tier := range []config.Tier{config.TierZen, config.TierGo} {
+		if c.nativeProtocols[tier][model] != "" && !c.unsupported[tier][model] {
+			return false
+		}
+		unsupported = unsupported || c.unsupported[tier][model]
+	}
+	return unsupported
+}
+
 // MetadataForTier returns the rich per-model metadata (context window,
 // reasoning, tool call, modalities) captured from the OpenCode capability
 // catalog for the tier that will actually serve the request. Same-named models

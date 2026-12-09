@@ -118,7 +118,7 @@ func proxyCheckFailure(ctx context.Context, value string, err error) ProxyCheckR
 		return result
 	}
 	clean, _ := config.ParseProxyEntry(value)
-	if clean == "direct" {
+	if config.DirectNetwork(clean) != "" {
 		return result
 	}
 	var routeError *net.OpError

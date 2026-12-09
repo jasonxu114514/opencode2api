@@ -9,6 +9,8 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 	"unicode"
@@ -37,6 +39,7 @@ type Config struct {
 	GoOAuth           *oauth.Connection            `json:"go_oauth,omitempty"`
 	ZenOAuth          *oauth.Connection            `json:"zen_oauth,omitempty"`
 	Anonymous         bool                         `json:"anonymous"`
+	KeysDirect        bool                         `json:"keys_direct"`
 	Warp              WarpConfig                   `json:"warp"`
 	WarpDocker        WarpDockerConfig             `json:"warp_docker"`
 	Proxies           []string                     `json:"proxies"`
@@ -80,9 +83,10 @@ type ReasoningConfig struct {
 // is fail-closed: a configuration that enables WARP is rejected when no exit
 // can be established.
 type WarpConfig struct {
-	Enabled  bool   `json:"enabled"`
-	PoolSize int    `json:"pool_size,omitempty"`
-	Stack    string `json:"stack,omitempty"`
+	Enabled       bool   `json:"enabled"`
+	PoolSize      int    `json:"pool_size,omitempty"`
+	Stack         string `json:"stack,omitempty"`
+	ProxyFallback bool   `json:"proxy_fallback,omitempty"`
 	// SourceIPv6 is an outer IPv6 prefix (usually a routed /64) each WARP exit
 	// binds its WireGuard socket to. Rotating the source is what gives a
 	// replacement exit a new public egress; without it, exits share one
@@ -185,16 +189,21 @@ func (environment *PromptEnvironmentConfig) Normalize() error {
 // for how many rotating proxies may be drawn. TimeoutSeconds is the deadline
 // of the whole client request, retries included.
 type RetryConfig struct {
-	MaxAttempts    int `json:"max_attempts"`
-	TimeoutSeconds int `json:"timeout_seconds"`
+	MaxAttempts             int  `json:"max_attempts"`
+	TimeoutSeconds          int  `json:"timeout_seconds"`
+	StreamResumeEnabled     bool `json:"stream_resume_enabled"`
+	StreamResumeMaxAttempts int  `json:"stream_resume_max_attempts"`
+	StreamResumeTimeout     int  `json:"stream_resume_timeout"`
 }
 
 // ModelsConfig controls model discovery and routing. RefreshSeconds is the
 // catalog refresh interval, and Protocols maps a model ID to the wire protocol
 // used upstream, overriding the one the catalog reports.
 type ModelsConfig struct {
-	RefreshSeconds int               `json:"refresh_seconds"`
-	Protocols      map[string]string `json:"protocols"`
+	RefreshSeconds  int               `json:"refresh_seconds"`
+	Protocols       map[string]string `json:"protocols"`
+	Aliases         map[string]string `json:"aliases,omitempty"`
+	StripFreeSuffix bool              `json:"strip_free_suffix,omitempty"`
 	// FreeOnly limits discovery and routing to free models, even when Zen or
 	// Go keys could serve paid ones. Free models may still fall back to keys.
 	FreeOnly bool `json:"free_only"`
@@ -268,6 +277,7 @@ func (b *AnonymousBackoffConfig) Normalize() error {
 type LoggingConfig struct {
 	Level    string `json:"level"`
 	RingSize int    `json:"ring_size"`
+	FilePath string `json:"file_path,omitempty"`
 	// DumpRequestBodies logs the exact bytes sent upstream (redacted, capped)
 	// so retry and translation problems can be diagnosed without patching the
 	// binary. Off by default: the bodies contain conversation content.
@@ -365,7 +375,7 @@ func Load(path string) (Config, error) {
 		Anonymous:   false,
 		Warp:        WarpConfig{PoolSize: 2, Stack: string(warp.DefaultStack)},
 		Upstream:    UpstreamConfig{Zen: "https://opencode.ai/zen", Go: "https://opencode.ai/zen/go", Anonymous: "https://opencode.ai/inference"},
-		Retry:       RetryConfig{MaxAttempts: 3, TimeoutSeconds: 300},
+		Retry:       RetryConfig{MaxAttempts: 3, TimeoutSeconds: 300, StreamResumeMaxAttempts: 1, StreamResumeTimeout: 60},
 		Models:      ModelsConfig{RefreshSeconds: 300, Protocols: map[string]string{}},
 		Performance: PerformanceConfig{MaxIdleConns: 2048, MaxIdleConnsPerHost: 256, MaxConnsPerHost: 0, IdleConnTimeoutSeconds: 120, ConnectTimeoutSeconds: 5, FailureCooldownSeconds: 15},
 		Logging:     LoggingConfig{Level: "info", RingSize: 2000},
@@ -486,6 +496,18 @@ func Normalize(path string, cfg Config) (Config, error) {
 	if cfg.Retry.TimeoutSeconds < 1 {
 		return Config{}, errors.New("retry.timeout_seconds must be at least 1")
 	}
+	if cfg.Retry.StreamResumeMaxAttempts == 0 {
+		cfg.Retry.StreamResumeMaxAttempts = 1
+	}
+	if cfg.Retry.StreamResumeMaxAttempts < 1 || cfg.Retry.StreamResumeMaxAttempts > 10 {
+		return Config{}, errors.New("retry.stream_resume_max_attempts must be between 1 and 10")
+	}
+	if cfg.Retry.StreamResumeTimeout == 0 {
+		cfg.Retry.StreamResumeTimeout = 60
+	}
+	if cfg.Retry.StreamResumeTimeout < 1 || cfg.Retry.StreamResumeTimeout > 86400 {
+		return Config{}, errors.New("retry.stream_resume_timeout must be between 1 and 86400 seconds")
+	}
 	if cfg.Models.RefreshSeconds < 1 {
 		return Config{}, errors.New("models.refresh_seconds must be at least 1")
 	}
@@ -513,6 +535,10 @@ func Normalize(path string, cfg Config) (Config, error) {
 	if cfg.Logging.RingSize < 100 || cfg.Logging.RingSize > 50000 {
 		return Config{}, errors.New("logging.ring_size must be between 100 and 50000")
 	}
+	cfg.Logging.FilePath = strings.TrimSpace(cfg.Logging.FilePath)
+	if err := cfg.validateLogFilePath(path); err != nil {
+		return Config{}, err
+	}
 	if cfg.WebUI.Password != "" && len(cfg.WebUI.Password) < 10 {
 		return Config{}, errors.New("webui.password must contain at least 10 characters")
 	}
@@ -538,6 +564,9 @@ func Normalize(path string, cfg Config) (Config, error) {
 		}
 	}
 	if err := cfg.Models.AnonymousBackoff.Normalize(); err != nil {
+		return Config{}, err
+	}
+	if err := normalizeModelAliases(&cfg); err != nil {
 		return Config{}, err
 	}
 	for model, protocol := range cfg.Models.Protocols {
@@ -570,6 +599,45 @@ func remapServerKeyMetadata(cfg *Config) {
 		}
 		delete(cfg.ServerKeyMetadata, oldID)
 	}
+}
+
+func (cfg Config) LogFilePath(configPath string) string {
+	if cfg.Logging.FilePath == "" || filepath.IsAbs(cfg.Logging.FilePath) {
+		return cfg.Logging.FilePath
+	}
+	return filepath.Join(filepath.Dir(configPath), cfg.Logging.FilePath)
+}
+
+func (cfg Config) validateLogFilePath(configPath string) error {
+	if cfg.Logging.FilePath == "" || configPath == "" {
+		return nil
+	}
+	target, err := filepath.Abs(cfg.LogFilePath(configPath))
+	if err != nil {
+		return errors.New("logging.file_path could not be resolved")
+	}
+	base, err := filepath.Abs(configPath)
+	if err != nil {
+		return errors.New("configuration path could not be resolved")
+	}
+	protected := []string{base, base + ".bak", base + ".rotation.json", base + ".models.catalog.json", base + ".models.dev.json"}
+	fingerprint := Fingerprint(cfg.Upstream.Zen)
+	protected = append(protected, base+"."+fingerprint+".availability.json", base+"."+fingerprint[:10]+".availability.json")
+	if cfg.ProxyFile != "" {
+		proxyPath := cfg.ProxyFile
+		if !filepath.IsAbs(proxyPath) {
+			proxyPath = filepath.Join(filepath.Dir(base), proxyPath)
+		}
+		protected = append(protected, filepath.Clean(proxyPath))
+	}
+	for _, reserved := range protected {
+		for _, candidate := range []string{target, target + ".1"} {
+			if candidate == reserved || runtime.GOOS == "windows" && strings.EqualFold(candidate, reserved) {
+				return errors.New("logging.file_path and its rotation backup must not overwrite configuration or runtime data files")
+			}
+		}
+	}
+	return nil
 }
 
 // normalizeReasoning validates and canonicalizes the forced thinking level.
@@ -678,6 +746,13 @@ func Clone(cfg Config) Config {
 			protocols[key] = value
 		}
 		cfg.Models.Protocols = protocols
+	}
+	if cfg.Models.Aliases != nil {
+		aliases := make(map[string]string, len(cfg.Models.Aliases))
+		for public, model := range cfg.Models.Aliases {
+			aliases[public] = model
+		}
+		cfg.Models.Aliases = aliases
 	}
 	if cfg.Reasoning.EffortByModel != nil {
 		efforts := make(map[string]string, len(cfg.Reasoning.EffortByModel))

@@ -76,8 +76,14 @@ Common management defaults:
 | `webui.listen` | `0.0.0.0:8081`. |
 | `logging.level` | `info`; supports `debug`, `info`, `warn`, and `error`. |
 | `logging.ring_size` | `2000`; range 100–50,000. |
+| `logging.file_path` | Empty disables file logging; relative paths resolve beside the configuration file. Hot-applied. |
 | `logging.dump_request_bodies` | `false`; also requires debug logging, capped at 64 KiB per prepared body. |
 | `models.active_probes` | `false`; real traffic supplies default availability observations. |
+| `keys_direct` | `false`; pins unbound manual Zen/Go keys to dual-stack direct egress; explicit bindings win. Anonymous/OAuth routing is unchanged. |
+
+File logging mirrors the same redacted JSON records sent to stdout. The UI accepts a file path; clearing it disables the sink. Older API clients that omit `logging.file_path` retain the current value, while an explicit empty string disables it. Saving and disk reload apply path changes without restarting. A failed open or retarget reports `log_file_open_failed` and keeps the previous sink; write/rotation failures report `log_file_error` through the independent console/in-memory handler, not recursively through the file sink.
+
+Rotation occurs at record boundaries around 32 MiB, retaining `<path>.1` only; an oversized record is not split. Parent directories are created with mode `0700` and files use `0600` where supported. Configure Windows ACLs separately. File/backup targets cannot overwrite the configuration, its backup, configured proxy file, or known runtime data files. Symlink/non-regular file targets are rejected. Request-body dumps still contain conversation content; treat disk logs as private. Writes are not individually synced, so operating-system/power failure durability is not guaranteed.
 
 ## Go OAuth and Zen PAYG OAuth
 
@@ -159,6 +165,8 @@ Generated keys contain 192 random bits. Custom keys accept 16–256 letters, dig
 
 Configuration supports bulk import of inline proxies, individual checks, and staged removal. Manage `proxyfile` entries in their source file; relative paths are resolved against the configuration directory. Removal remains a draft until the complete configuration is saved.
 
+Direct routes are `direct` (dual stack), `direct4` (IPv4 only), and `direct6` (IPv6 only). Add one per line in the proxy form or `proxyfile`; checks use that route's address family. List a route before using it as a `proxy_bindings` target. Bound keys retain fail-closed routing if the selected family is unavailable; dual stack uses Go's normal address selection, not round-robin across families. Saves and reloads apply route changes to new requests without restarting. The existing WARP selection rules are unchanged. Go quota reads and OAuth device authorization/token refresh use separate control-plane clients and are not pinned by these routes.
+
 `POST /api/proxies/check` requires a session and CSRF. Submit exactly one of these requests:
 
 ```json
@@ -184,6 +192,8 @@ A check only determines whether the selected proxy can reach the configured Zen 
 For bulk cleanup, only `unavailable` is a confirmed-unavailable filter for that check. Rate limits, rejections, and timeouts do not establish permanent failure. Production inference can still fail because of model, authentication, allowance, or policy constraints.
 
 WARP is disabled by default. When enabled, free anonymous/manual-Zen requests and their discovery/probe paths use an in-process tunnel. Go, paid, and OAuth routes retain proxy routing. It needs outbound Cloudflare UDP on port `2408`, without TUN or routing-table changes. `warp.pool_size` is a concurrency-driven exit ceiling of 1–32 (default 2). `warp.stack` defaults to `ipv6`, with `ipv4`/`dual` also available. Initialization failure rejects startup or the candidate configuration without silently falling back to proxies.
+
+The configuration page can explicitly enable `warp.proxy_fallback` (default `false`) for anonymous inference only. Eligible failures are WARP 429, an IP-abuse block, or explicit egress unavailability, while the original client/request budget remains active. Configured direct routes may reveal the host's public IP. Key-only injected direct routes, OAuth/manual-key policy, catalog/probe paths, and pinned diagnostics are unaffected. This does not bypass WARP initialization failure or guarantee fallback when waiting for an exit exhausts the request budget.
 
 Exit statuses 403/429 can trigger retirement and replacement, with retries still bounded by their budget. A new exit does not guarantee additional quota. IPv6 `/64` and IPv4 `/32` egress blocks are deduplicated/cooled. `warp.source_ipv6` requires the IPv6 stack and a prefix of `/64` or shorter. Linux uses `IPV6_FREEBIND`; Windows requires the selected source addresses to be assigned already. This setting does not configure host networking. `/healthz` reports WARP state/counts only; `resources.warp` in `/api/monitor` also contains exit information.
 

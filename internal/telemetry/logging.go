@@ -145,11 +145,13 @@ func (h *LogBroker) Subscribe() (<-chan LogEvent, func()) {
 // hubHandler is the slog.Handler behind StructuredLogger. It passes each
 // record to base and publishes a redacted copy to hub.
 type hubHandler struct {
-	base     slog.Handler
-	hub      *LogBroker
-	redactor *config.Redactor
-	attrs    []scopedLogAttr
-	groups   []string
+	base       slog.Handler
+	hub        *LogBroker
+	redactor   *config.Redactor
+	attrs      []scopedLogAttr
+	groups     []string
+	logFile    *LogFile
+	fileErrors *slog.Logger
 }
 
 // scopedLogAttr keeps the group active when WithAttrs was called; later
@@ -162,8 +164,31 @@ type scopedLogAttr struct {
 // StructuredLogger returns a logger that writes JSON to stdout and mirrors
 // every record into hub. Both outputs pass through redactor, and attributes
 // whose keys mention a password, authorization, cookie or secret are masked.
-func StructuredLogger(level *slog.LevelVar, hub *LogBroker, redactor *config.Redactor) *slog.Logger {
-	return structuredLogger(os.Stdout, level, hub, redactor)
+func StructuredLogger(level *slog.LevelVar, hub *LogBroker, redactor *config.Redactor, file *LogFile) *slog.Logger {
+	if file == nil {
+		return structuredLogger(os.Stdout, level, hub, redactor)
+	}
+	base := slog.NewJSONHandler(&multiSink{stdout: os.Stdout, file: file}, &slog.HandlerOptions{Level: level})
+	return slog.New(&hubHandler{
+		base: base, hub: hub, redactor: redactor, logFile: file,
+		fileErrors: structuredLogger(os.Stdout, level, hub, redactor),
+	})
+}
+
+type multiSink struct {
+	stdout io.Writer
+	file   *LogFile
+}
+
+func (sink *multiSink) Write(data []byte) (int, error) {
+	written, err := sink.stdout.Write(data)
+	if err == nil && written != len(data) {
+		err = io.ErrShortWrite
+	}
+	if sink.file != nil {
+		_, _ = sink.file.Write(data)
+	}
+	return written, err
 }
 
 // structuredLogger is StructuredLogger with an explicit JSON output.
@@ -288,9 +313,7 @@ func (h *hubHandler) Handle(ctx context.Context, record slog.Record) error {
 		h.addAttr(fields, sanitized, h.redactedGroups(h.groups))
 		return true
 	})
-	if err := handler.Handle(ctx, output); err != nil {
-		return err
-	}
+	handleErr := handler.Handle(ctx, output)
 	component, _ := fields["component"].(string)
 	delete(fields, "component")
 	h.hub.Publish(LogEvent{
@@ -300,7 +323,12 @@ func (h *hubHandler) Handle(ctx context.Context, record slog.Record) error {
 		Component: component,
 		Fields:    fields,
 	})
-	return nil
+	if h.logFile != nil {
+		if err := h.logFile.TakeError(); err != nil {
+			h.fileErrors.Warn("log file sink problem", "component", "logging", "event", "log_file_error", "error", err)
+		}
+	}
+	return handleErr
 }
 
 func (h *hubHandler) WithAttrs(attrs []slog.Attr) slog.Handler {

@@ -6,22 +6,6 @@ A Go gateway for OpenCode Zen and Zen Go. Clients use OpenAI Chat Completions, O
 
 The executable embeds the management WebUI. Running it requires neither Node.js nor a database. Model discovery, inference, OAuth, and optional WARP still require access to their upstream services.
 
-## Sponsors
-
-<table>
-  <tr>
-    <td width="190" align="center">
-      <a href="https://www.ipwo.net/?ref=githubopencode2api">
-        <img src="assets/IPWO.png" width="163" alt="IPWO">
-      </a>
-    </td>
-    <td>
-      <a href="https://www.ipwo.net/?ref=githubopencode2api">IPWO</a> residential proxies provide flexible network connectivity for AI development and API workflows, covering 195+ countries and regions with HTTP(S) and SOCKS5 support.<br>
-      Suitable for cross-region network testing, compliant data collection, and automated development. Dynamic, static, and unlimited proxy plans are available, with free testing and region selection. Discount code: <b>0200</b>.
-    </td>
-  </tr>
-</table>
-
 ## Quick start
 
 Download a binary from [GitHub Releases](https://github.com/jasonxu114514/opencode2api/releases), or build with **Go 1.24 or newer**:
@@ -172,6 +156,8 @@ The gateway does not implement embeddings, file uploads, image generation, or Re
 | `upstream.anonymous` | `https://opencode.ai/inference` for anonymous traffic. |
 | `models.refresh_seconds` | `300`; model discovery interval. |
 | `models.protocols` | Per-model native-protocol overrides: `chat`, `responses`, `anthropic`, or `systemone`. |
+| `models.aliases` | `{}`; public model names mapped to upstream IDs. Discovery and responses use the requested alias; routing and metadata retain the upstream ID. |
+| `models.strip_free_suffix` | `false`; automatically publish routable `*-free` models without `-free` when the name is not reserved or already a known upstream ID. |
 | `models.free_only` | `false`; filters both model discovery and routing to free models. |
 | `models.active_probes` | `false`; optional synthetic free-model inference probes. |
 | `reasoning.effort` | Unset in built-in defaults; the example sets `high`. |
@@ -181,7 +167,13 @@ The gateway does not implement embeddings, file uploads, image generation, or Re
 
 Discovery combines upstream model lists with the OpenCode capability and price catalog at `https://models.opencode.ai/api.json`. It tracks native protocols per tier and exposes available context/token limits, prices, `native_protocol`, `supported_endpoints`, and reasoning metadata through `/v1/models`. Price/deprecation metadata refreshes every 24 hours; failed refreshes retain existing data. Prices are metadata, not a billing estimate or account balance.
 
+Models explicitly marked `deprecated` by the capability catalog are excluded from capability discovery, and supplemental documentation cannot restore them on the same tier. Unknown model names return 404, known but no-longer-servable models return 410, and only explicitly unsupported SDK protocols return the 400 unsupported-protocol error. An explicit protocol override remains an operator routing choice.
+
 With manual keys, eligible free models can first use the anonymous lane when explicitly enabled, then the available keyed tiers in `prefer` order. Without anonymous access they use configured keys. Free eligibility comes from a case-insensitive `free` in the model ID or non-deprecated metadata with zero input and output cost; eligibility does not guarantee acceptance upstream. Paid models require an appropriate authenticated route. `models.free_only` also filters members of rotation groups.
+
+Model aliases only change client-facing names. For example, `"models": {"strip_free_suffix": true, "aliases": {"beam-pro": "beam-free"}}` publishes `beam-pro` for `beam-free` and strips `-free` from other available models when safe. Explicit aliases take priority; if several aliases point to one model, discovery publishes the lexicographically first and accepts all of them. Requests using original upstream IDs remain supported and echo that original name. Chat, Responses, Anthropic and System One replies preserve the requested alias, including model fields nested in streaming events. Pricing, reasoning overrides, quota tracking and rotation members continue to use upstream IDs.
+
+Alias names and targets must be nonempty and must not use a rotation group alias. Alias chains and names that shadow another configured or known upstream ID are rejected when the configuration is validated. Automatic names never shadow upstream IDs, explicit aliases or rotation group aliases. If a later catalog refresh introduces an upstream ID that conflicts with a saved alias, the upstream ID takes priority and that conflicting alias is no longer published; rename the alias before applying the configuration again. Automatic aliases are available only after their target is discovered and routable.
 
 OAuth routes follow separate rules: the selected OAuth tier owns the request, uses only its confirmed routes, and does not fall back to anonymous traffic, manual keys, or another tier after failure. Selecting Go OAuth never triggers a PAYG request on authorization failure, quota exhaustion, or 429. When both tiers serve a model, explicitly choosing `prefer: "zen"` permits the connected Zen PAYG route.
 
@@ -190,7 +182,10 @@ OAuth routes follow separate rules: the selected OAuth tier owns the request, us
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `retry.max_attempts` | `3` | Retry budget for keyed loops; anonymous and rotation paths have their own selection rules. |
-| `retry.timeout_seconds` | `300` | Whole inference budget, including stream consumption. |
+| `retry.timeout_seconds` | `300` | Initial inference budget, including stream consumption. Opt-in continuation segments have their own budget. |
+| `retry.stream_resume_enabled` | `false` | Best-effort continuation of interrupted anonymous Chat-to-Chat text streams only; never retries after tool calls, client cancellation, upstream error events, or unsupported stream shapes. |
+| `retry.stream_resume_max_attempts` | `1` | Maximum continuation segments per stream, from `1` to `10`. Each segment must deliver new output before another continuation is allowed. |
+| `retry.stream_resume_timeout` | `60` | Total seconds per continuation segment, including acquisition, request, and body consumption; from `1` to `86400`. |
 | `performance.attempt_timeout_seconds` | `0` | Optional shorter attempt bound; zero leaves the request timeout. |
 | `performance.first_event_timeout_seconds` | `0` | Optional first-event wait; zero disables it. |
 | `performance.connect_timeout_seconds` | `5` | Connection establishment timeout. |
@@ -202,9 +197,21 @@ OAuth routes follow separate rules: the selected OAuth tier owns the request, us
 | `performance.max_conns_per_host` | `0` | Connection cap; zero means unlimited. |
 | `performance.idle_conn_timeout_seconds` | `120` | Idle connection lifetime. |
 
-`proxies` accepts `direct`, HTTP, HTTPS, SOCKS5, and SOCKS5H URLs. `proxyfile` adds one proxy per nonempty line, relative to the configuration directory; entries are deduplicated and an empty resolved list means direct access. Line comments start with `#`, `;`, or `//` at the beginning or after whitespace. Credentials embedded in proxy URLs are secrets.
+Stream continuation is off by default and is not a resumable upstream protocol: it sends a new anonymous request containing the delivered partial answer and a continuation instruction. It preserves downstream response IDs and public model aliases, trims only a small exact text overlap, and cannot guarantee identical wording or perfect deduplication. Reported token usage is summed across all segments, including repeated prompt input. Keyed, cross-protocol, non-streaming, diagnostic, multi-choice, and non-text streams are not continued; resumed tool calls are delivered unchanged and disable further continuation. Validated SSE framing and generic error redaction remain active for every segment.
+
+`proxies` accepts `direct` (dual stack), `direct4` (IPv4 only), `direct6` (IPv6 only), HTTP, HTTPS, SOCKS5, and SOCKS5H URLs. Dual stack uses the normal Go address selection and Happy Eyeballs behavior, not alternating IPv4/IPv6 requests. Single-family direct routes never fall back to the other family. `proxyfile` adds one route per nonempty line, relative to the configuration directory; entries are deduplicated and an empty resolved list still means dual-stack `direct`. Line comments start with `#`, `;`, or `//` at the beginning or after whitespace. Credentials embedded in proxy URLs are secrets.
 
 Mark a provider-managed rotating endpoint with `pool+https://proxy.example:8443` or `https://proxy.example:8443#pool`. Each attempt then opens a fresh connection without keep-alive/HTTP/2 reuse; these entries do not use static-node cooldown or health eviction. The provider must actually rotate its exits. Static proxies retain connection reuse, health tracking, and key bindings. `proxy_bindings` can pin a key fingerprint to a configured proxy.
+
+`keys_direct: true` pins unbound manual Zen/Go keys to dual-stack `direct`, including model discovery and active probes, without failover to proxies or WARP. Explicit `proxy_bindings` take priority, including `direct4`/`direct6` bindings. The default is `false`. If needed, a key-only direct transport is created at runtime without changing `proxies` or copying `proxyfile` entries into the saved file. This injected route is never added to anonymous or automatic OAuth routing; explicitly configured direct routes remain available to them. OAuth connections retain their own routing policy. This setting does not disable anonymous-first routing for free models; disable `anonymous` separately if all inference must use keys.
+
+To choose a direct address family per upstream key, first include the routes in `proxies` or `proxyfile`, then bind the key fingerprints:
+
+```json
+{"proxies":["direct4","direct6","direct"],"proxy_bindings":{"KEY_A_FINGERPRINT":"direct4","KEY_B_FINGERPRINT":"direct6","KEY_C_FINGERPRINT":"direct"}}
+```
+
+Both regular and Bun-shaped traffic use the chosen family, including manual-key model discovery and route health checks. Bound keys fail closed rather than migrating to another route or family; unbound keys retain normal failover. This is a per-key restriction: request policy may still select the anonymous lane or another key/tier with its own route. These routes do not configure host networking, select a particular source address, or guarantee extra upstream allowance. `#pool` is only for proxy URLs, not direct routes.
 
 An explicit `x-session-id` provides conversation affinity. OpenCode session headers and supported conversation fields also work; otherwise the initial system/user content supplies a seed. Generated identities are scoped to the local API key and process lifetime. Valid official OpenCode session IDs are preserved. Separate independent conversations with explicit IDs and use separate keys where user isolation is required; identical starts under one key can share affinity.
 
@@ -233,6 +240,8 @@ Availability is learned from real traffic by default. Synthetic checks run only 
 ### WARP
 
 `warp.enabled` defaults to `false`. When enabled, free anonymous/manual-Zen traffic and their discovery/probe paths use an in-process Cloudflare WARP tunnel. Go traffic, paid traffic, and OAuth routes retain their configured proxy routing. WARP needs outbound UDP to Cloudflare port `2408`; no TUN device or routing-table change is required. Initialization failure rejects startup or the candidate configuration.
+
+`warp.proxy_fallback` defaults to `false`. Explicitly enabling it allows anonymous inference to use the configured anonymous proxy/direct pool after WARP returns 429, an IP-abuse block, or explicit egress unavailability. This can expose the host's public IP when `direct` is configured. It never adds the key-only `keys_direct` transport, changes a key/OAuth binding, or applies to discovery, probes, or pinned diagnostics. Cancellation, an exhausted request deadline, deterministic request rejection, and ordinary upstream errors do not trigger this fallback; waiting for a WARP exit can still consume the request budget. WARP and proxy legs share one breaker admission, and only the fallback leg counts its failures, avoiding threshold-one/half-open short circuits. Startup remains fail-closed even with fallback enabled.
 
 `warp.pool_size` is a concurrency-driven exit ceiling from 1 to 32, default 2. `warp.stack` accepts `ipv6` (default), `ipv4`, or `dual`. Replacing an exit does not guarantee a fresh upstream allowance. `warp.source_ipv6` is optional, requires the IPv6 stack and a prefix of `/64` or shorter, and on Windows the selected source addresses must already be assigned to an interface. It does not configure host networking.
 
@@ -281,7 +290,7 @@ Configuration saves validate and construct a replacement runtime before applying
 | Model and metadata caches | `config.json.models.catalog.json`, `config.json.models.dev.json`. |
 | Availability and rotation | `config.json.<upstream-fingerprint>.availability.json`, `config.json.rotation.json`. |
 | Sessions, usage, recent requests/attempts, log ring, last Playground result | Memory; reset on process restart. |
-| Structured logs | JSON on stdout; retention requires an external collector. |
+| Structured logs | JSON on stdout; optional `logging.file_path` mirrors them to disk with one `.1` backup. |
 
 Names use the actual configuration path. Monitoring survives hot reloads but is not shared across processes. Token counts use upstream-reported usage; missing usage is not estimated. Request completion and upstream header-attempt metrics measure different things. Playground has a separate usage bucket. The recent-hour buffers retain at most 10,000 requests/20,000 attempts and return at most 500 of each.
 
@@ -290,6 +299,8 @@ Names use the actual configuration path. Monitoring survives hot reloads but is 
 Keep API and management listeners on loopback for local use. For network access, use HTTPS and restrict access to management. A trusted reverse proxy must set `X-Forwarded-Proto` consistently; rate limiting uses the direct peer, so clients behind one proxy share its limits. The executable itself serves HTTP.
 
 Configuration files and backups hold upstream keys, proxy passwords, and OAuth tokens; password hashing does not encrypt them. Restrict filesystem permissions (Windows ACLs when applicable) and exclude runtime files from source sharing. `logging.dump_request_bodies` is off by default and requires debug logging; even redacted, capped body dumps can reveal conversation content. Playground and availability probes send real upstream requests and can consume quota or credits.
+
+`logging.file_path` defaults to empty (disabled) and can be changed in the logging settings without restarting. Relative paths resolve beside the configuration file and stay relative when saved. The file receives the same redacted JSON records as stdout and rotates at record boundaries around 32 MiB to `<path>.1`, retaining one backup; one oversized record may exceed the threshold. Open or rotation failures do not stop console/in-memory logging; a failed retarget keeps the previous sink. Files use mode `0600` where supported; restrict Windows ACLs separately. Request-body dumps can still contain sensitive conversation text, and file appends do not guarantee durability through an operating-system or power failure.
 
 ## Local development and verification
 

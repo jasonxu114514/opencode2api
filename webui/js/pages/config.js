@@ -92,8 +92,10 @@ function fillConfig(value) {
   $("#c-session").value = value.webui.session_ttl_minutes;
   $("#c-web-enabled").checked = value.webui.enabled;
   $("#c-anonymous").checked = !!value.anonymous;
+  $("#c-keys-direct").checked = !!value.keys_direct;
   const warp = value.warp || {};
   $("#c-warp-enabled").checked = !!warp.enabled;
+  $("#c-warp-fallback").checked = !!warp.proxy_fallback;
   $("#c-warp-pool").value = warp.pool_size || 2;
   $("#c-warp-stack").value = warp.stack || "ipv6";
   $("#c-warp-source").value = warp.source_ipv6 || "";
@@ -102,8 +104,13 @@ function fillConfig(value) {
   $("#c-up-go").value = value.upstream.go;
   $("#c-attempts").value = value.retry.max_attempts;
   $("#c-timeout").value = value.retry.timeout_seconds;
+  $("#c-stream-resume").checked = !!value.retry.stream_resume_enabled;
+  $("#c-stream-resume-attempts").value = value.retry.stream_resume_max_attempts || 1;
+  $("#c-stream-resume-timeout").value = value.retry.stream_resume_timeout || 60;
   $("#c-refresh").value = value.models.refresh_seconds;
   $("#c-protocols").value = JSON.stringify(value.models.protocols || {}, null, 2);
+  $("#c-model-aliases").value = JSON.stringify(value.models.aliases || {}, null, 2);
+  $("#c-strip-free-suffix").checked = !!value.models.strip_free_suffix;
   $("#c-free-only").checked = !!value.models.free_only;
   $("#c-active-probes").checked = !!value.models.active_probes;
   const reasoning = value.reasoning || {};
@@ -119,6 +126,7 @@ function fillConfig(value) {
   $("#c-first-event-timeout").value = value.performance.first_event_timeout_seconds || 0;
   $("#c-level").value = value.logging.level;
   $("#c-ring").value = value.logging.ring_size;
+  $("#c-log-file").value = value.logging.file_path || "";
   $("#c-dump-bodies").checked = !!value.logging.dump_request_bodies;
   ["server_keys", "zen_keys", "go_keys"].forEach(renderChips);
   fillProxies(value.proxies || []);
@@ -155,8 +163,10 @@ async function save(event) {
       zen_keys: secretInputs("zen_keys"),
       go_keys: secretInputs("go_keys"),
       anonymous: $("#c-anonymous").checked,
+      keys_direct: $("#c-keys-direct").checked,
       warp: {
         enabled: $("#c-warp-enabled").checked,
+        proxy_fallback: $("#c-warp-fallback").checked,
         pool_size: numberValue("#c-warp-pool"),
         stack: $("#c-warp-stack").value,
         source_ipv6: $("#c-warp-source").value.trim(),
@@ -165,11 +175,20 @@ async function save(event) {
       proxyfile: $("#c-proxyfile").value,
       prefer: $("#c-prefer").value,
       upstream: { ...current.upstream, zen: $("#c-up-zen").value, go: $("#c-up-go").value },
-      retry: { max_attempts: numberValue("#c-attempts"), timeout_seconds: numberValue("#c-timeout") },
+      retry: {
+        ...current.retry,
+        max_attempts: numberValue("#c-attempts"),
+        timeout_seconds: numberValue("#c-timeout"),
+        stream_resume_enabled: $("#c-stream-resume").checked,
+        stream_resume_max_attempts: numberValue("#c-stream-resume-attempts"),
+        stream_resume_timeout: numberValue("#c-stream-resume-timeout"),
+      },
       models: {
         ...current.models,
         refresh_seconds: numberValue("#c-refresh"),
         protocols: JSON.parse($("#c-protocols").value || "{}"),
+        aliases: JSON.parse($("#c-model-aliases").value || "{}"),
+        strip_free_suffix: $("#c-strip-free-suffix").checked,
         free_only: $("#c-free-only").checked,
         active_probes: $("#c-active-probes").checked,
       },
@@ -191,6 +210,7 @@ async function save(event) {
       logging: {
         level: $("#c-level").value,
         ring_size: numberValue("#c-ring"),
+        file_path: $("#c-log-file").value.trim(),
         dump_request_bodies: $("#c-dump-bodies").checked,
       },
       webui: {

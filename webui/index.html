@@ -930,6 +930,12 @@
                       <p class="config-warning" data-i18n="config.secrets.anonymousWarning">匿名通道默认关闭，可能已被上游重点封堵。建议优先配置 Zen API Key；启用匿名不保证可用，也不会自动修改当前设置。</p>
                     </div>
                     <div class="field full">
+                      <label class="check">
+                        <input id="c-keys-direct" type="checkbox" />
+                        <span data-i18n="config.secrets.keysDirect">手动上游密钥默认固定直连（显式代理绑定优先）</span>
+                      </label>
+                    </div>
+                    <div class="field full">
                       <label for="server_keys-new">Server Keys</label>
                       <div id="server_keys-chips" class="chips"></div>
                       <textarea
@@ -967,6 +973,7 @@
                       <h2 class="section-title" data-i18n="config.proxy.title">Proxy 节点</h2>
                     </div>
                   </div>
+                  <p class="section-caption" data-i18n="config.proxy.caption">支持 direct（双栈）、direct4（仅 IPv4）、direct6（仅 IPv6）、HTTP(S) 和 SOCKS URL。代理 URL 可添加 #pool 标记为轮换代理池，每次尝试新建连接，不使用节点冷却或健康淘汰。</p>
                   <p class="config-warning" data-i18n="config.proxy.warning">仅检查指定代理到 Zen 的无认证连通性，不发模型推理、不验证额度、不使用上游 Key，也不依赖匿名通道开关。401 表示已到达上游且需认证；上游拒绝或限流不代表代理永久损坏，只有确认代理故障才会进入「选中确认故障」。</p>
                   <p class="section-caption" data-i18n="config.proxy.scope">检查与移除仅管理下列内联代理和新增草稿；proxyfile 条目请在文件中管理。移除需保存后生效，绑定验证失败时不会自动删除绑定。</p>
                   <div class="proxy-actions">
@@ -1009,7 +1016,7 @@
                       <label for="proxies-new" data-i18n="config.proxy.add">新增 Proxy（每行一个）</label>
                       <textarea
                         id="proxies-new"
-                        placeholder="direct&#10;http://user:pass@host:port&#10;http://127.0.0.1:7890#pool"
+                        placeholder="direct&#10;direct4&#10;direct6&#10;http://user:pass@host:port&#10;http://127.0.0.1:7890#pool"
                       ></textarea>
                     </div>
                     <div class="field">
@@ -1056,6 +1063,12 @@
                         仅在使用 IPv6 网络栈时生效。每个 WARP 出口从该前缀取一个源地址出网，换出口即换公网地址；留空则共用本机默认源地址。
                       </p>
                     </div>
+                    <div class="field full">
+                      <label class="check">
+                        <input id="c-warp-fallback" type="checkbox" />
+                        <span data-i18n="config.warp.fallback">匿名 WARP 限流、IP 封锁或明确不可用时，允许回退至已配置代理／直连</span>
+                      </label>
+                    </div>
                   </div>
                 </section>
               </div>
@@ -1094,6 +1107,23 @@
                       <label for="c-timeout" data-i18n="config.upstream.timeout">请求超时（秒）</label>
                       <input id="c-timeout" type="number" />
                     </div>
+                    <div class="field full">
+                      <label class="check">
+                        <input id="c-stream-resume" type="checkbox" />
+                        <span data-i18n="config.upstream.streamResume">续传意外中断的匿名 Chat 文本流（默认关闭）</span>
+                      </label>
+                      <p class="section-caption" data-i18n="config.upstream.streamResumeHint">
+                        仅 Chat → Chat；工具调用、取消或上游错误后不续传。每段独立计时，Token 用量累加，可能增加请求成本。
+                      </p>
+                    </div>
+                    <div class="field">
+                      <label for="c-stream-resume-attempts" data-i18n="config.upstream.streamResumeAttempts">最多续传段数</label>
+                      <input id="c-stream-resume-attempts" type="number" min="1" max="10" />
+                    </div>
+                    <div class="field">
+                      <label for="c-stream-resume-timeout" data-i18n="config.upstream.streamResumeTimeout">每段续传总超时（秒）</label>
+                      <input id="c-stream-resume-timeout" type="number" min="1" max="86400" />
+                    </div>
                     <div class="field">
                       <label for="c-refresh" data-i18n="config.upstream.refresh">模型刷新（秒）</label>
                       <input id="c-refresh" type="number" />
@@ -1101,6 +1131,16 @@
                     <div class="field">
                       <label for="c-protocols" data-i18n="config.upstream.protocols">模型协议覆盖（JSON）</label>
                       <textarea id="c-protocols" spellcheck="false">{}</textarea>
+                    </div>
+                    <div class="field">
+                      <label for="c-model-aliases" data-i18n="config.upstream.aliases">模型公开别名（JSON：公开名 → 上游 ID）</label>
+                      <textarea id="c-model-aliases" spellcheck="false">{}</textarea>
+                    </div>
+                    <div class="field full">
+                      <label class="check">
+                        <input id="c-strip-free-suffix" type="checkbox" />
+                        <span data-i18n="config.upstream.stripFreeSuffix">自动去掉公开模型名的 -free 后缀（保留原始 ID 兼容）</span>
+                      </label>
                     </div>
                     <div class="field full">
                       <label class="check">
@@ -1237,6 +1277,11 @@
                     <div class="field">
                       <label for="c-ring" data-i18n="config.performance.ring">日志 Ring Size</label>
                       <input id="c-ring" type="number" />
+                    </div>
+                    <div class="field full">
+                      <label for="c-log-file" data-i18n="config.logging.file">日志文件路径</label>
+                      <input id="c-log-file" autocomplete="off" spellcheck="false" placeholder="logs/gateway.log" />
+                      <p class="section-caption" data-i18n="config.logging.fileHint">留空关闭；相对路径以配置文件所在目录为基准。32 MiB 按记录轮转，保留一份 .1 备份。</p>
                     </div>
                     <div class="field full">
                       <label class="check">

@@ -152,7 +152,7 @@ func (e *proxyUnavailableError) Unwrap() []error { return []error{errProxyUnavai
 // rather than the upstream. Direct transports are left untouched: there a dial
 // failure is an upstream reachability problem.
 func asProxyUnavailable(proxy *proxyTransport, err error) error {
-	if err == nil || proxy == nil || proxy.name == "direct" {
+	if err == nil || proxy == nil || config.DirectNetwork(proxy.name) != "" {
 		return err
 	}
 	var pe *phasedError

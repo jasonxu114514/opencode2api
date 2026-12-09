@@ -6,22 +6,6 @@
 
 管理 WebUI 内嵌于可执行文件，运行时无需 Node.js 或数据库。模型发现、推理、OAuth 和可选 WARP 仍需访问相应上游服务。
 
-## 赞助商
-
-<table>
-  <tr>
-    <td width="190" align="center">
-      <a href="https://www.ipwo.net/?ref=githubopencode2api">
-        <img src="assets/IPWO.png" width="163" alt="IPWO">
-      </a>
-    </td>
-    <td>
-      <a href="https://www.ipwo.net/?ref=githubopencode2api">IPWO</a> 住宅代理为 AI 开发与 API 工作流提供灵活的网络连接支持，覆盖 195+ 个国家和地区，支持 HTTP(S) 与 SOCKS5 协议。<br>
-      适用于跨地区网络测试、合规数据采集及自动化开发场景。提供动态代理、静态代理及不限量代理，支持免费测试和地区选择。优惠折扣码：<b>0200</b>。
-    </td>
-  </tr>
-</table>
-
 ## 快速开始
 
 从 [GitHub Releases](https://github.com/jasonxu114514/opencode2api/releases) 下载可执行文件，或使用 **Go 1.24 及以上版本**编译：
@@ -172,6 +156,8 @@ Responses 历史中的 assistant reasoning、文本和函数调用会合并为 a
 | `upstream.anonymous` | 匿名通道默认使用 `https://opencode.ai/inference`。 |
 | `models.refresh_seconds` | `300`；模型发现间隔。 |
 | `models.protocols` | 按模型覆盖原生协议：`chat`、`responses`、`anthropic`、`systemone`。 |
+| `models.aliases` | `{}`；公开模型名到上游 ID 的映射，发现与响应使用别名，路由和元数据仍使用上游 ID。 |
+| `models.strip_free_suffix` | `false`；自动去掉可路由模型的 `-free` 后缀，但不占用保留名或已知上游 ID。 |
 | `models.free_only` | `false`；发现与路由均仅允许免费模型。 |
 | `models.active_probes` | `false`；可选的免费模型合成推理探测。 |
 | `reasoning.effort` | 内置默认未设置；示例设为 `high`。 |
@@ -183,14 +169,23 @@ Responses 历史中的 assistant reasoning、文本和函数调用会合并为 a
 
 使用手动 Key 时，明确开启匿名后，符合条件的免费模型可先尝试匿名通道，再按 `prefer` 尝试可用 Key 池；匿名关闭时使用已配置 Key。模型 ID 不区分大小写包含 `free`，或元数据表明未弃用且输入/输出价格均为零，即可判为免费，但不保证上游接受。付费模型需要适当的认证通道。`models.free_only` 同时限制轮转组成员。
 
+模型别名只改变面向客户端的名称。例如 `"models": {"strip_free_suffix": true, "aliases": {"beam-pro": "beam-free"}}` 会把 `beam-free` 发布为 `beam-pro`，并在无冲突时为其他可用模型自动去掉 `-free`。手动别名优先；多个别名指向同一模型时，发现列表使用字典序最小的别名，所有别名均可请求。原始上游 ID 仍可使用，响应也保持该原始名称。Chat、Responses、Anthropic 和 System One 均回显请求别名，包括流式事件的嵌套模型字段。计价、思考强度覆盖、配额与轮转成员仍按上游 ID 处理。
+
+别名和目标不能为空，也不能使用轮转组别名。别名链以及遮蔽另一已配置或已知上游 ID 的名称会在配置校验时被拒绝。自动名称不会占用上游 ID、手动别名或轮转组别名。若后续目录刷新引入与已保存别名重名的上游 ID，原始上游 ID 优先，该冲突别名不再发布；再次应用配置前需修改别名。自动别名仅在目标已发现且可路由后可用。
+
 OAuth 另有规则：请求选择 OAuth 路由后，只使用该 Tier 已确认的路由，不因失败改走匿名、手动 Key 或其他 Tier。Go OAuth 授权失败、额度耗尽或返回 429，均不会触发 PAYG 请求。两类通道都能服务同一模型时，明确选择 `prefer: "zen"` 允许使用已连接的 Zen PAYG 通道。
+
+能力目录明确标记 `deprecated` 的模型不再导入该 Tier 的协议与能力，补充文档也不能重新引入。未知模型名返回 404；已知但已无法提供的模型返回 410；只有明确不支持的 SDK 协议才返回 400 协议错误。显式协议覆盖仍属于操作者的路由选择。
 
 ### 超时、代理与会话亲和
 
 | 配置项 | 默认值 | 含义 |
 | --- | --- | --- |
 | `retry.max_attempts` | `3` | Key 重试循环预算；匿名与轮转有各自选择规则。 |
-| `retry.timeout_seconds` | `300` | 整个推理请求预算，含流式消费。 |
+| `retry.timeout_seconds` | `300` | 首段推理预算，含流式消费；显式启用的续传段使用独立预算。 |
+| `retry.stream_resume_enabled` | `false` | 尽力续传意外中断的匿名 Chat → Chat 文本流；工具调用、客户端取消、上游错误事件或不支持的流结构后不续传。 |
+| `retry.stream_resume_max_attempts` | `1` | 每个流最多续传段数，范围 `1`–`10`；每段必须送出新内容才可再次续传。 |
+| `retry.stream_resume_timeout` | `60` | 每个续传段的总秒数，含出口获取、请求与正文消费，范围 `1`–`86400`。 |
 | `performance.attempt_timeout_seconds` | `0` | 可选的较短单次尝试上限；零沿用请求超时。 |
 | `performance.first_event_timeout_seconds` | `0` | 可选的首事件等待上限；零关闭。 |
 | `performance.connect_timeout_seconds` | `5` | 建立连接超时。 |
@@ -202,9 +197,19 @@ OAuth 另有规则：请求选择 OAuth 路由后，只使用该 Tier 已确认�
 | `performance.max_conns_per_host` | `0` | 连接数上限；零表示不限。 |
 | `performance.idle_conn_timeout_seconds` | `120` | 空闲连接寿命。 |
 
-`proxies` 支持 `direct`、HTTP、HTTPS、SOCKS5、SOCKS5H URL。`proxyfile` 从配置目录相对路径读取，每个非空行一个代理，合并后去重；最终为空时使用直连。行首或空白后的 `#`、`;`、`//` 表示注释。代理 URL 中的账号密码属于敏感信息。
+流式续传默认关闭，也不是上游原生断点恢复：它把已送出的部分回答和续写指令放入新的匿名请求。下游响应 ID 与公开模型别名保持不变，仅裁剪短小的精确文本重叠，无法保证措辞一致或完全去重。Token 用量按各段实际报告累加，含重复输入的 Prompt。Key 通道、跨协议、非流式、诊断、多 choice 和非文本流不续传；续传段的工具调用仍原样送出，且禁止进一步续传。每一段仍校验完整 SSE 帧并使用通用错误信息，避免泄露上游错误中的秘密。
+
+`proxies` 支持 `direct`（双栈）、`direct4`（仅 IPv4）、`direct6`（仅 IPv6）、HTTP、HTTPS、SOCKS5、SOCKS5H URL。双栈沿用 Go 的地址选择与 Happy Eyeballs，不代表 IPv4/IPv6 轮流发送；单栈直连不会回退另一地址族。`proxyfile` 从配置目录相对路径读取，每个非空行一个路由，合并后去重；最终为空时仍使用双栈 `direct`。行首或空白后的 `#`、`;`、`//` 表示注释。代理 URL 中的账号密码属于敏感信息。
 
 供应商负责轮换出口时，可写成 `pool+https://proxy.example:8443` 或 `https://proxy.example:8443#pool`。每次尝试新建连接，不复用 keep-alive/HTTP/2，也不采用静态节点的冷却和健康淘汰。实际出口轮换由供应商提供。静态代理保留连接复用、健康跟踪与 Key 绑定；`proxy_bindings` 可按 Key 指纹绑定已配置代理。
+
+若要为不同上游 Key 选择直连地址族，先在 `proxies` 或 `proxyfile` 声明路由，再按 Key 指纹绑定：
+
+```json
+{"proxies":["direct4","direct6","direct"],"proxy_bindings":{"KEY_A_FINGERPRINT":"direct4","KEY_B_FINGERPRINT":"direct6","KEY_C_FINGERPRINT":"direct"}}
+```
+
+普通与 Bun 伪装传输都会遵守所选地址族，包括手动 Key 的模型目录查询和路由健康检查。已绑定 Key 失败时不会迁移到其他路由或地址族，未绑定 Key 保留原有故障转移行为。这是每 Key 的限制，请求策略仍可能选择匿名通道或使用其他路由的 Key/Tier。这不会配置主机网络、指定源地址或保证额外上游额度；`#pool` 只适用于代理 URL，不适用于直连路由。
 
 建议为独立会话发送 `x-session-id`。同时支持 OpenCode 会话头和既有 conversation 字段；未指定时使用初始 system/user 内容生成种子。网关生成的身份按本地 API Key 与进程生命周期隔离，有效的官方 OpenCode 会话 ID 原样保留。同一 Key 下相同开头可能共享亲和性，需要用户隔离时使用独立 Key。
 
@@ -239,6 +244,8 @@ OAuth 另有规则：请求选择 OAuth 路由后，只使用该 Tier 已确认�
 ### 免费模型用量估算
 
 网关按出口统计当天（UTC）客户端已接受的免费模型请求——每个已配置代理、`direct`，以及每个 WARP 出口地址段。只有客户端请求的 2xx 响应计为用量；可用性探测不计入。`FreeUsageLimitError` 只有在该出口当天已经成功应答过请求、且 `Retry-After` 指向下一个 UTC 零点时才记录该出口的额度下限，因此请求形状拒绝、短暂限流和新出口上的拒绝都不会产生学习。学到的下限只属于该出口并跨日保留；`free_quota.assumed_daily_limit` 是尚未学到下限的出口使用的先验值（`0` 表示未知）。本地计数在 UTC 零点重置，上游重置时间未经验证。状态保存在配置文件旁的 `config.json.freequota.json`；文件缺失或损坏只会重置估算。`GET /api/free-quotas` 返回该估算，WebUI 在「模型与额度」页展示。
+
+`warp.proxy_fallback` 默认 `false`。显式开启后，仅匿名推理在 WARP 返回 429、IP 滥用封锁或明确出口不可用时，才允许使用已配置的匿名代理／直连池。若池中含 `direct`，可能暴露主机公网 IP。不会引入 `keys_direct` 的内部密钥专用直连，也不改变 Key/OAuth 绑定，不适用于目录、主动探测或固定出口诊断。客户端取消、请求预算耗尽、确定性请求错误及普通上游错误均不触发回退；等待 WARP 出口仍可能耗尽预算。两阶段共用一次熔断准入，仅回退阶段计入其失败，避免阈值 1／半开状态提前阻断回退。启动初始化仍失败关闭。
 
 ## 管理与 OAuth
 
@@ -281,7 +288,7 @@ API Key 页面支持创建、命名、启用、停用、删除。自动 Key 使�
 | 模型及元数据缓存 | `config.json.models.catalog.json`、`config.json.models.dev.json`。 |
 | 可用性及轮转 | `config.json.<upstream-fingerprint>.availability.json`、`config.json.rotation.json`。 |
 | Session、用量、近期请求/尝试、日志环形缓冲、最近 Playground 结果 | 内存，进程重启清空。 |
-| 结构化日志 | stdout JSON，需外部收集才能长期保存。 |
+| 结构化日志 | stdout JSON；可用 `logging.file_path` 同步写入磁盘，并保留一份 `.1` 备份。 |
 
 文件名以实际配置路径为前缀。监控保留跨热重载数据，不跨进程共享；Token 只统计上游报告值，不估算缺失用量。完整请求结果与收到响应头为止的尝试指标是不同口径。Playground 用量单独归类。最近一小时最多保留 10,000 请求/20,000 尝试，接口各返回最多 500 条。
 
@@ -290,6 +297,8 @@ API Key 页面支持创建、命名、启用、停用、删除。自动 Key 使�
 本地使用将 API 与管理监听在 loopback。网络访问须使用 HTTPS 并限制管理入口；可信反向代理应正确设置 `X-Forwarded-Proto`。限流使用直连对端地址，同一反向代理后的客户端共享限制。可执行文件本身提供 HTTP。
 
 配置和备份包含上游 Key、代理密码、OAuth Token，密码哈希不加密这些内容。限制文件权限，Windows 使用 ACL，分享源码时排除运行文件。`logging.dump_request_bodies` 默认关闭且需 debug 才输出，即使截断与脱敏仍可能暴露对话内容。Playground 和主动可用性探测会发送真实上游请求，可能消耗额度或 credits。
+
+`logging.file_path` 默认为空（关闭），可在日志设置中热更新。相对路径以配置文件所在目录为基准，保存时不会反复拼接目录。文件接收与 stdout 相同的已脱敏 JSON 记录，在约 32 MiB 的记录边界轮转为 `<路径>.1`，只保留一份备份；单条超大记录可超过阈值。打开或轮转失败不会中断控制台与内存日志，切换目标失败会保留原有 sink。文件在支持的平台使用 `0600` 权限，Windows 仍需单独限制 ACL。请求体转储仍可能包含敏感对话，普通文件追加不保证系统或断电故障下的持久性。
 
 ## 本地开发与核对
 

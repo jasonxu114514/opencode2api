@@ -73,7 +73,7 @@ func (r *Redactor) Replace(cfg Config) {
 			continue
 		}
 		values = append(values, connection.Credential.AccessToken, connection.Credential.RefreshToken)
-		if connection.Proxy != "" {
+		if connection.Proxy != "" && DirectNetwork(connection.Proxy) == "" {
 			values = append(values, connection.Proxy)
 		}
 	}
@@ -89,7 +89,7 @@ func (r *Redactor) Replace(cfg Config) {
 		}
 	}
 	for _, value := range cfg.RuntimeProxies() {
-		if value != "direct" {
+		if DirectNetwork(value) == "" {
 			clean, _ := ParseProxyEntry(value)
 			values = append(values, value, clean)
 			if parsed, err := url.Parse(clean); err == nil && parsed.User != nil {

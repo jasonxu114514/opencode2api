@@ -251,7 +251,7 @@ func (g *Gateway) refreshProtocolCapabilities(ctx context.Context) (modelcatalog
 	}
 	var lastErr error
 	for _, proxy := range g.transports.items {
-		if proxy == nil || !proxy.healthy.Load() {
+		if proxy == nil || proxy.keysOnly || !proxy.healthy.Load() {
 			continue
 		}
 		capabilities, err := modelcatalog.FetchCapabilities(ctx, proxy.client, modelcatalog.CapabilitiesURL)
