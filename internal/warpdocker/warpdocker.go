@@ -25,6 +25,13 @@ import (
 	"opencode2api/internal/config"
 )
 
+const (
+	failureThreshold = 3
+	selfHealStrikes  = 2
+	livenessInterval = 2 * time.Minute
+	livenessIdle     = 10 * time.Minute
+)
+
 // Runner abstracts the docker CLI so tests never shell out.
 type Runner interface {
 	Output(ctx context.Context, args ...string) ([]byte, error)
@@ -86,12 +93,15 @@ type relay struct {
 	egress       string
 	tunnel       string
 	strikes      int
+	failures     int
 	suspect      bool
 	suspectSince time.Time
 	probeBackoff time.Duration
 	probeAfter   time.Time
 	probedUsed   int
 	lastRotation time.Time
+	lastOK       time.Time
+	lastCheck    time.Time
 	errMsg       string
 	epoch        uint64
 	rotating     bool
@@ -218,10 +228,10 @@ func (m *Manager) tick(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if m.processSuspect(ctx, i, now) {
-			continue
+		if !m.processSuspect(ctx, i, now) {
+			m.processNearLimit(ctx, i)
 		}
-		m.processNearLimit(ctx, i)
+		m.processLiveness(ctx, i, now)
 	}
 }
 
@@ -249,7 +259,19 @@ func (m *Manager) processSuspect(ctx context.Context, i int, now time.Time) bool
 		m.mu.Unlock()
 		return true
 	}
-	if err != nil || (status != http.StatusOK && !(quota && status == http.StatusTooManyRequests)) {
+	if err != nil {
+		r.failures++
+		if r.failures >= failureThreshold {
+			m.mu.Unlock()
+			_ = m.rotate(ctx, i, epoch)
+			return true
+		}
+		r.probeBackoff = nextBackoff(r.probeBackoff)
+		r.probeAfter = m.now().Add(r.probeBackoff)
+		m.mu.Unlock()
+		return true
+	}
+	if status != http.StatusOK && !(quota && status == http.StatusTooManyRequests) {
 		r.probeBackoff = nextBackoff(r.probeBackoff)
 		r.probeAfter = m.now().Add(r.probeBackoff)
 		m.mu.Unlock()
@@ -258,7 +280,9 @@ func (m *Manager) processSuspect(ctx context.Context, i int, now time.Time) bool
 	if status == http.StatusOK {
 		r.suspect = false
 		r.strikes = 0
+		r.failures = 0
 		r.errMsg = ""
+		r.lastOK = m.now()
 		r.epoch++
 		r.probeBackoff = 0
 		r.probeAfter = time.Time{}
@@ -320,6 +344,49 @@ func (m *Manager) processNearLimit(ctx context.Context, i int) {
 	m.mu.Unlock()
 	if err == nil && quota && status == http.StatusTooManyRequests {
 		_ = m.rotate(ctx, i, 0)
+	}
+}
+
+// processLiveness periodically dials an idle relay's SOCKS port so a dead
+// tunnel is caught even when no request ever reaches it.
+func (m *Manager) processLiveness(ctx context.Context, i int, now time.Time) {
+	m.mu.Lock()
+	r := m.relayLocked(i)
+	if r.suspect || r.rotating || now.Sub(r.lastCheck) < livenessInterval {
+		m.mu.Unlock()
+		return
+	}
+	idle := r.egress == "" || now.Sub(r.lastOK) >= livenessIdle
+	if !idle {
+		m.mu.Unlock()
+		return
+	}
+	r.lastCheck = now
+	m.mu.Unlock()
+	if m.stateOf(ctx, i) != "running" {
+		return
+	}
+	egress, err := m.egress(ctx, m.cfg.ProxyURL(i))
+	m.mu.Lock()
+	r = m.relayLocked(i)
+	if err != nil {
+		r.failures++
+		if r.failures >= failureThreshold && !r.suspect {
+			r.suspect = true
+			r.suspectSince = now
+			r.epoch++
+			r.probeBackoff = 0
+			r.probeAfter = time.Time{}
+			m.logger.Debug("warp relay marked suspect", "index", i, "reason", "liveness")
+		}
+		m.mu.Unlock()
+		return
+	}
+	r.failures = 0
+	needIdentity := r.egress == ""
+	m.mu.Unlock()
+	if needIdentity {
+		m.setIdentity(ctx, i, egress)
 	}
 }
 
@@ -467,14 +534,47 @@ func (m *Manager) Action(ctx context.Context, index int, action string) error {
 		if err := m.runner.Run(ctx, "start", name); err != nil {
 			return err
 		}
-		if egress, err := m.waitForEgress(ctx, index, ""); err == nil {
-			m.setIdentity(ctx, index, egress)
+		egress, err := m.waitForEgress(ctx, index, "")
+		if err != nil {
+			m.setError(index, "egress: "+err.Error())
+			return err
 		}
+		m.setIdentity(ctx, index, egress)
+		m.mu.Lock()
+		r := m.relayLocked(index)
+		r.failures = 0
+		r.suspect = false
+		r.strikes = 0
+		r.errMsg = ""
+		r.lastOK = m.now()
+		m.mu.Unlock()
 		return nil
 	case "stop":
 		return m.runner.Run(ctx, "stop", name)
 	case "restart":
-		return m.runner.Run(ctx, "restart", name)
+		if err := m.runner.Run(ctx, "restart", name); err != nil {
+			return err
+		}
+		egress, err := m.waitForEgress(ctx, index, "")
+		if err != nil {
+			if rerr := m.runner.Run(ctx, "restart", name); rerr == nil {
+				egress, err = m.waitForEgress(ctx, index, "")
+			}
+		}
+		if err != nil {
+			m.setError(index, "egress: "+err.Error())
+			return err
+		}
+		m.setIdentity(ctx, index, egress)
+		m.mu.Lock()
+		r := m.relayLocked(index)
+		r.failures = 0
+		r.suspect = false
+		r.strikes = 0
+		r.errMsg = ""
+		r.lastOK = m.now()
+		m.mu.Unlock()
+		return nil
 	case "rekey":
 		return m.rotate(ctx, index, 0)
 	case "remove":
@@ -567,12 +667,40 @@ func (m *Manager) Observe(proxyURL string, status int, quota bool) {
 	case status >= 200 && status < 300:
 		r.suspect = false
 		r.strikes = 0
+		r.failures = 0
 		r.errMsg = ""
+		r.lastOK = now
 		r.epoch++
 		r.probeBackoff = 0
 		r.probeAfter = time.Time{}
 	case quota && status == http.StatusTooManyRequests && !r.suspect:
 		m.logger.Debug("warp relay marked suspect", "index", i)
+		r.suspect = true
+		r.epoch++
+		r.suspectSince = now
+		r.probeBackoff = 0
+		r.probeAfter = time.Time{}
+	}
+}
+
+// ObserveTransportFailure records a transport-level failure against a relay.
+// A relay that keeps failing at the transport layer is treated exactly like a
+// suspect relay, so the maintenance loop probes or rotates it.
+func (m *Manager) ObserveTransportFailure(proxyURL string) {
+	if m.isClosed() {
+		return
+	}
+	i := m.indexFor(proxyURL)
+	if i == 0 {
+		return
+	}
+	now := m.now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r := m.relayLocked(i)
+	r.failures++
+	if r.failures >= failureThreshold && !r.suspect {
+		m.logger.Debug("warp relay marked suspect", "index", i, "reason", "transport")
 		r.suspect = true
 		r.epoch++
 		r.suspectSince = now
@@ -617,8 +745,15 @@ func (m *Manager) rotate(ctx context.Context, i int, expect uint64) error {
 		}
 		egress, err := m.waitForEgress(ctx, i, previous)
 		if err != nil {
-			lastErr = err
-			continue
+			// Cloudflare registration is rate-limited, so a single restart may
+			// need more than one attempt before the tunnel comes back.
+			if rerr := m.runner.Run(ctx, "restart", name); rerr == nil {
+				egress, err = m.waitForEgress(ctx, i, previous)
+			}
+			if err != nil {
+				lastErr = err
+				continue
+			}
 		}
 		if m.probe != nil {
 			status, quota, perr := m.probe(ctx, proxy, egress)
@@ -641,6 +776,8 @@ func (m *Manager) rotate(ctx context.Context, i int, expect uint64) error {
 		r.errMsg = ""
 		r.suspect = false
 		r.strikes = 0
+		r.failures = 0
+		r.lastOK = m.now()
 		r.epoch++
 		r.probeAfter = time.Time{}
 		r.probeBackoff = 0
@@ -659,9 +796,65 @@ func (m *Manager) rotate(ctx context.Context, i int, expect uint64) error {
 	r.errMsg = "rekey failed: " + errString(lastErr)
 	r.strikes++
 	r.probeAfter = m.now().Add(time.Minute)
+	strikes := r.strikes
 	m.mu.Unlock()
 	m.logger.Warn("warp relay rekey failed", "index", i, "err", lastErr)
+	if strikes >= selfHealStrikes && isTunnelFailure(lastErr) {
+		if err := m.selfHeal(ctx, i); err != nil {
+			return lastErr
+		}
+		return nil
+	}
 	return lastErr
+}
+
+// selfHeal recreates a relay whose registration is beyond a re-key. The data
+// volume is kept: only the WireGuard config and container are dropped.
+func (m *Manager) selfHeal(ctx context.Context, i int) error {
+	name := m.cfg.ContainerName(i)
+	_ = m.runner.Run(ctx, "exec", name, "rm", "-f", "/etc/wireguard/wg0.conf")
+	if err := m.runner.Run(ctx, "rm", "-f", name); err != nil {
+		return err
+	}
+	if err := m.create(ctx, i); err != nil {
+		return err
+	}
+	egress, err := m.waitForEgress(ctx, i, "")
+	if err != nil {
+		return err
+	}
+	now := m.now()
+	m.mu.Lock()
+	r := m.relayLocked(i)
+	r.egress = egress
+	r.tunnel = ""
+	r.lastRotation = now
+	r.errMsg = ""
+	r.suspect = false
+	r.strikes = 0
+	r.failures = 0
+	r.lastOK = now
+	r.epoch++
+	r.probeAfter = time.Time{}
+	r.probeBackoff = 0
+	r.probedUsed = -1
+	m.mu.Unlock()
+	if t := m.readTunnel(ctx, i); t != "" {
+		m.mu.Lock()
+		m.relayLocked(i).tunnel = t
+		m.mu.Unlock()
+	}
+	m.logger.Warn("warp relay recreated", "index", i)
+	return nil
+}
+
+func isTunnelFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return !strings.Contains(msg, "rekeyed egress already exhausted") &&
+		!strings.Contains(msg, "egress shared with another relay")
 }
 
 func (m *Manager) create(ctx context.Context, i int) error {
@@ -686,7 +879,7 @@ func (m *Manager) create(ctx context.Context, i int) error {
 
 func (m *Manager) waitForEgress(ctx context.Context, i int, previous string) (string, error) {
 	var lastErr error
-	for attempt := 0; attempt < 10; attempt++ {
+	for attempt := 0; attempt < 30; attempt++ {
 		if attempt > 0 {
 			if err := m.sleep(ctx, time.Second); err != nil {
 				return "", err

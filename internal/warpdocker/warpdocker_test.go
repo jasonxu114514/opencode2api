@@ -250,8 +250,8 @@ func TestRekeyRetriesThenGivesUp(t *testing.T) {
 	if calls := fr.matching("exec"); len(calls) != 3 {
 		t.Fatalf("exec rm calls = %d, want 3", len(calls))
 	}
-	if calls := fr.matching("restart"); len(calls) != 3 {
-		t.Fatalf("restart calls = %d, want 3", len(calls))
+	if calls := fr.matching("restart"); len(calls) != 6 {
+		t.Fatalf("restart calls = %d, want 6 (one retry per attempt)", len(calls))
 	}
 	m.mu.Lock()
 	strikes := m.relays[1].strikes

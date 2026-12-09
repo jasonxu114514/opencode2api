@@ -1390,6 +1390,9 @@ func (g *Gateway) recordUpstreamAttempt(ctx context.Context, route models.Route,
 		}
 		meta.Legs = append(meta.Legs, leg)
 	}
+	if err != nil && proxy != nil && g.warpDocker != nil && !isWarpProbe(ctx) {
+		g.warpDocker.ObserveTransportFailure(config.RedactURL(proxy.name))
+	}
 	if g.freeQuota != nil && g.catalog.IsFreeModel(route.ID) {
 		// The allowance is enforced per egress IP, so the tracker keys on the
 		// observed public address rather than the proxy URL: a rekeyed relay

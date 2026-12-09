@@ -169,3 +169,41 @@ func TestWarpUsageResolvesTheCurrentEgressFirst(t *testing.T) {
 		t.Fatalf("usageForScope(absent) = %+v, want no match", usage)
 	}
 }
+
+func transportFailureGateway(t *testing.T) (*Gateway, string) {
+	t.Helper()
+	manager, proxyURL := warpRelayTestManager()
+	return &Gateway{
+		catalog:    modelcatalog.Catalog(config.TierZen, nil),
+		freeQuota:  freequota.Open("", freequota.Options{AssumedDailyLimit: 200}),
+		warpDocker: manager,
+	}, proxyURL
+}
+
+func TestTransportFailureMarksRelaySuspect(t *testing.T) {
+	g, proxyURL := transportFailureGateway(t)
+	route := modelcatalog.Route{ID: "free-test-model"}
+	proxy := &proxyTransport{name: proxyURL}
+	err := errors.New("dial tcp 127.0.0.1:10801: connect: connection refused")
+
+	for i := 0; i < 3; i++ {
+		g.recordUpstreamAttempt(context.Background(), route, identity.RequestIDs{}, i, "", "", false, proxy, nil, err, 0)
+	}
+	if !relaySuspect(g.warpDocker) {
+		t.Fatal("transport failures did not mark the relay suspect")
+	}
+}
+
+func TestWarpProbeTransportErrorDoesNotMarkRelay(t *testing.T) {
+	g, proxyURL := transportFailureGateway(t)
+	route := modelcatalog.Route{ID: "free-test-model"}
+	proxy := &proxyTransport{name: proxyURL}
+	err := errors.New("dial tcp 127.0.0.1:10801: connect: connection refused")
+
+	for i := 0; i < 3; i++ {
+		g.recordUpstreamAttempt(WithWarpProbe(context.Background()), route, identity.RequestIDs{}, i, "", "", false, proxy, nil, err, 0)
+	}
+	if relaySuspect(g.warpDocker) {
+		t.Fatal("probe transport errors fed the failure counter")
+	}
+}
