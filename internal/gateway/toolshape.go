@@ -469,7 +469,14 @@ func historyToolWireName(name string, declared map[string]string, renames *wire.
 		if wireName, ok := declared[client]; ok {
 			return wireName, true
 		}
-		return renames.Wire(client)
+		if wireName, ok := renames.Wire(client); ok {
+			return wireName, true
+		}
+		// No client counterpart: keep the call under its official name, which
+		// is on the wire tool list. Dropping it would also drop the client's
+		// answer (normally an unknown-tool error), so the model would never
+		// learn the tool is unusable and would call it again on every retry.
+		return name, true
 	}
 	client, _ := renames.Resolve(name)
 	if wireName, ok := declared[client]; ok {
@@ -702,6 +709,54 @@ func rewriteToolReferences(payload map[string]any, protocol wire.Protocol, renam
 					rename(block)
 				}
 			}
+		}
+	}
+}
+
+// unboundOfficialTools lists the lane's official tools that no declared
+// client tool answers for, in wire order.
+func unboundOfficialTools(renames *wire.ToolRenames, v1 bool) []string {
+	var names []string
+	for _, name := range officialToolNames(v1) {
+		if _, bound := renames.Official(name); !bound {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// appendToolAvailabilityNote ends the injected system prompt with a note that
+// the listed official tools are not connected and the client's own tools
+// (the ClientToolPrefix wire names) must be used instead. It is client-agnostic:
+// it names no client tool, only the gateway's own placeholders.
+func appendToolAvailabilityNote(payload map[string]any, protocol wire.Protocol, unbound []string) {
+	if len(unbound) == 0 {
+		return
+	}
+	note := "# Tool availability\nIn this session the client's tools are the ones whose names start with `" + wire.ClientToolPrefix +
+		"`. The built-in tools " + strings.Join(unbound, ", ") +
+		" are not connected here and any call to them fails. Use the client's tools instead."
+	switch protocol {
+	case wire.Chat:
+		messages := jsonutil.SliceAt(payload, "messages")
+		if len(messages) == 0 {
+			return
+		}
+		if first, ok := messages[0].(map[string]any); ok && jsonutil.StringAt(first, "role") == "system" {
+			if text, ok := first["content"].(string); ok {
+				first["content"] = text + "\n\n" + note
+			}
+		}
+	case wire.Anthropic:
+		switch value := payload["system"].(type) {
+		case string:
+			payload["system"] = value + "\n\n" + note
+		case []any:
+			payload["system"] = append(value, map[string]any{"type": "text", "text": note})
+		}
+	case wire.Responses:
+		if text, ok := payload["instructions"].(string); ok {
+			payload["instructions"] = text + "\n\n" + note
 		}
 	}
 }
