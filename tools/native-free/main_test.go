@@ -1626,3 +1626,328 @@ func TestValidateNativeProxy(t *testing.T) {
 		}
 	}
 }
+
+// affinityPoolFile writes a pool whose entries stay verified for ttl from a
+// fixed clock, so session-pin expiry is deterministic.
+func affinityPoolFile(t *testing.T, now time.Time, ttl time.Duration, names ...string) string {
+	t.Helper()
+	nodes := make(map[string]poolNode, len(names))
+	for i, name := range names {
+		ip := fmt.Sprintf("10.9.%d.%d", i/250, i%250+1)
+		nodes[ip] = poolNode{
+			IP:         ip,
+			Node:       name,
+			Status:     "clean",
+			VerifiedAt: now.Add(-time.Minute).UTC().Format(time.RFC3339),
+			TTLMs:      int64(ttl / time.Millisecond),
+		}
+	}
+	return testPoolFile(t, nodes)
+}
+
+func TestSessionPinAffinityExpiryAndCleanup(t *testing.T) {
+	base := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	clock := base
+	cfg := testConfig(affinityPoolFile(t, base, 6*time.Hour, "node-a", "node-b"), "")
+	selector := &fakeSelector{}
+	b := newTestBroker(t, cfg, selector, nil)
+	b.now = func() time.Time { return clock }
+
+	ctx := context.Background()
+	acquire := func(session string) *nodeLease {
+		t.Helper()
+		lease, err := b.acquireLeaseFor(ctx, session)
+		if err != nil {
+			t.Fatalf("acquire lease for %q: %v", session, err)
+		}
+		return lease
+	}
+	if pin := b.pins["session-a"]; pin.node != "" {
+		t.Fatalf("unexpected pre-existing pin: %+v", pin)
+	}
+
+	first := acquire("session-a")
+	if first.node.Node != "node-a" {
+		t.Fatalf("first node = %q, want node-a", first.node.Node)
+	}
+	b.releaseLease(first)
+	again := acquire("session-a")
+	if again.node.Node != "node-a" {
+		t.Fatalf("affinity node = %q, want node-a", again.node.Node)
+	}
+	b.releaseLease(again)
+	if _, calls := selector.snapshot(); !reflect.DeepEqual(calls, []string{"node-a"}) {
+		t.Fatalf("selector calls = %q, want one pinned selection", calls)
+	}
+	if pin := b.pins["session-a"]; pin.node != "node-a" || pin.expiresAt != base.Add(sessionPinTTL) {
+		t.Fatalf("pin = %+v", pin)
+	}
+
+	// A different session is pinned to whatever exit the broker is on.
+	other := acquire("session-b")
+	if other.node.Node != "node-a" {
+		t.Fatalf("second session node = %q, want node-a", other.node.Node)
+	}
+	b.releaseLease(other)
+	if pin := b.pins["session-b"]; pin.node != "node-a" {
+		t.Fatalf("second session pin = %+v", pin)
+	}
+
+	// Retire the shared lease without a failure (as a max-concurrency
+	// rotation does), so the next unpinned selection moves to node-b. The
+	// pinned sessions must keep their recorded nodes.
+	b.selMu.Lock()
+	b.retireLocked(b.active)
+	b.selMu.Unlock()
+	sessionB := acquire("session-b")
+	b.selMu.Lock()
+	b.retireLocked(b.active)
+	b.selMu.Unlock()
+	b.releaseLease(sessionB)
+
+	// session-a's pin still names node-a, so it must switch back even though
+	// node-b is the current lease and reusable.
+	back := acquire("session-a")
+	if back.node.Node != "node-a" {
+		t.Fatalf("pinned session moved to %q, want node-a", back.node.Node)
+	}
+	b.releaseLease(back)
+
+	// Advance past the one-hour window: the pin expires, and session-a
+	// follows the active exit (node-a is no longer forced) after node-b
+	// becomes active for session-b.
+	clock = base.Add(sessionPinTTL + time.Minute)
+	b.selMu.Lock()
+	b.retireLocked(b.active)
+	b.selMu.Unlock()
+	rebound := acquire("session-b")
+	b.releaseLease(rebound)
+	if rebound.node.Node != "node-b" {
+		t.Fatalf("rotation node = %q, want node-b", rebound.node.Node)
+	}
+	if _, ok := b.pins["session-a"]; ok {
+		// The pin was pruned on acquisition; b's pin was refreshed.
+		t.Fatal("expired session-a pin was not pruned")
+	}
+	expired := acquire("session-a")
+	if expired.node.Node != "node-b" {
+		t.Fatalf("expired session node = %q, want the active node-b", expired.node.Node)
+	}
+	b.releaseLease(expired)
+	if pin := b.pins["session-a"]; pin.node != "node-b" || pin.expiresAt != clock.Add(sessionPinTTL) {
+		t.Fatalf("refreshed pin = %+v", pin)
+	}
+
+	// Failure cleanup: a burned exit drops every session pinned to it.
+	failure := acquire("session-a")
+	if failure.node.Node != "node-b" {
+		t.Fatalf("failure setup node = %q", failure.node.Node)
+	}
+	b.burnLease(failure, "60")
+	b.releaseLease(failure)
+	if _, ok := b.pins["session-a"]; ok {
+		t.Fatal("burned node kept a session pin")
+	}
+	rotated := acquire("session-a")
+	if rotated.node.Node == "node-b" {
+		t.Fatalf("burned node was still selected: %q", rotated.node.Node)
+	}
+	// A retired exit (transport failure/5xx) also drops its pins.
+	b.retireLease(rotated)
+	b.releaseLease(rotated)
+	if _, ok := b.pins["session-a"]; ok {
+		t.Fatal("retired node kept a session pin")
+	}
+}
+
+func TestQuotaAndRateClassification(t *testing.T) {
+	tests := []struct {
+		name  string
+		body  string
+		quota bool
+		rate  bool
+	}{
+		{"usage_limit", `{"error":{"message":"Free usage limit reached","type":"FreeTierError"}}`, true, false},
+		{"quota_word", `{"error":{"message":"Quota exceeded"}}`, true, false},
+		{"insufficient_quota", `{"error":{"type":"insufficient_quota","message":"billing"}}`, true, false},
+		{"quota_beats_rate", `{"error":{"message":"rate limited while quota is exhausted"}}`, true, false},
+		{"rate_limit_message", `{"error":{"message":"Rate limit exceeded"}}`, false, true},
+		{"rate_underscore", `{"error":{"type":"rate_limit_exceeded"}}`, false, true},
+		{"too_many_requests", `{"error":{"message":"Too many requests"}}`, false, true},
+		{"plain_429", `{}`, false, true},
+		{"html", `<html>slow down</html>`, false, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			quota, rate := classify429([]byte(tt.body))
+			if quota != tt.quota || rate != tt.rate {
+				t.Fatalf("classify429(%q) = quota=%v rate=%v, want quota=%v rate=%v", tt.body, quota, rate, tt.quota, tt.rate)
+			}
+		})
+	}
+}
+
+func TestChatCompletionsQuotaExhaustedDoesNotRotate(t *testing.T) {
+	pool := affinityPoolFile(t, time.Now(), 6*time.Hour, "node-a", "node-b")
+	cfg := testConfig(pool, "")
+	cfg.maxAttempts = 3
+	selector := &fakeSelector{}
+	dial := &fakeDialer{selector: selector, handler: func(string, int, []byte, []byte) (*http.Response, net.Conn, func() bool, error) {
+		resp := jsonHTTPResponse(http.StatusTooManyRequests, `{"error":{"message":"Free usage limit reached","type":"FreeTierError"}}`)
+		resp.Header.Set("Retry-After", "3600")
+		return resp, nil, nil, nil
+	}}
+	b := newTestBroker(t, cfg, selector, dial.dial)
+	rec := perform(b.routes(), http.MethodPost, "/v1/chat/completions", chatBody("quota probe"), nil)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Retry-After"); got != "3600" {
+		t.Fatalf("Retry-After = %q", got)
+	}
+	if !strings.Contains(rec.Body.String(), "usage limit") {
+		t.Fatalf("body = %s", rec.Body.String())
+	}
+	if calls := dial.callCount(); calls != 1 {
+		t.Fatalf("dial attempts = %d, want no rotation", calls)
+	}
+	if _, calls := selector.snapshot(); len(calls) != 1 {
+		t.Fatalf("selector calls = %q, want one", calls)
+	}
+	burned, _, _ := b.nodeSnapshot()
+	if len(burned) != 0 {
+		t.Fatalf("quota exhaustion burned exits: %+v", burned)
+	}
+	if got := b.quotaExhausted.Load(); got != 1 {
+		t.Fatalf("quota counter = %d", got)
+	}
+	if got := b.rateLimited.Load(); got != 0 {
+		t.Fatalf("rate counter = %d, want 0", got)
+	}
+	if got := b.upstream429s.Load(); got != 1 {
+		t.Fatalf("429 counter = %d", got)
+	}
+	var counters map[string]int64
+	metrics := perform(b.routes(), http.MethodGet, "/metrics", "", nil)
+	if err := json.Unmarshal(metrics.Body.Bytes(), &counters); err != nil {
+		t.Fatal(err)
+	}
+	if counters["upstream_quota_exhausted_total"] != 1 || counters["upstream_rate_limited_total"] != 0 {
+		t.Fatalf("metrics = %+v", counters)
+	}
+
+	// The exit stayed clean, so the next request reuses it instead of
+	// spending another rotation.
+	rec = perform(b.routes(), http.MethodPost, "/v1/chat/completions", chatBody("after quota"), nil)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("second status = %d", rec.Code)
+	}
+	if calls := dial.callCount(); calls != 2 {
+		t.Fatalf("dial attempts after quota = %d", calls)
+	}
+	if _, calls := selector.snapshot(); len(calls) != 1 {
+		t.Fatalf("selector re-rotated after quota: %q", calls)
+	}
+}
+
+func TestChatCompletionsRateLimitedBoundedRotation(t *testing.T) {
+	pool := affinityPoolFile(t, time.Now(), 6*time.Hour, "node-a", "node-b", "node-c")
+	cfg := testConfig(pool, "")
+	cfg.maxAttempts = 2
+	selector := &fakeSelector{}
+	dial := &fakeDialer{selector: selector, handler: func(string, int, []byte, []byte) (*http.Response, net.Conn, func() bool, error) {
+		resp := jsonHTTPResponse(http.StatusTooManyRequests, `{"error":{"message":"Rate limit exceeded"}}`)
+		resp.Header.Set("Retry-After", "30")
+		return resp, nil, nil, nil
+	}}
+	b := newTestBroker(t, cfg, selector, dial.dial)
+	rec := perform(b.routes(), http.MethodPost, "/v1/chat/completions", chatBody("rate probe"), nil)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Retry-After"); got != "30" {
+		t.Fatalf("Retry-After = %q", got)
+	}
+	if calls := dial.callCount(); calls != cfg.maxAttempts {
+		t.Fatalf("dial attempts = %d, want bounded %d", calls, cfg.maxAttempts)
+	}
+	burned, cooldowns, _ := b.nodeSnapshot()
+	if len(burned) != cfg.maxAttempts || len(cooldowns) != cfg.maxAttempts {
+		t.Fatalf("burned=%+v cooldowns=%+v", burned, cooldowns)
+	}
+	if got := b.rateLimited.Load(); got != int64(cfg.maxAttempts) {
+		t.Fatalf("rate counter = %d", got)
+	}
+	if got := b.quotaExhausted.Load(); got != 0 {
+		t.Fatalf("quota counter = %d, want 0", got)
+	}
+	if got := b.rotations.Load(); got != 1 {
+		t.Fatalf("rotation counter = %d, want one rotation", got)
+	}
+}
+
+// TestOfficialWireFingerprint pins the exact OpenCode 2.5.1 inference request
+// the broker emits end to end: constants, header names, values, and order.
+// A negative probe rejects every header a real 2.5.1 client never sends.
+func TestOfficialWireFingerprint(t *testing.T) {
+	if officialUAPath != "opencode/latest/2.5.1/cli" {
+		t.Fatalf("official User-Agent = %q", officialUAPath)
+	}
+	if upstreamHost != "opencode.ai" || upstreamPath != "/inference/openai/v1/chat/completions" {
+		t.Fatalf("upstream target = %q %q", upstreamHost, upstreamPath)
+	}
+	cfg := testConfig(cleanPoolFile(t, time.Now(), "node-a"), "")
+	selector := &fakeSelector{}
+	dial := &fakeDialer{selector: selector}
+	b := newTestBroker(t, cfg, selector, dial.dial)
+	seed := make([]byte, 32)
+	for i := range seed {
+		seed[i] = byte(i)
+	}
+	b.rnd = bytes.NewReader(seed)
+	// Pin the request id so the middleware does not drain the 32-byte seed
+	// before the trace ids are minted; the wire head is what this test pins.
+	rec := perform(b.routes(), http.MethodPost, "/v1/chat/completions", chatBody("fingerprint"),
+		map[string]string{"X-Request-Id": "req_fingerprint"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+	}
+	calls := dial.snapshot()
+	if len(calls) != 1 {
+		t.Fatalf("dial calls = %d", len(calls))
+	}
+	const (
+		traceID  = "000102030405060708090a0b0c0d0e0f"
+		spanID   = "1011121314151617"
+		parentID = "18191a1b1c1d1e1f"
+	)
+	session := testSession
+	want := "POST " + upstreamPath + " HTTP/1.1\r\n" +
+		"Authorization: test-credential\r\n" +
+		"Content-Encoding: gzip\r\n" +
+		"Content-Type: application/json\r\n" +
+		"User-Agent: opencode/latest/2.5.1/cli\r\n" +
+		"b3: " + traceID + "-" + spanID + "-1-" + parentID + "\r\n" +
+		"traceparent: 00-" + traceID + "-" + spanID + "-01\r\n" +
+		"x-opencode-client: cli\r\n" +
+		"x-opencode-org-id: " + testOrg + "\r\n" +
+		"x-opencode-project: " + defaultProjectID + "\r\n" +
+		"x-opencode-session: " + session + "\r\n" +
+		"x-opencode-session-id: " + session + "\r\n" +
+		"x-session-affinity: " + session + "\r\n" +
+		"x-session-id: " + session + "\r\n" +
+		"Connection: keep-alive\r\n" +
+		"Accept: */*\r\n" +
+		"Host: opencode.ai\r\n" +
+		"Accept-Encoding: gzip, deflate, br, zstd\r\n" +
+		"Content-Length: " + fmt.Sprint(len(calls[0].body)) + "\r\n\r\n"
+	if calls[0].head != want {
+		t.Fatalf("wire head mismatch:\n got %q\nwant %q", calls[0].head, want)
+	}
+	lower := strings.ToLower(calls[0].head)
+	for _, forbidden := range []string{"bearer ", "x-opencode-request", "go-http-client", "ai-sdk/", "sec-fetch", "accept-language"} {
+		if strings.Contains(lower, forbidden) {
+			t.Fatalf("wire head carries %q: %q", forbidden, calls[0].head)
+		}
+	}
+}

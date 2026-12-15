@@ -76,6 +76,12 @@ const (
 	defaultRetryCooldown         = 5 * time.Minute
 	maxRetryCooldown             = 24 * time.Hour
 	stateBurnRetention           = 7 * 24 * time.Hour
+
+	// sessionPinTTL bounds how long a client session stays pinned to the
+	// clean exit it first reached, so one conversation keeps its upstream
+	// prompt cache and TTFT profile without being stuck on a stale exit
+	// forever.
+	sessionPinTTL = time.Hour
 )
 
 var (
@@ -612,6 +618,14 @@ func retryAfterCooldown(value string, now time.Time) time.Duration {
 
 // --- session affinity ----------------------------------------------------
 
+// sessionPin records the clean exit one client session reached. Upstream
+// prompt caching and TTFT are best when the same conversation keeps the same
+// egress, so the pin is honored until it expires or its node fails.
+type sessionPin struct {
+	node      string
+	expiresAt time.Time
+}
+
 type sessionAffinity struct {
 	mu    sync.Mutex
 	byKey map[string]string
@@ -961,13 +975,15 @@ type broker struct {
 	rnd            io.Reader
 	now            func() time.Time
 
-	// selMu serializes only clean-node selection/rotation and lease state.
-	// Upstream exchanges run concurrently up to --max-concurrency.
+	// selMu serializes only clean-node selection/rotation, lease state, and
+	// the per-session node pins. Upstream exchanges run concurrently up to
+	// --max-concurrency.
 	selMu     sync.Mutex
 	active    *nodeLease
 	lastNode  string
 	burned    map[string]bool
 	cooldowns map[string]time.Time
+	pins      map[string]sessionPin
 	sem       chan struct{}
 
 	stateMu sync.Mutex
@@ -976,6 +992,8 @@ type broker struct {
 	requests       atomic.Int64
 	successes      atomic.Int64
 	upstream429s   atomic.Int64
+	quotaExhausted atomic.Int64
+	rateLimited    atomic.Int64
 	rotations      atomic.Int64
 	activeLeases   atomic.Int64
 	latencyMs      atomic.Int64
@@ -1031,6 +1049,7 @@ func newBroker(cfg config, credential string, logger *slog.Logger) (*broker, err
 		now:        time.Now,
 		burned:     map[string]bool{},
 		cooldowns:  map[string]time.Time{},
+		pins:       map[string]sessionPin{},
 		sem:        make(chan struct{}, cfg.effectiveMaxConcurrency()),
 		state:      state,
 	}
@@ -1216,6 +1235,8 @@ func (b *broker) metrics(w http.ResponseWriter, _ *http.Request) {
 		RequestsTotal               int64 `json:"requests_total"`
 		SuccessesTotal              int64 `json:"successes_total"`
 		Upstream429Total            int64 `json:"upstream_429_total"`
+		QuotaExhaustedTotal         int64 `json:"upstream_quota_exhausted_total"`
+		RateLimitedTotal            int64 `json:"upstream_rate_limited_total"`
 		NodeRotationsTotal          int64 `json:"node_rotations_total"`
 		ActiveLeases                int64 `json:"active_leases"`
 		UpstreamLatencyMsTotal      int64 `json:"upstream_latency_ms_total"`
@@ -1225,6 +1246,8 @@ func (b *broker) metrics(w http.ResponseWriter, _ *http.Request) {
 		RequestsTotal:               b.requests.Load(),
 		SuccessesTotal:              b.successes.Load(),
 		Upstream429Total:            b.upstream429s.Load(),
+		QuotaExhaustedTotal:         b.quotaExhausted.Load(),
+		RateLimitedTotal:            b.rateLimited.Load(),
 		NodeRotationsTotal:          b.rotations.Load(),
 		ActiveLeases:                b.activeLeases.Load(),
 		UpstreamLatencyMsTotal:      totalMs,
@@ -1330,7 +1353,7 @@ func (b *broker) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if proxy != "" {
 		upstream, err = b.roundTripProxy(ctx, requestID, head, compressed, proxy)
 	} else {
-		upstream, err = b.roundTrip(ctx, requestID, head, compressed)
+		upstream, err = b.roundTrip(ctx, requestID, session, head, compressed)
 	}
 	if err != nil {
 		b.writeUpstreamError(w, err, requestID)
@@ -1423,12 +1446,20 @@ func (b *broker) writeUpstreamError(w http.ResponseWriter, err error, requestID 
 // --- node leases ---------------------------------------------------------
 
 func (b *broker) acquireLease(ctx context.Context) (*nodeLease, error) {
+	return b.acquireLeaseFor(ctx, "")
+}
+
+// acquireLeaseFor acquires a lease for one client session (empty when the
+// request carries no session affinity). A session with a live pin returns to
+// its recorded clean exit while that node is still a candidate; otherwise the
+// selected node is pinned to the session for sessionPinTTL.
+func (b *broker) acquireLeaseFor(ctx context.Context, session string) (*nodeLease, error) {
 	select {
 	case b.sem <- struct{}{}:
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	lease, err := b.acquireLeaseLocked(ctx)
+	lease, err := b.acquireLeaseForLocked(ctx, session)
 	if err != nil {
 		<-b.sem
 		return nil, err
@@ -1437,15 +1468,31 @@ func (b *broker) acquireLease(ctx context.Context) (*nodeLease, error) {
 	return lease, nil
 }
 
-func (b *broker) acquireLeaseLocked(ctx context.Context) (*nodeLease, error) {
+func (b *broker) acquireLeaseForLocked(ctx context.Context, session string) (*nodeLease, error) {
 	b.selMu.Lock()
 	defer b.selMu.Unlock()
 
 	now := b.now()
+	b.prunePinsLocked(now)
 	maxConcurrency := b.cfg.effectiveMaxConcurrency()
+	pinned := ""
+	if session != "" {
+		if pin, ok := b.pins[session]; ok {
+			pinned = pin.node
+		}
+	}
 	if b.active != nil && b.leaseReusableLocked(b.active, now, maxConcurrency) {
-		b.active.refs++
-		return b.active, nil
+		activeNode := b.active.node.Node
+		// Stay on the active exit when the session has no pin, the pin names
+		// it, or another request is still using it; switching mid-flight
+		// would move the shared selector under an open exchange.
+		if pinned == "" || pinned == activeNode || b.active.refs > 0 {
+			b.active.refs++
+			if pinned != activeNode {
+				b.pinSessionLocked(session, activeNode, now)
+			}
+			return b.active, nil
+		}
 	}
 	if b.active != nil {
 		b.retireLocked(b.active)
@@ -1454,6 +1501,21 @@ func (b *broker) acquireLeaseLocked(ctx context.Context) (*nodeLease, error) {
 	nodes, err := b.candidateNodesLocked(now)
 	if err != nil {
 		return nil, err
+	}
+	if pinned != "" {
+		index := -1
+		for i, node := range nodes {
+			if node.Node == pinned {
+				index = i
+				break
+			}
+		}
+		if index < 0 {
+			delete(b.pins, session)
+			pinned = ""
+		} else if index > 0 {
+			nodes[0], nodes[index] = nodes[index], nodes[0]
+		}
 	}
 	if len(nodes) == 0 {
 		return nil, errNoCleanExit
@@ -1464,6 +1526,9 @@ func (b *broker) acquireLeaseLocked(ctx context.Context) (*nodeLease, error) {
 			return nil, err
 		}
 		if err := b.selector.Select(ctx, node.Node); err != nil {
+			if node.Node == pinned {
+				delete(b.pins, session)
+			}
 			lastErr = err
 			continue
 		}
@@ -1473,6 +1538,7 @@ func (b *broker) acquireLeaseLocked(ctx context.Context) (*nodeLease, error) {
 			b.rotations.Add(1)
 		}
 		b.lastNode = node.Node
+		b.pinSessionLocked(session, node.Node, now)
 		return lease, nil
 	}
 	if lastErr != nil {
@@ -1480,6 +1546,41 @@ func (b *broker) acquireLeaseLocked(ctx context.Context) (*nodeLease, error) {
 		return nil, fmt.Errorf("select clean exit: %w", lastErr)
 	}
 	return nil, errNoCleanExit
+}
+
+// pinSessionLocked records that session reached node until sessionPinTTL has
+// elapsed. The caller must hold selMu.
+func (b *broker) pinSessionLocked(session, node string, now time.Time) {
+	if session == "" {
+		return
+	}
+	if b.pins == nil {
+		b.pins = map[string]sessionPin{}
+	}
+	b.pins[session] = sessionPin{node: node, expiresAt: now.Add(sessionPinTTL)}
+}
+
+// prunePinsLocked drops every pin whose affinity window has elapsed. The
+// caller must hold selMu.
+func (b *broker) prunePinsLocked(now time.Time) {
+	for session, pin := range b.pins {
+		if !now.Before(pin.expiresAt) {
+			delete(b.pins, session)
+		}
+	}
+}
+
+// dropPinsForNodeLocked forgets every session pinned to node, so a failed
+// exit never drags its sessions along. The caller must hold selMu.
+func (b *broker) dropPinsForNodeLocked(node string) {
+	if node == "" {
+		return
+	}
+	for session, pin := range b.pins {
+		if pin.node == node {
+			delete(b.pins, session)
+		}
+	}
 }
 
 func (b *broker) leaseReusableLocked(lease *nodeLease, now time.Time, maxConcurrency int) bool {
@@ -1531,10 +1632,16 @@ func (b *broker) retireLocked(lease *nodeLease) {
 func (b *broker) retireLease(lease *nodeLease) bool {
 	b.selMu.Lock()
 	defer b.selMu.Unlock()
+	node := ""
+	if lease != nil {
+		node = lease.node.Node
+	}
 	if lease == nil || lease.retired {
+		b.dropPinsForNodeLocked(node)
 		return false
 	}
 	b.retireLocked(lease)
+	b.dropPinsForNodeLocked(node)
 	return true
 }
 
@@ -1566,6 +1673,7 @@ func (b *broker) burnLease(lease *nodeLease, retryAfter string) {
 	if node != "" {
 		b.burned[node] = true
 		b.cooldowns[node] = until
+		b.dropPinsForNodeLocked(node)
 	}
 	b.retireLocked(lease)
 	b.selMu.Unlock()
@@ -1663,10 +1771,40 @@ type upstreamStatusError struct {
 	Body        []byte
 	ContentType string
 	RetryAfter  string
+	// QuotaExhausted marks a 429 caused by the credential's usage quota or
+	// billing state: every clean exit shares it, so the broker fails fast
+	// instead of burning exits. RateLimited marks a transient 429 that
+	// warrants bounded rotation.
+	QuotaExhausted bool
+	RateLimited    bool
 }
 
 func (e *upstreamStatusError) Error() string {
 	return fmt.Sprintf("upstream returned HTTP %d", e.Status)
+}
+
+// classify429 separates a quota-exhausted 429 from a rate-limited one. The
+// free tier answers both with the same status, and the body carries the only
+// reliable signal: usage/quota/billing text is terminal for the credential,
+// while rate-limit wording (or a bare 429) is transient and safe to rotate.
+func classify429(body []byte) (quota, rate bool) {
+	text := strings.ToLower(string(body))
+	for _, marker := range []string{
+		"quota", "usage limit", "usage_limit", "limit reached", "billing",
+		"insufficient credit", "credit balance", "free tier limit", "subscription required",
+	} {
+		if strings.Contains(text, marker) {
+			return true, false
+		}
+	}
+	for _, marker := range []string{
+		"rate limit", "rate_limit", "ratelimit", "too many requests", "slow down", "throttl",
+	} {
+		if strings.Contains(text, marker) {
+			return false, true
+		}
+	}
+	return false, true
 }
 
 func closeUpstreamAttempt(resp *http.Response, conn net.Conn, stop func() bool) {
@@ -1681,7 +1819,7 @@ func closeUpstreamAttempt(resp *http.Response, conn net.Conn, stop func() bool) 
 	}
 }
 
-func (b *broker) roundTrip(ctx context.Context, requestID string, head, body []byte) (*upstreamResponse, error) {
+func (b *broker) roundTrip(ctx context.Context, requestID, session string, head, body []byte) (*upstreamResponse, error) {
 	limit := b.cfg.maxAttempts
 	if limit < 1 {
 		limit = 1
@@ -1693,7 +1831,7 @@ func (b *broker) roundTrip(ctx context.Context, requestID string, head, body []b
 	var lastStatus *upstreamStatusError
 	var lastErr error
 	for attempt := 1; attempt <= limit; attempt++ {
-		lease, err := b.acquireLease(ctx)
+		lease, err := b.acquireLeaseFor(ctx, session)
 		if err != nil {
 			if lastStatus != nil {
 				return nil, lastStatus
@@ -1724,16 +1862,33 @@ func (b *broker) roundTrip(ctx context.Context, requestID string, head, body []b
 			contentType := resp.Header.Get("Content-Type")
 			retryAfter := resp.Header.Get("Retry-After")
 			closeUpstreamAttempt(resp, conn, stop)
+			quota, rate := classify429(errBody)
 			b.upstream429s.Add(1)
+			statusErr := &upstreamStatusError{
+				Status:         http.StatusTooManyRequests,
+				Body:           errBody,
+				ContentType:    contentType,
+				RetryAfter:     retryAfter,
+				QuotaExhausted: quota,
+				RateLimited:    rate,
+			}
+			if quota {
+				// The credential's quota is exhausted for every exit, so
+				// rotating would burn clean nodes without helping: fail fast.
+				b.quotaExhausted.Add(1)
+				b.releaseLease(lease)
+				b.logger.Info("upstream quota exhausted; not rotating",
+					"request_id", requestID,
+					"attempt", attempt,
+					"node", lease.node.Node,
+					"retry_after", retryAfter)
+				return nil, statusErr
+			}
+			b.rateLimited.Add(1)
+			lastStatus = statusErr
 			b.burnLease(lease, retryAfter)
 			b.releaseLease(lease)
-			lastStatus = &upstreamStatusError{
-				Status:      http.StatusTooManyRequests,
-				Body:        errBody,
-				ContentType: contentType,
-				RetryAfter:  retryAfter,
-			}
-			b.logger.Info("exit returned 429; burned and rotating",
+			b.logger.Info("exit rate limited; burned and rotating",
 				"request_id", requestID,
 				"attempt", attempt,
 				"node", lease.node.Node,
@@ -1912,12 +2067,20 @@ func (b *broker) roundTripProxy(ctx context.Context, requestID string, head, bod
 		contentType := resp.Header.Get("Content-Type")
 		retryAfter := resp.Header.Get("Retry-After")
 		closeUpstreamAttempt(resp, conn, stop)
+		quota, rate := classify429(errBody)
 		b.upstream429s.Add(1)
+		if quota {
+			b.quotaExhausted.Add(1)
+		} else {
+			b.rateLimited.Add(1)
+		}
 		return nil, &upstreamStatusError{
-			Status:      http.StatusTooManyRequests,
-			Body:        errBody,
-			ContentType: contentType,
-			RetryAfter:  retryAfter,
+			Status:         http.StatusTooManyRequests,
+			Body:           errBody,
+			ContentType:    contentType,
+			RetryAfter:     retryAfter,
+			QuotaExhausted: quota,
+			RateLimited:    rate,
 		}
 	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBytes))
