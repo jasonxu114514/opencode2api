@@ -109,6 +109,15 @@ type bunConn struct {
 	watchErr error
 }
 
+// DialTLS opens a new TLS connection to addr ("host:port") through the
+// transport's proxy, using the Bun ClientHello and serverName for SNI. It is
+// the raw-connection primitive for callers that write their own HTTP/1.1
+// request with a header order and values the transport's RoundTrip would
+// rewrite. The caller owns the connection and must close it.
+func (t *BunTransport) DialTLS(ctx context.Context, addr, serverName string) (net.Conn, error) {
+	return t.dial(ctx, "https", addr, serverName)
+}
+
 // RoundTrip sends req and returns the response headers; the body is read
 // straight off the connection. The request body is read fully before
 // anything is sent. Header names and values must be valid HTTP fields. Once
