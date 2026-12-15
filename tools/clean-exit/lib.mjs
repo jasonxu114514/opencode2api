@@ -29,6 +29,8 @@ export const DEFAULT_SCAN_LIMIT = 5;
 export const MAX_SCAN_LIMIT = 100;
 export const DEFAULT_SCAN_CONCURRENCY = 1;
 export const MAX_SCAN_CONCURRENCY = 8;
+export const DEFAULT_VALIDATION_FACTOR = 10;
+export const MAX_ACTIVE_IPS = 10_000;
 export const SCAN_ORDERS = Object.freeze(['first', 'random']);
 const SCAN_ORDER_SET = new Set(SCAN_ORDERS);
 
@@ -343,6 +345,9 @@ export function parseScanArgs(argv, env = {}) {
     limit: DEFAULT_SCAN_LIMIT,
     concurrency: DEFAULT_SCAN_CONCURRENCY,
     order: 'first',
+    ifNeeded: false,
+    activeIPs: 1,
+    validationFactor: DEFAULT_VALIDATION_FACTOR,
     timeoutMs: DEFAULT_TIMEOUT_MS,
     cleanTtlMs: DEFAULT_TTLS.clean,
     burnedTtlMs: DEFAULT_TTLS.burned,
@@ -356,6 +361,11 @@ export function parseScanArgs(argv, env = {}) {
 
     const equals = arg.indexOf('=');
     const name = equals === -1 ? arg : arg.slice(0, equals);
+    if (name === '--if-needed') {
+      if (equals !== -1) throw new UsageError('--if-needed does not take a value');
+      options.ifNeeded = true;
+      continue;
+    }
     let value;
     if (equals === -1) {
       index += 1;
@@ -400,6 +410,15 @@ export function parseScanArgs(argv, env = {}) {
         break;
       case '--order':
         options.order = value;
+        break;
+      case '--if-needed':
+        options.ifNeeded = true;
+        break;
+      case '--active-ips':
+        options.activeIPs = parseIntegerOption(name, value, 1, MAX_ACTIVE_IPS);
+        break;
+      case '--validation-factor':
+        options.validationFactor = parseIntegerOption(name, value, 1, 100);
         break;
       case '--timeout-ms':
         options.timeoutMs = parseIntegerOption(
@@ -732,6 +751,67 @@ export function selectScanCandidates(options = {}) {
       order,
     },
   };
+}
+
+/**
+ * Number of validated clean exits the pool should keep for a number of exits
+ * actively carrying traffic. The default 10x margin absorbs a burst of 429s
+ * without letting the pool shrink to the number of in-flight leases.
+ * @param {number} activeIPs
+ * @param {number} [factor]
+ * @returns {number}
+ */
+export function validationTarget(activeIPs, factor = DEFAULT_VALIDATION_FACTOR) {
+  if (!Number.isSafeInteger(activeIPs) || activeIPs < 0 || activeIPs > MAX_ACTIVE_IPS) {
+    throw new TypeError(`activeIPs must be between 0 and ${MAX_ACTIVE_IPS}`);
+  }
+  if (!Number.isSafeInteger(factor) || factor < 1 || factor > 100) {
+    throw new TypeError('factor must be between 1 and 100');
+  }
+  return activeIPs * factor;
+}
+
+/**
+ * True only while the pool has fewer clean validated exits than the 10x
+ * active-IP target. active 0 means no demand, so no validation is forced.
+ * @param {number} cleanCount
+ * @param {number} activeIPs
+ * @param {number} [factor]
+ * @returns {boolean}
+ */
+export function needsValidation(cleanCount, activeIPs, factor = DEFAULT_VALIDATION_FACTOR) {
+  if (!Number.isSafeInteger(cleanCount) || cleanCount < 0) {
+    throw new TypeError('cleanCount must be a non-negative integer');
+  }
+  return cleanCount < validationTarget(activeIPs, factor);
+}
+
+/**
+ * Select only validated, unexpired clean entries for the data plane. Unlike
+ * `normalizePool`, this is a read-only projection: burned, unknown, malformed,
+ * and expired entries never appear. Ties on IP sort by node name.
+ * @param {unknown} pool
+ * @param {number|string|Date} [now]
+ * @returns {object[]}
+ */
+export function selectCleanEntries(pool, now = Date.now()) {
+  const normalized = normalizePool(pool, now);
+  return Object.values(normalized.nodes)
+    .filter((entry) => entry.status === 'clean')
+    .sort((a, b) => {
+      if (a.ip !== b.ip) return a.ip < b.ip ? -1 : 1;
+      if (a.node !== b.node) return a.node < b.node ? -1 : 1;
+      return 0;
+    });
+}
+
+/**
+ * @param {unknown} pool
+ * @param {number|string|Date} [now]
+ * @returns {number}
+ */
+export function cleanEntryCount(pool, now = Date.now()) {
+  return selectCleanEntries(pool, now).length;
 }
 
 /**

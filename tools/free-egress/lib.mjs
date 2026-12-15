@@ -4,6 +4,13 @@
 const HTTP_PROTOCOLS = new Set(['http:', 'https:']);
 const HEALTH_URL = 'http://www.gstatic.com/generate_204';
 
+// Scraping every provider list on every start burns GitHub rate limits and
+// re-fetches lists that cannot have changed. Re-scrape only when the prior
+// report is missing/invalid, too few providers survived, or the interval
+// elapsed. Unit tests exercise this gate without any network access.
+export const DEFAULT_SCRAPE_INTERVAL_MS = 6 * 60 * 60 * 1000;
+export const MAX_SCRAPE_INTERVAL_MS = 30 * 24 * 60 * 60 * 1000;
+
 const IMAGE_EXTENSION = /\.(?:avif|bmp|gif|ico|jpe?g|png|svg|webp)$/i;
 const HTML_EXTENSION = /\.(?:html?|xhtml)$/i;
 const SUBSCRIPTION_EXTENSION = /\.(?:txt|ya?ml)$/i;
@@ -56,6 +63,53 @@ const IPV4_BLOCKED_RANGES = [
   ['224.0.0.0', 4],
   ['240.0.0.0', 4],
 ];
+
+/**
+ * Decide whether an on-demand scrape should run. A missing or malformed
+ * report always triggers a scrape; otherwise scraping is due when the prior
+ * report has too few valid providers or is older than the interval. This is
+ * pure: the caller owns the report read/write.
+ * @param {unknown} report
+ * @param {{now?: number|string|Date, minIntervalMs?: number, minProviders?: number}} [options]
+ * @returns {boolean}
+ */
+export function shouldScrape(report, options = {}) {
+  const {
+    now = Date.now(),
+    minIntervalMs = DEFAULT_SCRAPE_INTERVAL_MS,
+    minProviders = 1,
+  } = options;
+
+  const at = timestampMs(now);
+  if (!Number.isFinite(at)) throw new TypeError('now must be a valid timestamp');
+  if (!Number.isSafeInteger(minIntervalMs) || minIntervalMs < 0 || minIntervalMs > MAX_SCRAPE_INTERVAL_MS) {
+    throw new TypeError(`minIntervalMs must be between 0 and ${MAX_SCRAPE_INTERVAL_MS}`);
+  }
+  if (!Number.isSafeInteger(minProviders) || minProviders < 0) {
+    throw new TypeError('minProviders must be a non-negative integer');
+  }
+
+  if (!report || typeof report !== 'object' || Array.isArray(report)) return true;
+  const timestamp = Date.parse(report.timestamp);
+  if (!Number.isFinite(timestamp)) return true;
+
+  const providers = Array.isArray(report.providers) ? report.providers.length : 0;
+  if (providers < minProviders) return true;
+  return at >= timestamp + minIntervalMs;
+}
+
+function timestampMs(value) {
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    return Number.isFinite(ms) ? ms : NaN;
+  }
+  if (typeof value === 'number') return Number.isFinite(value) ? value : NaN;
+  if (typeof value === 'string') {
+    const ms = Date.parse(value);
+    return Number.isFinite(ms) ? ms : NaN;
+  }
+  return NaN;
+}
 
 /**
  * Redact a URL for logging: keep scheme, host, and port only.
