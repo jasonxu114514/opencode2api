@@ -14,6 +14,8 @@ import {
   normalizeHttpUrl,
   redactUrl,
   sanitizeName,
+  shouldScrape,
+  DEFAULT_SCRAPE_INTERVAL_MS,
 } from './lib.mjs';
 
 const fixture = (name) => readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8');
@@ -178,4 +180,34 @@ test('utility helpers normalize, redact, decode, and sanitize deterministically'
   assert.equal(decodeBase64Text('vless://fixture'), '');
   assert.equal(sanitizeName('My Provider!'), 'my-provider');
   assert.equal(sanitizeName('Already_ok-1'), 'already_ok-1');
+});
+
+test('on-demand scrape gate uses report freshness and provider count', () => {
+  const now = Date.parse('2026-12-15T12:00:00Z');
+  const fresh = new Date(now - 60_000).toISOString();
+  const stale = new Date(now - DEFAULT_SCRAPE_INTERVAL_MS - 1).toISOString();
+  const report = { timestamp: fresh, providers: [{ name: 'p0' }, { name: 'p1' }] };
+
+  assert.equal(shouldScrape(report, { now }), false);
+  assert.equal(shouldScrape({ ...report, providers: [] }, { now }), true);
+  assert.equal(shouldScrape({ ...report, timestamp: stale }, { now }), true);
+  assert.equal(shouldScrape(null, { now }), true);
+  assert.equal(shouldScrape({ timestamp: 'bad', providers: [{}] }, { now }), true);
+  assert.equal(
+    shouldScrape({ ...report, providers: [{ name: 'p0' }] }, { now, minProviders: 2 }),
+    true,
+  );
+  assert.equal(
+    shouldScrape({ ...report, timestamp: stale }, { now, minIntervalMs: 0 }),
+    true,
+  );
+  assert.equal(
+    shouldScrape(
+      { ...report, timestamp: new Date(now).toISOString(), providers: [{ name: 'p0' }] },
+      { now, minProviders: 0, minIntervalMs: 1 },
+    ),
+    false,
+  );
+  assert.throws(() => shouldScrape(report, { now, minIntervalMs: -1 }), /minIntervalMs/);
+  assert.throws(() => shouldScrape(report, { now, minProviders: -1 }), /minProviders/);
 });

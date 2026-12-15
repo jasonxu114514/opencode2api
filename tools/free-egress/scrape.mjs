@@ -16,6 +16,7 @@ import {
   isSafeRemoteUrl,
   normalizeHttpUrl,
   redactUrl,
+  shouldScrape,
 } from './lib.mjs';
 
 const HELP = `Usage: node tools/free-egress/scrape.mjs [options]
@@ -27,6 +28,10 @@ Options:
   --out <dir>          output directory (default: ./free-egress-out)
   --seeds <file>       extra seeds: one GitHub "owner/repo" or http(s) URL per line
   --no-search          skip the GitHub repository search API (built-in seeds still run)
+  --if-needed          skip all network work when the prior report is fresh and has
+                       at least --min-providers valid providers
+  --min-interval-ms <n> minimum age before re-scraping (default: 21600000 = 6 h)
+  --min-providers <n>  minimum valid providers before a fresh report is reused (default: 1)
   --max-repos <n>      maximum GitHub repos whose README is scanned (default: 20)
   --max-subs <n>       maximum subscription URLs fetched (default: 40)
   --concurrency <n>    parallel fetches (default: 8)
@@ -84,7 +89,7 @@ const MAX_BODY_BYTES = 5 * 1024 * 1024;
 const MAX_REDIRECTS = 5;
 const UA = 'free-egress/1.0 (+https://github.com/opencode2api/free-egress)';
 
-class UsageError extends Error {}
+class UsageError extends Error { }
 
 function parsePositiveInt(name, raw, { min = 1, max = Number.MAX_SAFE_INTEGER } = {}) {
   if (!/^\d+$/.test(String(raw))) throw new UsageError(`${name} must be an integer`);
@@ -100,6 +105,9 @@ function parseArgs(argv) {
     out: './free-egress-out',
     seeds: '',
     noSearch: false,
+    ifNeeded: false,
+    minIntervalMs: 6 * 60 * 60 * 1000,
+    minProviders: 1,
     maxRepos: 20,
     maxSubs: 40,
     concurrency: 8,
@@ -141,6 +149,16 @@ function parseArgs(argv) {
       case '--no-search':
         noValue();
         opts.noSearch = true;
+        break;
+      case '--if-needed':
+        noValue();
+        opts.ifNeeded = true;
+        break;
+      case '--min-interval-ms':
+        opts.minIntervalMs = parsePositiveInt('--min-interval-ms', takeValue(), { min: 0, max: 30 * 24 * 60 * 60 * 1000 });
+        break;
+      case '--min-providers':
+        opts.minProviders = parsePositiveInt('--min-providers', takeValue(), { min: 0, max: 10000 });
         break;
       case '--max-repos':
         opts.maxRepos = parsePositiveInt('--max-repos', takeValue(), { min: 0 });
@@ -207,7 +225,7 @@ async function readCapped(response, limit = MAX_BODY_BYTES) {
   const chunks = [];
   let total = 0;
   try {
-    for (;;) {
+    for (; ;) {
       const { done, value } = await reader.read();
       if (done) break;
       total += value.byteLength;
@@ -323,7 +341,7 @@ async function mapLimit(items, limit, worker) {
   const results = new Array(items.length);
   let index = 0;
   const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    for (;;) {
+    for (; ;) {
       const current = index;
       index += 1;
       if (current >= items.length) return;
@@ -478,6 +496,30 @@ async function main() {
   const outDir = resolve(opts.out);
   const authentication = `${opts.user}:${opts.password}`;
   const errors = [];
+
+  if (opts.ifNeeded) {
+    let report = null;
+    try {
+      report = JSON.parse(await readFile(join(outDir, 'report.json'), 'utf8'));
+    } catch (error) {
+      if (error?.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error;
+    }
+    if (!shouldScrape(report, { now: Date.now(), minIntervalMs: opts.minIntervalMs, minProviders: opts.minProviders })) {
+      process.stdout.write(
+        `${JSON.stringify({
+          out: outDir,
+          skipped: true,
+          reason: 'prior report is fresh and has enough providers',
+          providers: Array.isArray(report.providers) ? report.providers.length : 0,
+          timestamp: report.timestamp,
+          minIntervalMs: opts.minIntervalMs,
+          minProviders: opts.minProviders,
+        })}\n`,
+      );
+      process.exitCode = 0;
+      return;
+    }
+  }
 
   const warn = (stage, url, message) => {
     const entry = {
@@ -647,7 +689,7 @@ async function main() {
 
   process.stdout.write(
     `free-egress: ${valid.length} providers, ${report.totalProxyCount} proxies ` +
-      `(${rejected} rejected) -> ${outDir}\n`,
+    `(${rejected} rejected) -> ${outDir}\n`,
   );
   process.exitCode = 0;
 }

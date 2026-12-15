@@ -22,6 +22,10 @@ import {
   parseExitIp,
   parseOpencodeJsonLines,
   parseScanArgs,
+  selectCleanEntries,
+  cleanEntryCount,
+  needsValidation,
+  validationTarget,
   selectScanCandidates,
   summarizeScanResults,
   ttlForStatus,
@@ -664,4 +668,96 @@ test('scan rejects unknown flags with exit 2 before any network I/O', () => {
   assert.equal(run.status, 2, run.stderr);
   assert.match(run.stderr, /unknown option/);
   assert.ok(!run.stderr.includes('scan-arg-secret'));
+});
+
+test('validated clean selection rejects unvalidated and expired entries', () => {
+  const now = Date.parse('2026-12-15T12:00:00Z');
+  const iso = (offsetMs) => new Date(now + offsetMs).toISOString();
+  const pool = {
+    version: 1,
+    updatedAt: iso(0),
+    nodes: {
+      '1.1.1.1': {
+        ip: '1.1.1.1',
+        node: 'clean-valid',
+        status: 'clean',
+        verifiedAt: iso(-60_000),
+        ttlMs: 3600_000,
+        model: DEFAULT_MODEL,
+      },
+      '2.2.2.2': {
+        ip: '2.2.2.2',
+        node: 'clean-expired',
+        status: 'clean',
+        verifiedAt: iso(-3600_001),
+        ttlMs: 3600_000,
+        model: DEFAULT_MODEL,
+      },
+      '3.3.3.3': {
+        ip: '3.3.3.3',
+        node: 'burned-verdict',
+        status: 'burned',
+        verifiedAt: iso(-60_000),
+        ttlMs: 48 * 3600_000,
+        model: DEFAULT_MODEL,
+      },
+      '4.4.4.4': {
+        ip: '4.4.4.4',
+        node: 'unknown-verdict',
+        status: 'unknown',
+        verifiedAt: iso(-60_000),
+        ttlMs: 900_000,
+        model: DEFAULT_MODEL,
+      },
+      '5.5.5.5': {
+        ip: '5.5.5.5',
+        node: 'clean-malformed',
+        status: 'clean',
+        verifiedAt: 'not-a-timestamp',
+        ttlMs: 3600_000,
+        model: DEFAULT_MODEL,
+      },
+    },
+  };
+
+  const clean = selectCleanEntries(pool, now);
+  assert.deepEqual(clean.map((entry) => entry.ip), ['1.1.1.1']);
+  assert.equal(cleanEntryCount(pool, now), 1);
+  assert.equal(cleanEntryCount(createPool(now), now), 0);
+});
+
+test('10x active-IP threshold drives on-demand validation', () => {
+  assert.equal(validationTarget(4), 40);
+  assert.equal(validationTarget(4, 5), 20);
+  assert.equal(validationTarget(0), 0);
+  assert.equal(needsValidation(39, 4), true);
+  assert.equal(needsValidation(40, 4), false);
+  assert.equal(needsValidation(0, 0), false);
+  assert.equal(needsValidation(9, 1), true);
+  assert.equal(needsValidation(10, 1), false);
+  assert.throws(() => validationTarget(-1), /between 0/);
+  assert.throws(() => validationTarget(1.5), /between 0/);
+  assert.throws(() => validationTarget(4, 0), /factor/);
+  assert.throws(() => needsValidation(-1, 4), /cleanCount/);
+});
+
+test('scan parser accepts the if-needed gate without swallowing the next flag', () => {
+  const env = { MIHOMO_SECRET: 'if-needed-secret' };
+  const defaults = parseScanArgs(['--node', 'n1'], env);
+  assert.equal(defaults.ifNeeded, false);
+  assert.equal(defaults.activeIPs, 1);
+  assert.equal(defaults.validationFactor, 10);
+
+  const gated = parseScanArgs(
+    ['--node', 'n1', '--if-needed', '--active-ips', '4', '--validation-factor', '10', '--limit', '2'],
+    env,
+  );
+  assert.equal(gated.ifNeeded, true);
+  assert.equal(gated.activeIPs, 4);
+  assert.equal(gated.validationFactor, 10);
+  assert.equal(gated.limit, 2);
+
+  assert.throws(() => parseScanArgs(['--if-needed=1'], env), /does not take a value/);
+  assert.throws(() => parseScanArgs(['--active-ips', '0'], env), /between 1/);
+  assert.throws(() => parseScanArgs(['--validation-factor', '101'], env), /between 1/);
 });

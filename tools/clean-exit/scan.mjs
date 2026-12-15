@@ -29,7 +29,9 @@ import {
   STATUSES,
   UsageError,
   createPool,
+  cleanEntryCount,
   mergePoolEntries,
+  needsValidation,
   normalizePool,
   parseExitIp,
   parseScanArgs,
@@ -65,6 +67,10 @@ Options:
                            (default: ${DEFAULT_SCAN_LIMIT}, range 1..${MAX_SCAN_LIMIT})
   --concurrency <n>        judges in flight (default: 1, range 1..${MAX_SCAN_CONCURRENCY})
   --order <first|random>   candidate order (default: first)
+  --if-needed              skip all controller/network work unless the pool is
+                           below the 10x active-IP validation target
+  --active-ips <n>         exits actively carrying traffic (default: 1)
+  --validation-factor <n>  margin over active IPs (default: 10, range 1..100)
   --model <model>          official client model (default: ${DEFAULT_MODEL})
   --out <path>             pool file (default: ./clean-exit.json)
   --timeout-ms <n>         per-judge official client timeout
@@ -423,7 +429,7 @@ function createPoolWriter(outPath) {
       const merged = mergePoolEntries(current, entries, now);
       await writePoolAtomic(outPath, merged);
     });
-    chain = task.catch(() => {});
+    chain = task.catch(() => { });
     return task;
   };
 }
@@ -443,7 +449,7 @@ async function judgeCandidate(options, node, writePool) {
   } catch (error) {
     return { node, failed: true, error: redact(error, options) };
   } finally {
-    await unlink(tempOut).catch(() => {});
+    await unlink(tempOut).catch(() => { });
   }
 }
 
@@ -469,6 +475,25 @@ async function runWorkers(items, concurrency, worker) {
 }
 
 async function scan(options) {
+  if (options.ifNeeded) {
+    const outPath = resolve(options.out);
+    const existing = await readPool(outPath, Date.now());
+    const clean = cleanEntryCount(existing);
+    if (!needsValidation(clean, options.activeIPs, options.validationFactor)) {
+      const report = {
+        out: outPath,
+        skipped: true,
+        reason: 'clean pool meets the active-IP validation target',
+        clean,
+        activeIPs: options.activeIPs,
+        validationFactor: options.validationFactor,
+        target: options.activeIPs * options.validationFactor,
+      };
+      process.stdout.write(`${JSON.stringify(report)}\n`);
+      return 0;
+    }
+  }
+
   await access(OFFICIAL_OPENCODE_BIN, constants.X_OK).catch(() => {
     throw new Error(`official client is not executable: ${OFFICIAL_OPENCODE_BIN}`);
   });
@@ -492,7 +517,7 @@ async function scan(options) {
   if (options.concurrency > 1) {
     console.error(
       'warning: --concurrency > 1 races the global ofm-outlet selector; ' +
-        'verdicts may be attributed to the wrong node.',
+      'verdicts may be attributed to the wrong node.',
     );
   }
 
