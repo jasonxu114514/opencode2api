@@ -14,7 +14,7 @@ import (
 // dial URL alongside whether the entry is a rotating proxy pool (such as Resin).
 func ParseProxyEntry(raw string) (clean string, pool bool) {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || trimmed == "direct" {
+	if trimmed == "" || DirectNetwork(trimmed) != "" {
 		return trimmed, false
 	}
 	lower := strings.ToLower(trimmed)
@@ -33,6 +33,36 @@ func ParseProxyEntry(raw string) (clean string, pool bool) {
 		trimmed = strings.TrimSpace(trimmed[:idx])
 	}
 	return trimmed, pool
+}
+
+func DirectNetwork(raw string) string {
+	switch strings.TrimSpace(raw) {
+	case "direct":
+		return "tcp"
+	case "direct4":
+		return "tcp4"
+	case "direct6":
+		return "tcp6"
+	default:
+		return ""
+	}
+}
+
+func ValidateProxyEntry(raw string) error {
+	if DirectNetwork(raw) != "" {
+		return nil
+	}
+	clean, _ := ParseProxyEntry(raw)
+	parsed, err := url.Parse(clean)
+	if err != nil || parsed.Host == "" || parsed.Hostname() == "" {
+		return fmt.Errorf("invalid proxy URL %q", RedactURL(raw))
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "http", "https", "socks5", "socks5h":
+		return nil
+	default:
+		return fmt.Errorf("unsupported proxy scheme %q", parsed.Scheme)
+	}
 }
 
 // resolveProxyFiles trims cfg.Proxies in place and stores the runtime proxy

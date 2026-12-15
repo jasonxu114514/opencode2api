@@ -7,12 +7,15 @@ opencode/
 /opencode2api
 /opencode2api.exe
 *.log
+*.log.*
+logs/
 .tmp/
 .gocache/
 *.models.catalog.json
 coverage.out
 *.test
 *.test.exe
+test/
 
 *.rotation.json
 .rotation-*.tmp

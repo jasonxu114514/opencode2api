@@ -9,10 +9,14 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
+	"unicode"
 
 	"opencode2api/internal/jsonutil"
+	"opencode2api/internal/oauth"
 	wire "opencode2api/internal/protocol"
 	"opencode2api/internal/warp"
 )
@@ -32,7 +36,10 @@ type Config struct {
 	ServerKeyMetadata map[string]ServerKeyMetadata `json:"server_key_metadata,omitempty"`
 	ZenKeys           []string                     `json:"zen_keys"`
 	GoKeys            []string                     `json:"go_keys"`
+	GoOAuth           *oauth.Connection            `json:"go_oauth,omitempty"`
+	ZenOAuth          *oauth.Connection            `json:"zen_oauth,omitempty"`
 	Anonymous         bool                         `json:"anonymous"`
+	KeysDirect        bool                         `json:"keys_direct"`
 	Warp              WarpConfig                   `json:"warp"`
 	Proxies           []string                     `json:"proxies"`
 	ProxyFile         string                       `json:"proxyfile"`
@@ -74,9 +81,10 @@ type ReasoningConfig struct {
 // is fail-closed: a configuration that enables WARP is rejected when no exit
 // can be established.
 type WarpConfig struct {
-	Enabled  bool   `json:"enabled"`
-	PoolSize int    `json:"pool_size,omitempty"`
-	Stack    string `json:"stack,omitempty"`
+	Enabled       bool   `json:"enabled"`
+	PoolSize      int    `json:"pool_size,omitempty"`
+	Stack         string `json:"stack,omitempty"`
+	ProxyFallback bool   `json:"proxy_fallback,omitempty"`
 	// SourceIPv6 is an outer IPv6 prefix (usually a routed /64) each WARP exit
 	// binds its WireGuard socket to. Rotating the source is what gives a
 	// replacement exit a new public egress; without it, exits share one
@@ -133,7 +141,44 @@ type UpstreamConfig struct {
 	// anonymous lane uses only this origin: the v1 /zen fallback is retired for
 	// free models and its call site is commented out. Empty means
 	// https://opencode.ai/inference.
-	Anonymous string `json:"anonymous"`
+	Anonymous         string                   `json:"anonymous"`
+	PromptEnvironment *PromptEnvironmentConfig `json:"prompt_environment,omitempty"`
+}
+
+type PromptEnvironmentConfig struct {
+	WorkingDirectory string `json:"working_directory,omitempty"`
+	WorkspaceRoot    string `json:"workspace_root,omitempty"`
+	Platform         string `json:"platform,omitempty"`
+	IsGitRepo        *bool  `json:"is_git_repo,omitempty"`
+}
+
+func (environment *PromptEnvironmentConfig) Normalize() error {
+	if environment == nil {
+		return nil
+	}
+	for name, value := range map[string]string{
+		"working_directory": environment.WorkingDirectory,
+		"workspace_root":    environment.WorkspaceRoot,
+	} {
+		for _, character := range value {
+			if unicode.IsControl(character) || character == '\u2028' || character == '\u2029' || character == '<' || character == '>' {
+				return fmt.Errorf("upstream.prompt_environment.%s must not contain control characters, line separators, or angle brackets", name)
+			}
+		}
+	}
+	platform := strings.ToLower(strings.TrimSpace(environment.Platform))
+	if platform == "windows" {
+		platform = "win32"
+	}
+	switch platform {
+	case "", "linux", "darwin", "win32":
+	default:
+		return errors.New("upstream.prompt_environment.platform must be linux, darwin, win32, windows, or empty")
+	}
+	environment.WorkingDirectory = strings.TrimSpace(environment.WorkingDirectory)
+	environment.WorkspaceRoot = strings.TrimSpace(environment.WorkspaceRoot)
+	environment.Platform = platform
+	return nil
 }
 
 // RetryConfig bounds the upstream retries. MaxAttempts caps the attempts of a
@@ -142,16 +187,21 @@ type UpstreamConfig struct {
 // for how many rotating proxies may be drawn. TimeoutSeconds is the deadline
 // of the whole client request, retries included.
 type RetryConfig struct {
-	MaxAttempts    int `json:"max_attempts"`
-	TimeoutSeconds int `json:"timeout_seconds"`
+	MaxAttempts             int  `json:"max_attempts"`
+	TimeoutSeconds          int  `json:"timeout_seconds"`
+	StreamResumeEnabled     bool `json:"stream_resume_enabled"`
+	StreamResumeMaxAttempts int  `json:"stream_resume_max_attempts"`
+	StreamResumeTimeout     int  `json:"stream_resume_timeout"`
 }
 
 // ModelsConfig controls model discovery and routing. RefreshSeconds is the
 // catalog refresh interval, and Protocols maps a model ID to the wire protocol
 // used upstream, overriding the one the catalog reports.
 type ModelsConfig struct {
-	RefreshSeconds int               `json:"refresh_seconds"`
-	Protocols      map[string]string `json:"protocols"`
+	RefreshSeconds  int               `json:"refresh_seconds"`
+	Protocols       map[string]string `json:"protocols"`
+	Aliases         map[string]string `json:"aliases,omitempty"`
+	StripFreeSuffix bool              `json:"strip_free_suffix,omitempty"`
 	// FreeOnly limits discovery and routing to free models, even when Zen or
 	// Go keys could serve paid ones. Free models may still fall back to keys.
 	FreeOnly bool `json:"free_only"`
@@ -206,6 +256,7 @@ func (b *AnonymousBackoffConfig) Normalize() error {
 type LoggingConfig struct {
 	Level    string `json:"level"`
 	RingSize int    `json:"ring_size"`
+	FilePath string `json:"file_path,omitempty"`
 	// DumpRequestBodies logs the exact bytes sent upstream (redacted, capped)
 	// so retry and translation problems can be diagnosed without patching the
 	// binary. Off by default: the bodies contain conversation content.
@@ -294,11 +345,16 @@ func Load(path string) (Config, error) {
 	if err != nil {
 		return Config{}, fmt.Errorf("parse %s: %w", path, err)
 	}
+	data, err = migrateOAuthFields(data)
+	if err != nil {
+		return Config{}, fmt.Errorf("parse %s: %w", path, err)
+	}
 	cfg := Config{
 		Listen:      "127.0.0.1:8080",
+		Anonymous:   false,
 		Warp:        WarpConfig{PoolSize: 2, Stack: string(warp.DefaultStack)},
 		Upstream:    UpstreamConfig{Zen: "https://opencode.ai/zen", Go: "https://opencode.ai/zen/go", Anonymous: "https://opencode.ai/inference"},
-		Retry:       RetryConfig{MaxAttempts: 3, TimeoutSeconds: 300},
+		Retry:       RetryConfig{MaxAttempts: 3, TimeoutSeconds: 300, StreamResumeMaxAttempts: 1, StreamResumeTimeout: 60},
 		Models:      ModelsConfig{RefreshSeconds: 300, Protocols: map[string]string{}},
 		Performance: PerformanceConfig{MaxIdleConns: 2048, MaxIdleConnsPerHost: 256, MaxConnsPerHost: 0, IdleConnTimeoutSeconds: 120, ConnectTimeoutSeconds: 5, FailureCooldownSeconds: 15},
 		Logging:     LoggingConfig{Level: "info", RingSize: 2000},
@@ -339,11 +395,52 @@ func Normalize(path string, cfg Config) (Config, error) {
 	if err := resolveProxyFiles(path, &cfg); err != nil {
 		return Config{}, err
 	}
+	for _, account := range []struct {
+		name       string
+		plan       oauth.Plan
+		connection **oauth.Connection
+	}{
+		{"go_oauth", oauth.PlanGo, &cfg.GoOAuth},
+		{"zen_oauth", oauth.PlanZen, &cfg.ZenOAuth},
+	} {
+		if *account.connection == nil {
+			continue
+		}
+		connection := cloneOAuth(*account.connection)
+		if err := connection.ValidateForPlan(account.plan); err != nil {
+			return Config{}, fmt.Errorf("%s contains an invalid credential or unsupported OAuth route", account.name)
+		}
+		connection.Proxy = strings.TrimSpace(connection.Proxy)
+		if connection.Proxy != "" {
+			matched := false
+			for _, proxy := range cfg.RuntimeProxies() {
+				if proxy == connection.Proxy {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return Config{}, fmt.Errorf("%s.proxy must name a configured proxy", account.name)
+			}
+		}
+		*account.connection = connection
+	}
 	if cfg.Prefer != TierZen && cfg.Prefer != TierGo {
 		return Config{}, errors.New("prefer must be \"zen\" or \"go\"")
 	}
 	if cfg.Listen == "" {
 		return Config{}, errors.New("listen must not be empty")
+	}
+	if cfg.Upstream.PromptEnvironment != nil {
+		environment := *cfg.Upstream.PromptEnvironment
+		if err := environment.Normalize(); err != nil {
+			return Config{}, err
+		}
+		if environment.IsGitRepo != nil {
+			isGitRepo := *environment.IsGitRepo
+			environment.IsGitRepo = &isGitRepo
+		}
+		cfg.Upstream.PromptEnvironment = &environment
 	}
 	cfg.Upstream.Zen = strings.TrimSpace(cfg.Upstream.Zen)
 	cfg.Upstream.Go = strings.TrimSpace(cfg.Upstream.Go)
@@ -363,14 +460,26 @@ func Normalize(path string, cfg Config) (Config, error) {
 	if cfg.FirstEnabledServerKey() == "" {
 		return Config{}, errors.New("at least one server key must remain enabled")
 	}
-	if !cfg.Anonymous && len(cfg.ZenKeys) == 0 && len(cfg.GoKeys) == 0 {
-		return Config{}, errors.New("zen_keys or go_keys must contain at least one upstream key unless anonymous is enabled")
+	if !cfg.Anonymous && len(cfg.ZenKeys) == 0 && len(cfg.GoKeys) == 0 && cfg.GoOAuth == nil && cfg.ZenOAuth == nil {
+		return Config{}, errors.New("configure a Zen API Key (zen_keys), a Go key (go_keys), or a saved Go/Zen OAuth connection; anonymous access is disabled by default and may be blocked upstream")
 	}
 	if cfg.Retry.MaxAttempts < 1 {
 		return Config{}, errors.New("retry.max_attempts must be at least 1")
 	}
 	if cfg.Retry.TimeoutSeconds < 1 {
 		return Config{}, errors.New("retry.timeout_seconds must be at least 1")
+	}
+	if cfg.Retry.StreamResumeMaxAttempts == 0 {
+		cfg.Retry.StreamResumeMaxAttempts = 1
+	}
+	if cfg.Retry.StreamResumeMaxAttempts < 1 || cfg.Retry.StreamResumeMaxAttempts > 10 {
+		return Config{}, errors.New("retry.stream_resume_max_attempts must be between 1 and 10")
+	}
+	if cfg.Retry.StreamResumeTimeout == 0 {
+		cfg.Retry.StreamResumeTimeout = 60
+	}
+	if cfg.Retry.StreamResumeTimeout < 1 || cfg.Retry.StreamResumeTimeout > 86400 {
+		return Config{}, errors.New("retry.stream_resume_timeout must be between 1 and 86400 seconds")
 	}
 	if cfg.Models.RefreshSeconds < 1 {
 		return Config{}, errors.New("models.refresh_seconds must be at least 1")
@@ -396,6 +505,10 @@ func Normalize(path string, cfg Config) (Config, error) {
 	if cfg.Logging.RingSize < 100 || cfg.Logging.RingSize > 50000 {
 		return Config{}, errors.New("logging.ring_size must be between 100 and 50000")
 	}
+	cfg.Logging.FilePath = strings.TrimSpace(cfg.Logging.FilePath)
+	if err := cfg.validateLogFilePath(path); err != nil {
+		return Config{}, err
+	}
 	if cfg.WebUI.Password != "" && len(cfg.WebUI.Password) < 10 {
 		return Config{}, errors.New("webui.password must contain at least 10 characters")
 	}
@@ -416,21 +529,14 @@ func Normalize(path string, cfg Config) (Config, error) {
 		}
 	}
 	for _, raw := range cfg.RuntimeProxies() {
-		if raw == "direct" {
-			continue
-		}
-		clean, _ := ParseProxyEntry(raw)
-		u, err := url.Parse(clean)
-		if err != nil || u.Host == "" {
-			return Config{}, fmt.Errorf("invalid proxy URL %q", RedactURL(raw))
-		}
-		switch strings.ToLower(u.Scheme) {
-		case "http", "https", "socks5", "socks5h":
-		default:
-			return Config{}, fmt.Errorf("unsupported proxy scheme %q", u.Scheme)
+		if err := ValidateProxyEntry(raw); err != nil {
+			return Config{}, err
 		}
 	}
 	if err := cfg.Models.AnonymousBackoff.Normalize(); err != nil {
+		return Config{}, err
+	}
+	if err := normalizeModelAliases(&cfg); err != nil {
 		return Config{}, err
 	}
 	for model, protocol := range cfg.Models.Protocols {
@@ -465,6 +571,45 @@ func remapServerKeyMetadata(cfg *Config) {
 	}
 }
 
+func (cfg Config) LogFilePath(configPath string) string {
+	if cfg.Logging.FilePath == "" || filepath.IsAbs(cfg.Logging.FilePath) {
+		return cfg.Logging.FilePath
+	}
+	return filepath.Join(filepath.Dir(configPath), cfg.Logging.FilePath)
+}
+
+func (cfg Config) validateLogFilePath(configPath string) error {
+	if cfg.Logging.FilePath == "" || configPath == "" {
+		return nil
+	}
+	target, err := filepath.Abs(cfg.LogFilePath(configPath))
+	if err != nil {
+		return errors.New("logging.file_path could not be resolved")
+	}
+	base, err := filepath.Abs(configPath)
+	if err != nil {
+		return errors.New("configuration path could not be resolved")
+	}
+	protected := []string{base, base + ".bak", base + ".rotation.json", base + ".models.catalog.json", base + ".models.dev.json"}
+	fingerprint := Fingerprint(cfg.Upstream.Zen)
+	protected = append(protected, base+"."+fingerprint+".availability.json", base+"."+fingerprint[:10]+".availability.json")
+	if cfg.ProxyFile != "" {
+		proxyPath := cfg.ProxyFile
+		if !filepath.IsAbs(proxyPath) {
+			proxyPath = filepath.Join(filepath.Dir(base), proxyPath)
+		}
+		protected = append(protected, filepath.Clean(proxyPath))
+	}
+	for _, reserved := range protected {
+		for _, candidate := range []string{target, target + ".1"} {
+			if candidate == reserved || runtime.GOOS == "windows" && strings.EqualFold(candidate, reserved) {
+				return errors.New("logging.file_path and its rotation backup must not overwrite configuration or runtime data files")
+			}
+		}
+	}
+	return nil
+}
+
 // normalizeReasoning validates and canonicalizes the forced thinking level.
 //
 // Levels are stored lowercased so the hot path can compare them without
@@ -493,6 +638,9 @@ func normalizeReasoning(cfg *Config) error {
 		level := strings.ToLower(strings.TrimSpace(effort))
 		if err := validateEffort(fmt.Sprintf("reasoning.effort_by_model[%q]", key), level); err != nil {
 			return err
+		}
+		if existing, exists := normalized[key]; exists && existing != level {
+			return errors.New("reasoning.effort_by_model contains conflicting entries for the same model ID")
 		}
 		normalized[key] = level
 	}
@@ -536,15 +684,6 @@ func (cfg Config) RuntimeProxies() []string {
 	return []string{"direct"}
 }
 
-// PasswordForSave clears the resolved proxy list (the proxies plus proxyfile
-// entries that RuntimeProxies returns), leaving only Config.Proxies; despite
-// its name it does not touch the WebUI password. SaveAtomic calls it on its
-// own copy before encoding. The field is unexported and so never encoded
-// anyway, which makes the call a guard rather than a requirement.
-func (cfg *Config) PasswordForSave() {
-	cfg.effectiveProxies = nil
-}
-
 // Clone returns a copy of cfg whose slices and maps, including the rotation
 // orders and the resolved proxy list, no longer share storage with cfg.
 func Clone(cfg Config) Config {
@@ -558,14 +697,31 @@ func Clone(cfg Config) Config {
 	cfg.ServerKeyMetadata = metadata
 	cfg.ZenKeys = append([]string(nil), cfg.ZenKeys...)
 	cfg.GoKeys = append([]string(nil), cfg.GoKeys...)
+	cfg.GoOAuth = cloneOAuth(cfg.GoOAuth)
+	cfg.ZenOAuth = cloneOAuth(cfg.ZenOAuth)
 	cfg.Proxies = append([]string(nil), cfg.Proxies...)
 	cfg.effectiveProxies = append([]string(nil), cfg.effectiveProxies...)
+	if cfg.Upstream.PromptEnvironment != nil {
+		environment := *cfg.Upstream.PromptEnvironment
+		if environment.IsGitRepo != nil {
+			isGitRepo := *environment.IsGitRepo
+			environment.IsGitRepo = &isGitRepo
+		}
+		cfg.Upstream.PromptEnvironment = &environment
+	}
 	if cfg.Models.Protocols != nil {
 		protocols := make(map[string]string, len(cfg.Models.Protocols))
 		for key, value := range cfg.Models.Protocols {
 			protocols[key] = value
 		}
 		cfg.Models.Protocols = protocols
+	}
+	if cfg.Models.Aliases != nil {
+		aliases := make(map[string]string, len(cfg.Models.Aliases))
+		for public, model := range cfg.Models.Aliases {
+			aliases[public] = model
+		}
+		cfg.Models.Aliases = aliases
 	}
 	if cfg.Reasoning.EffortByModel != nil {
 		efforts := make(map[string]string, len(cfg.Reasoning.EffortByModel))
@@ -584,6 +740,18 @@ func Clone(cfg Config) Config {
 	return cfg
 }
 
+func cloneOAuth(source *oauth.Connection) *oauth.Connection {
+	if source == nil {
+		return nil
+	}
+	connection := *source
+	connection.Routes = make(map[string]oauth.Route, len(source.Routes))
+	for model, route := range source.Routes {
+		connection.Routes[model] = route
+	}
+	return &connection
+}
+
 // normalizeProxyBindings validates and canonicalizes explicit per-key proxy
 // bindings. Keys are mapped to their 16-hex fingerprint so secrets are never
 // stored twice, and target proxies must match a valid runtime proxy (or "direct").
@@ -597,24 +765,27 @@ func normalizeProxyBindings(cfg *Config) error {
 		return nil
 	}
 	keyMap := make(map[string]string, len(cfg.ZenKeys)+len(cfg.GoKeys))
-	for _, k := range cfg.ZenKeys {
-		fp := Fingerprint(k)
-		keyMap[k] = fp
-		keyMap[fp] = fp
+	for _, key := range cfg.ZenKeys {
+		fingerprint := Fingerprint(key)
+		keyMap[key] = fingerprint
+		keyMap[fingerprint] = fingerprint
 	}
-	for _, k := range cfg.GoKeys {
-		fp := Fingerprint(k)
-		keyMap[k] = fp
-		keyMap[fp] = fp
+	for _, key := range cfg.GoKeys {
+		fingerprint := Fingerprint(key)
+		keyMap[key] = fingerprint
+		keyMap[fingerprint] = fingerprint
 	}
 
 	knownProxies := make(map[string]string)
 	for _, raw := range cfg.RuntimeProxies() {
-		clean, _ := ParseProxyEntry(raw)
 		knownProxies[raw] = raw
-		knownProxies[clean] = raw
-		if clean == "direct" {
-			knownProxies["direct"] = "direct"
+	}
+	for _, raw := range cfg.RuntimeProxies() {
+		clean, _ := ParseProxyEntry(raw)
+		// An explicitly configured static route wins over the clean alias of
+		// a pool route that happens to dial the same endpoint.
+		if _, exists := knownProxies[clean]; !exists {
+			knownProxies[clean] = raw
 		}
 	}
 
@@ -622,7 +793,7 @@ func normalizeProxyBindings(cfg *Config) error {
 	for keyRef, proxyRef := range cfg.ProxyBindings {
 		trimmedKey := strings.TrimSpace(keyRef)
 		trimmedProxy := strings.TrimSpace(proxyRef)
-		fp, ok := keyMap[trimmedKey]
+		fingerprint, ok := keyMap[trimmedKey]
 		if !ok {
 			return fmt.Errorf("proxy_bindings contains reference to unknown key %q", MaskValue(trimmedKey))
 		}
@@ -630,7 +801,10 @@ func normalizeProxyBindings(cfg *Config) error {
 		if !ok {
 			return fmt.Errorf("proxy_bindings references unknown proxy %q", RedactURL(trimmedProxy))
 		}
-		normalized[fp] = canonicalProxy
+		if existing, exists := normalized[fingerprint]; exists && existing != canonicalProxy {
+			return errors.New("proxy_bindings contains conflicting entries for the same key")
+		}
+		normalized[fingerprint] = canonicalProxy
 	}
 	cfg.ProxyBindings = normalized
 	return nil

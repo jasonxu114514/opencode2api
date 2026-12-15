@@ -9,8 +9,7 @@
 // and, on the free tier, the 1.x toolset. The v2 lane is the /inference
 // origin (upstream.anonymous) and the Go plan's /zen/go origin, which expect
 // the OpenCode 2.x CLI shape. The anonymous free tier uses the configured v2
-// /inference origin only; the retired v1 fallback is kept in
-// anonymousUpstreams but commented out.
+// /inference origin only.
 package gateway
 
 import (
@@ -32,6 +31,7 @@ import (
 	"opencode2api/internal/identity"
 	"opencode2api/internal/jsonutil"
 	"opencode2api/internal/models"
+	"opencode2api/internal/oauth"
 	wire "opencode2api/internal/protocol"
 	"opencode2api/internal/rotation"
 	"opencode2api/internal/telemetry"
@@ -75,6 +75,7 @@ type Gateway struct {
 	rotation   *rotation.Manager
 	cfg        config.Config
 	logger     *slog.Logger
+	redactor   *config.Redactor
 	transports *proxyTransports
 	zenNodes   *upstreamNodes
 	goNodes    *upstreamNodes
@@ -95,7 +96,11 @@ type Gateway struct {
 	// anonymous cursor. Zero uses freeTierBlockTTL.
 	freeTierBlock time.Duration
 	// refreshMu prevents overlapping catalog refreshes across concurrent or scheduled callers.
-	refreshMu sync.Mutex
+	refreshMu              sync.Mutex
+	resolveGoOAuth         func(context.Context) (*oauth.Connection, error)
+	onGoOAuthUnauthorized  func(context.Context, oauth.Credential)
+	resolveZenOAuth        func(context.Context) (*oauth.Connection, error)
+	onZenOAuthUnauthorized func(context.Context, oauth.Credential)
 }
 
 // New builds a Gateway for cfg: one proxy transport per runtime proxy (a
@@ -112,26 +117,56 @@ func New(cfg config.Config, logger *slog.Logger, monitor *telemetry.Metrics, war
 	if err != nil {
 		return nil, err
 	}
-	transports, err := transportPool(cfg.RuntimeProxies(), cfg.Performance, cfg.Performance.AttemptTimeout(time.Duration(cfg.Retry.TimeoutSeconds)*time.Second))
+	proxyNames := append([]string(nil), cfg.RuntimeProxies()...)
+	injectedDirect := false
+	hasManualKeys := cfg.ZenOAuth == nil && len(cfg.ZenKeys) > 0 || cfg.GoOAuth == nil && len(cfg.GoKeys) > 0
+	if cfg.KeysDirect && hasManualKeys {
+		hasDirect := false
+		for _, name := range proxyNames {
+			if name == "direct" {
+				hasDirect = true
+				break
+			}
+		}
+		if !hasDirect {
+			proxyNames = append(proxyNames, "direct")
+			injectedDirect = true
+		}
+	}
+	transports, err := transportPool(proxyNames, cfg.Performance, cfg.Performance.AttemptTimeout(time.Duration(cfg.Retry.TimeoutSeconds)*time.Second))
 	if err != nil {
 		return nil, err
 	}
+	if injectedDirect {
+		transports.items[len(transports.items)-1].keysOnly = true
+	}
 	cooldown := time.Duration(cfg.Performance.FailureCooldownSeconds) * time.Second
-	zenNodes, err := nodePool(cfg.ZenKeys, transports, cooldown, cfg.ProxyBindings)
+	zenKeys := cfg.ZenKeys
+	if cfg.ZenOAuth != nil {
+		zenKeys = nil
+	}
+	zenNodes, err := nodePool(zenKeys, transports, cooldown, cfg.ProxyBindings, cfg.KeysDirect)
 	if err != nil {
 		return nil, fmt.Errorf("zen node pool: %w", err)
 	}
-	goNodes, err := nodePool(cfg.GoKeys, transports, cooldown, cfg.ProxyBindings)
+	goKeys := cfg.GoKeys
+	if cfg.GoOAuth != nil {
+		goKeys = nil
+	}
+	goNodes, err := nodePool(goKeys, transports, cooldown, cfg.ProxyBindings, cfg.KeysDirect)
 	if err != nil {
 		return nil, fmt.Errorf("go node pool: %w", err)
 	}
 	catalog := models.Catalog(cfg.Prefer, cfg.Models.Protocols)
 	catalog.SetRefreshInterval(time.Duration(cfg.Models.RefreshSeconds) * time.Second)
 	catalog.SetFreeOnly(cfg.Models.FreeOnly)
-	return &Gateway{
+	redactor := config.SecretRedactor()
+	redactor.Replace(cfg)
+	gateway := &Gateway{
 		cfg:            cfg,
 		rotation:       rotationManager,
 		logger:         logger,
+		redactor:       redactor,
 		transports:     transports,
 		zenNodes:       zenNodes,
 		goNodes:        goNodes,
@@ -141,7 +176,9 @@ func New(cfg config.Config, logger *slog.Logger, monitor *telemetry.Metrics, war
 		monitor:        monitor,
 		attemptTimeout: attemptDeadline(cfg),
 		freeTierBlock:  time.Duration(cfg.Performance.FreeTierBlockSeconds) * time.Second,
-	}, nil
+	}
+	gateway.restoreOAuthCatalog()
+	return gateway, nil
 }
 
 // anonymousBackoffFromConfig converts the configured hours into the breaker's
@@ -263,6 +300,12 @@ func (g *Gateway) handleInference(external wire.Protocol) http.HandlerFunc {
 			wire.WriteError(w, external, http.StatusBadRequest, "request body must be a JSON object", "invalid_request_error", "")
 			return
 		}
+		var strippedEnvironment bool
+		r, strippedEnvironment, err = g.withClientEnvironment(r, payload, external)
+		if err != nil {
+			wire.WriteError(w, external, http.StatusBadRequest, err.Error(), "invalid_request_error", "client_environment")
+			return
+		}
 		model := jsonutil.StringAt(payload, "model")
 		meta := telemetry.MetaFromRequest(r)
 		if meta != nil {
@@ -276,29 +319,42 @@ func (g *Gateway) handleInference(external wire.Protocol) http.HandlerFunc {
 			g.handleRotation(w, r, external, payload, id, model)
 			return
 		}
-		if !g.catalog.Supported(model) {
-			// A model the catalog has never heard of is a bad model NAME: 404
-			// tells a client to pick a different model. A model the catalog
-			// knows but cannot serve is a capability or routing problem, and
-			// the old 400 phrasing ("the model uses an upstream protocol that
-			// opencode2api does not expose") is accurate for it. The old code
-			// returned that 400 for BOTH, so a request for a model the
-			// upstream retired (it answers 410 Gone) looked like a gateway
-			// capability bug and clients retried forever.
-			if g.catalog.Known(model) {
+		model, publicModel := g.resolveModel(model)
+		if model != publicModel {
+			payload["model"] = model
+			if meta != nil {
+				meta.Model, meta.ModelAlias = model, publicModel
+			}
+		}
+		oauthModel := false
+		for _, connection := range []*oauth.Connection{g.cfg.GoOAuth, g.cfg.ZenOAuth} {
+			if connection != nil {
+				_, included := connection.Routes[model]
+				oauthModel = oauthModel || included
+			}
+		}
+		if !oauthModel && !g.catalog.Supported(model) {
+			if g.catalog.HasUnsupportedProtocol(model) {
 				wire.WriteError(w, external, http.StatusBadRequest, "the model uses an upstream protocol that opencode2api does not expose", "invalid_request_error", "model")
+			} else if g.catalog.Known(model) {
+				wire.WriteError(w, external, http.StatusGone, fmt.Sprintf("model %q is retired or unavailable in the upstream catalog", publicModel), "model_not_found", "model")
 			} else {
 				wire.WriteError(w, external, http.StatusNotFound, fmt.Sprintf("model %q was not found in the upstream model catalog", model), "model_not_found", "model")
 			}
 			return
 		}
-		route, err := g.catalog.Route(model, len(g.cfg.ZenKeys) > 0, len(g.cfg.GoKeys) > 0, g.cfg.Anonymous)
+		route, err := g.routeForModel(model, "")
 		if override, selected := debugKeyOverrideFrom(r.Context()); selected {
 			// A per-key diagnostic must not silently be served by another key,
 			// another tier or the anonymous lane.
-			route, err = g.catalog.RouteForTier(model, override.Tier, len(g.cfg.ZenKeys) > 0, len(g.cfg.GoKeys) > 0)
+			route, err = g.routeForModel(model, override.Tier)
 		}
 		if err != nil {
+			var oauthError *oauth.OAuthError
+			if errors.As(err, &oauthError) {
+				wire.WriteError(w, external, http.StatusServiceUnavailable, oauthError.Error(), "oauth_auth_error", "")
+				return
+			}
 			wire.WriteError(w, external, http.StatusBadRequest, err.Error(), "invalid_request_error", "model")
 			return
 		}
@@ -316,7 +372,15 @@ func (g *Gateway) handleInference(external wire.Protocol) http.HandlerFunc {
 				wire.WriteError(w, external, http.StatusBadRequest, "this model uses System One decisions, not chat; send state and typed questions to /v1/systemone", "invalid_request_error", "model")
 				return
 			}
-			g.forwardSystemOne(w, r, body, payload, model, route)
+			if strippedEnvironment || model != publicModel {
+				// This path forwards raw bytes rather than converting payload.
+				body, err = rewriteModelBody(body, model, strippedEnvironment)
+				if err != nil {
+					wire.WriteError(w, external, http.StatusBadRequest, "request body could not be encoded", "invalid_request_error", "")
+					return
+				}
+			}
+			g.forwardSystemOne(w, r, body, payload, model, publicModel, route)
 			return
 		}
 		bodies, err := g.prepareRouteBodies(external, route, payload)
@@ -332,6 +396,10 @@ func (g *Gateway) handleInference(external wire.Protocol) http.HandlerFunc {
 		stream := jsonutil.BoolAt(payload, "stream")
 		requestCtx, cancel := context.WithTimeout(r.Context(), time.Duration(g.cfg.Retry.TimeoutSeconds)*time.Second)
 		defer cancel()
+		var streamState *anonymousStreamState
+		if stream && external == wire.Chat && g.cfg.Retry.StreamResumeEnabled && !isDiagnosticRequest(r.Context()) {
+			requestCtx, streamState = withAnonymousStreamState(requestCtx)
+		}
 		resp, upstreamRoute, err := g.doUpstream(requestCtx, route, bodies, ids)
 		if err != nil {
 			// The error branch never forwards the last response body, so close
@@ -381,6 +449,11 @@ func (g *Gateway) handleInference(external wire.Protocol) http.HandlerFunc {
 				wire.WriteError(w, external, status, message, code, ids.Request)
 				return
 			}
+			var oauthError *oauth.OAuthError
+			if errors.As(err, &oauthError) {
+				wire.WriteError(w, external, http.StatusServiceUnavailable, oauthError.Error(), "oauth_auth_error", ids.Request)
+				return
+			}
 			// Every exit this request could use is under the free tier's IP
 			// block. A 502 would read as a transient upstream fault and invite
 			// the client to retry into the same penalty, so answer with the
@@ -406,7 +479,7 @@ func (g *Gateway) handleInference(external wire.Protocol) http.HandlerFunc {
 		}
 		w.Header().Set("x-request-id", ids.Request)
 		if resp.StatusCode/100 != 2 {
-			copyErrorResponse(w, external, resp, ids.Request)
+			g.copyErrorResponse(w, external, resp, ids.Request)
 			return
 		}
 		shape := requestShapeFrom(r.Context())
@@ -422,14 +495,27 @@ func (g *Gateway) handleInference(external wire.Protocol) http.HandlerFunc {
 			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-cache")
 			w.Header().Set("X-Accel-Buffering", "no")
-			w.WriteHeader(resp.StatusCode)
 			streamBody := wire.RenameStreamReader(resp.Body, upstreamRoute.Protocol, toolRenames)
+			streamBody = wire.RenameStreamModel(streamBody, model, publicModel)
 			var usage wire.Usage
 			var usageReported bool
 			if external == upstreamRoute.Protocol {
-				usage, usageReported, err = wire.ForwardStream(r.Context(), w, streamBody, upstreamRoute.Protocol, model)
+				streamWriter := w
+				if flusher, ok := w.(http.Flusher); ok {
+					streamWriter = &deferredStreamWriter{ResponseWriter: w, flusher: flusher, status: resp.StatusCode}
+				}
+				var resumer wire.StreamResumer
+				if streamState != nil && upstreamRoute.Anonymous && upstreamRoute.Tier == config.TierZen && upstreamRoute.Protocol == wire.Chat {
+					resumer = &gatewayStreamResumer{
+						g: g, requestCtx: requestCtx, clientCtx: r.Context(), streamState: streamState,
+						continuationTimeout: time.Duration(g.cfg.Retry.StreamResumeTimeout) * time.Second,
+						route:               upstreamRoute, ids: ids, zenBody: bodies[config.TierZen],
+					}
+				}
+				usage, usageReported, err = wire.ForwardStreamResumable(r.Context(), streamWriter, streamBody, upstreamRoute.Protocol, publicModel, resumer, g.cfg.Retry.StreamResumeMaxAttempts)
 			} else {
-				usage, usageReported, err = wire.TranscodeStream(r.Context(), w, streamBody, upstreamRoute.Protocol, external, model)
+				w.WriteHeader(resp.StatusCode)
+				usage, usageReported, err = wire.TranscodeStream(r.Context(), w, streamBody, upstreamRoute.Protocol, external, publicModel)
 			}
 			if meta != nil {
 				meta.Usage, meta.UsageReported = usage, usageReported
@@ -445,9 +531,13 @@ func (g *Gateway) handleInference(external wire.Protocol) http.HandlerFunc {
 			}
 			return
 		}
-		responseBody, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+		responseBody, err := io.ReadAll(io.LimitReader(resp.Body, (64<<20)+1))
 		if err != nil {
 			wire.WriteError(w, external, http.StatusBadGateway, "failed to read upstream response", "upstream_error", ids.Request)
+			return
+		}
+		if len(responseBody) > 64<<20 {
+			wire.WriteError(w, external, http.StatusBadGateway, "upstream response exceeds 64 MiB", "upstream_error", ids.Request)
 			return
 		}
 		if upstreamRoute.Anonymous || shape.shaped {
@@ -475,10 +565,37 @@ func (g *Gateway) handleInference(external wire.Protocol) http.HandlerFunc {
 				return
 			}
 		}
+		responseBody = wire.RenameResponseModel(responseBody, model, publicModel)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(resp.StatusCode)
 		_, _ = w.Write(responseBody)
 	}
+}
+
+// deferredStreamWriter keeps the upstream success status pending while the
+// first SSE frame is validated, allowing an invalid prelude to become a 502.
+type deferredStreamWriter struct {
+	http.ResponseWriter
+	flusher   http.Flusher
+	status    int
+	committed bool
+}
+
+func (w *deferredStreamWriter) WriteHeader(status int) {
+	if !w.committed {
+		w.committed = true
+		w.ResponseWriter.WriteHeader(status)
+	}
+}
+
+func (w *deferredStreamWriter) Write(body []byte) (int, error) {
+	w.WriteHeader(w.status)
+	return w.ResponseWriter.Write(body)
+}
+
+func (w *deferredStreamWriter) Flush() {
+	w.WriteHeader(w.status)
+	w.flusher.Flush()
 }
 
 // handleSystemOne serves System One decision requests on their own endpoint.
@@ -496,6 +613,12 @@ func (g *Gateway) handleSystemOne(w http.ResponseWriter, r *http.Request) {
 		wire.WriteError(w, wire.SystemOne, http.StatusBadRequest, "request body must be a JSON object", "invalid_request_error", "")
 		return
 	}
+	var strippedEnvironment bool
+	r, strippedEnvironment, err = g.withClientEnvironment(r, payload, wire.SystemOne)
+	if err != nil {
+		wire.WriteError(w, wire.SystemOne, http.StatusBadRequest, err.Error(), "invalid_request_error", "client_environment")
+		return
+	}
 	model := jsonutil.StringAt(payload, "model")
 	if meta := telemetry.MetaFromRequest(r); meta != nil {
 		meta.Model = model
@@ -504,18 +627,28 @@ func (g *Gateway) handleSystemOne(w http.ResponseWriter, r *http.Request) {
 		wire.WriteError(w, wire.SystemOne, http.StatusBadRequest, "model is required", "invalid_request_error", "model")
 		return
 	}
+	model, publicModel := g.resolveModel(model)
+	if model != publicModel {
+		payload["model"] = model
+	}
+	if strippedEnvironment || model != publicModel {
+		body, err = rewriteModelBody(body, model, strippedEnvironment)
+		if err != nil {
+			wire.WriteError(w, wire.SystemOne, http.StatusBadRequest, "request body could not be encoded", "invalid_request_error", "")
+			return
+		}
+	}
 	if !g.catalog.Supported(model) {
-		// Same split as the chat path: a model the catalog has never heard of
-		// is a bad model NAME (404), a model it knows but cannot serve is a
-		// capability or routing problem (400).
-		if g.catalog.Known(model) {
+		if g.catalog.HasUnsupportedProtocol(model) {
 			wire.WriteError(w, wire.SystemOne, http.StatusBadRequest, "the model uses an upstream protocol that opencode2api does not expose", "invalid_request_error", "model")
+		} else if g.catalog.Known(model) {
+			wire.WriteError(w, wire.SystemOne, http.StatusGone, fmt.Sprintf("model %q is retired or unavailable in the upstream catalog", publicModel), "model_not_found", "model")
 		} else {
 			wire.WriteError(w, wire.SystemOne, http.StatusNotFound, fmt.Sprintf("model %q was not found in the upstream model catalog", model), "model_not_found", "model")
 		}
 		return
 	}
-	route, err := g.catalog.Route(model, len(g.cfg.ZenKeys) > 0, len(g.cfg.GoKeys) > 0, g.cfg.Anonymous)
+	route, err := g.routeForModel(model, "")
 	if err != nil {
 		wire.WriteError(w, wire.SystemOne, http.StatusBadRequest, err.Error(), "invalid_request_error", "model")
 		return
@@ -524,7 +657,7 @@ func (g *Gateway) handleSystemOne(w http.ResponseWriter, r *http.Request) {
 		wire.WriteError(w, wire.SystemOne, http.StatusBadRequest, fmt.Sprintf("the model does not use the %s protocol", wire.SystemOne), "invalid_request_error", "model")
 		return
 	}
-	g.forwardSystemOne(w, r, body, payload, model, route)
+	g.forwardSystemOne(w, r, body, payload, model, publicModel, route)
 }
 
 // forwardSystemOne relays a System One decision payload verbatim to the
@@ -532,10 +665,13 @@ func (g *Gateway) handleSystemOne(w http.ResponseWriter, r *http.Request) {
 // The payload pairs a free-form state with typed questions, which no
 // message-shaped upstream protocol accepts, so it is never translated. Answers
 // are non-streaming today; a streaming upstream reply is still relayed.
-func (g *Gateway) forwardSystemOne(w http.ResponseWriter, r *http.Request, body []byte, payload map[string]any, model string, route models.Route) {
+func (g *Gateway) forwardSystemOne(w http.ResponseWriter, r *http.Request, body []byte, payload map[string]any, model, publicModel string, route models.Route) {
 	meta := telemetry.MetaFromRequest(r)
 	if meta != nil {
 		meta.Model = model
+		if model != publicModel {
+			meta.ModelAlias = publicModel
+		}
 		meta.Tier = string(route.Tier)
 		meta.Protocol = route.Protocol
 	}
@@ -595,7 +731,7 @@ func (g *Gateway) forwardSystemOne(w http.ResponseWriter, r *http.Request, body 
 	}
 	w.Header().Set("x-request-id", ids.Request)
 	if resp.StatusCode/100 != 2 {
-		copyErrorResponse(w, wire.SystemOne, resp, ids.Request)
+		g.copyErrorResponse(w, wire.SystemOne, resp, ids.Request)
 		return
 	}
 	if contentType := resp.Header.Get("Content-Type"); strings.HasPrefix(contentType, "text/event-stream") {
@@ -605,17 +741,22 @@ func (g *Gateway) forwardSystemOne(w http.ResponseWriter, r *http.Request, body 
 		w.Header().Set("Content-Type", contentType)
 		w.Header().Set("Cache-Control", "no-cache")
 		w.WriteHeader(resp.StatusCode)
-		_, _ = io.Copy(w, resp.Body)
+		_, _ = io.Copy(w, wire.RenameStreamModel(resp.Body, model, publicModel))
 		return
 	}
-	responseBody, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	responseBody, err := io.ReadAll(io.LimitReader(resp.Body, (64<<20)+1))
 	if err != nil {
 		wire.WriteError(w, wire.SystemOne, http.StatusBadGateway, "failed to read upstream response", "upstream_error", ids.Request)
+		return
+	}
+	if len(responseBody) > 64<<20 {
+		wire.WriteError(w, wire.SystemOne, http.StatusBadGateway, "upstream response exceeds 64 MiB", "upstream_error", ids.Request)
 		return
 	}
 	if usage, reported := wire.ResponseUsage(upstreamRoute.Protocol, responseBody); meta != nil {
 		meta.Usage, meta.UsageReported = usage, reported
 	}
+	responseBody = wire.RenameResponseModel(responseBody, model, publicModel)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(responseBody)
@@ -650,6 +791,13 @@ func (g *Gateway) prepareRouteBodies(from wire.Protocol, route models.Route, inp
 		if tier == config.TierGo {
 			baseURL = g.cfg.Upstream.Go
 		}
+		if connection := g.tierOAuth(tier); connection != nil && !route.Anonymous {
+			oauthRoute, ok := connection.Routes[route.ID]
+			if !ok {
+				return nil, errors.New("model is not included in the connected OAuth plan")
+			}
+			baseURL = oauthRoute.BaseURL
+		}
 		upstreamPayload, err := wire.PrepareRequest(from, protocol, input, baseURL)
 		if err != nil {
 			if tier != route.Tier {
@@ -678,15 +826,17 @@ func (g *Gateway) prepareRouteBodies(from wire.Protocol, route models.Route, inp
 // client's protocol. It keeps the status and any Retry-After, and takes the
 // message from a JSON body's error.message or message, falling back to the
 // status text.
-func copyErrorResponse(w http.ResponseWriter, protocol wire.Protocol, resp *http.Response, requestID string) {
+func (g *Gateway) copyErrorResponse(w http.ResponseWriter, protocol wire.Protocol, resp *http.Response, requestID string) {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if retryAfter := resp.Header.Get("Retry-After"); retryAfter != "" {
-		w.Header().Set("Retry-After", retryAfter)
+		w.Header().Set("Retry-After", g.redactor.String(retryAfter))
 	}
 	message := http.StatusText(resp.StatusCode)
 	var value map[string]any
 	if json.Unmarshal(body, &value) == nil {
 		message = jsonutil.FirstString(jsonutil.StringAt(value, "error", "message"), jsonutil.StringAt(value, "message"), message)
 	}
-	wire.WriteError(w, protocol, resp.StatusCode, message, "upstream_error", requestID)
+	// Error bodies may echo the credential that the upstream rejected. Decode
+	// first so escaped JSON strings receive the same redaction as plain text.
+	wire.WriteError(w, protocol, resp.StatusCode, g.redactor.String(message), "upstream_error", requestID)
 }

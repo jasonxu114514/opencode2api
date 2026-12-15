@@ -33,6 +33,7 @@ type proxyTransport struct {
 	index        int
 	name         string
 	pool         bool
+	keysOnly     bool
 	client       *http.Client
 	bun          *http.Client
 	healthy      atomic.Bool
@@ -116,6 +117,9 @@ func anonymousPool(enabled bool, transports *proxyTransports, cooldown time.Dura
 	}
 	pool.nodes = make([]*anonymousNode, 0, len(transports.items))
 	for _, proxy := range transports.items {
+		if proxy.keysOnly {
+			continue
+		}
 		if proxy.pool {
 			pool.hasPool = true
 		}
@@ -151,18 +155,16 @@ func (p *anonymousNodes) HasPool() bool {
 	return p != nil && p.hasPool
 }
 
-// CursorFor returns a cursor whose first node is stable for a non-empty
-// affinity key, keeping a conversation on one exit; an empty affinity rotates
-// the starting node round-robin.
 // CursorForProxy returns a cursor whose first Next hands back the node that
 // uses proxy and whose second returns nil, so a relay-pinned diagnostic
 // attempts exactly one exit. A proxy outside the pool yields the same
 // single-shot cursor over no node, which the caller reports as an error.
 func (p *anonymousNodes) CursorForProxy(proxy *proxyTransport) anonymousCursor {
-	c := anonymousCursor{pool: p, offset: len(p.nodes), single: true}
+	c := anonymousCursor{pool: p, start: -1, single: true}
 	if p == nil || proxy == nil {
 		return c
 	}
+	c.offset = len(p.nodes)
 	for i, node := range p.nodes {
 		if node.proxy == proxy {
 			c.start = i
@@ -172,6 +174,9 @@ func (p *anonymousNodes) CursorForProxy(proxy *proxyTransport) anonymousCursor {
 	return c
 }
 
+// CursorFor returns a cursor whose first node is stable for a non-empty
+// affinity key, keeping a conversation on one exit; an empty affinity rotates
+// the starting node round-robin.
 func (p *anonymousNodes) CursorFor(affinity string) anonymousCursor {
 	if p == nil || len(p.nodes) == 0 {
 		return anonymousCursor{pool: p}
@@ -323,8 +328,7 @@ func (c *anonymousCursor) Next() *anonymousNode {
 	}
 	if c.single {
 		index := c.start
-		c.single = false
-		c.offset = n
+		c.start = -1
 		if index < 0 || index >= n {
 			return nil
 		}
@@ -504,13 +508,19 @@ func transportPool(proxies []string, cfg config.PerformanceConfig, responseHeade
 				transport.TLSClientConfig = tlsCfg
 			}
 		}
-		transport.DialContext = (&net.Dialer{
+		dialer := &net.Dialer{
 			Timeout:   time.Duration(cfg.ConnectTimeoutSeconds) * time.Second,
 			KeepAlive: 30 * time.Second,
-		}).DialContext
+		}
+		transport.DialContext = dialer.DialContext
 		var proxyURL *url.URL
-		if clean == "direct" {
+		var directDial func(context.Context, string, string) (net.Conn, error)
+		if network := config.DirectNetwork(clean); network != "" {
 			transport.Proxy = nil
+			directDial = func(ctx context.Context, _ string, address string) (net.Conn, error) {
+				return dialer.DialContext(ctx, network, address)
+			}
+			transport.DialContext = directDial
 		} else {
 			u, err := url.Parse(clean)
 			if err != nil {
@@ -521,6 +531,7 @@ func transportPool(proxies []string, cfg config.PerformanceConfig, responseHeade
 		}
 		bun, err := httpx.NewBunTransport(httpx.BunOptions{
 			Proxy:                 proxyURL,
+			DialContext:           directDial,
 			ConnectTimeout:        time.Duration(cfg.ConnectTimeoutSeconds) * time.Second,
 			ResponseHeaderTimeout: responseHeaderTimeout,
 			IdleConnTimeout:       transport.IdleConnTimeout,
@@ -530,7 +541,14 @@ func transportPool(proxies []string, cfg config.PerformanceConfig, responseHeade
 		if err != nil {
 			return nil, fmt.Errorf("proxy %s: %w", config.RedactURL(raw), err)
 		}
-		proxy := &proxyTransport{index: len(p.items), name: raw, pool: isPool, client: &http.Client{Transport: transport}, bun: &http.Client{Transport: bun}}
+		// Redirects can forward x-api-key and replay an inference body to a
+		// different origin. The configured endpoint owns the request directly.
+		rejectRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		proxy := &proxyTransport{
+			index: len(p.items), name: raw, pool: isPool,
+			client: &http.Client{Transport: transport, CheckRedirect: rejectRedirect},
+			bun:    &http.Client{Transport: bun, CheckRedirect: rejectRedirect},
+		}
 		proxy.healthy.Store(true)
 		p.items = append(p.items, proxy)
 	}
@@ -670,7 +688,7 @@ type upstreamNodes struct {
 // configured, bound keys are permanently pinned to their specified proxy and
 // fail closed if that proxy fails. Unbound keys are distributed in round-robin
 // order and can fail over to other proxies.
-func nodePool(keys []string, transports *proxyTransports, cooldown time.Duration, bindings map[string]string) (*upstreamNodes, error) {
+func nodePool(keys []string, transports *proxyTransports, cooldown time.Duration, bindings map[string]string, keysDirect bool) (*upstreamNodes, error) {
 	if transports == nil || len(transports.items) == 0 {
 		return nil, fmt.Errorf("at least one proxy transport is required")
 	}
@@ -695,6 +713,9 @@ func nodePool(keys []string, transports *proxyTransports, cooldown time.Duration
 		targetProxy, hasBinding := bindings[fp]
 		if !hasBinding {
 			targetProxy, hasBinding = bindings[key]
+		}
+		if !hasBinding && keysDirect {
+			targetProxy, hasBinding = "direct", true
 		}
 
 		var proxyIndex int

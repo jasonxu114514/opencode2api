@@ -3,9 +3,12 @@
   "server_keys": ["change-this-local-key"],
   "zen_keys": [],
   "go_keys": [],
-  "anonymous": true,
+  // Anonymous traffic may be heavily blocked upstream. Prefer a Zen API Key.
+  "anonymous": false,
+  "keys_direct": false,
   "warp": {
     "enabled": false,
+    "proxy_fallback": false,
     "pool_size": 2,
     "stack": "ipv6",
     "source_ipv6": ""
@@ -15,15 +18,21 @@
   "upstream": {
     "zen": "https://opencode.ai/zen",
     "go": "https://opencode.ai/zen/go",
-    "anonymous": "https://opencode.ai/inference"
+    "anonymous": "https://opencode.ai/inference",
+    "prompt_environment": {}
   },
   "retry": {
     "max_attempts": 3,
-    "timeout_seconds": 300
+    "timeout_seconds": 300,
+    "stream_resume_enabled": false,
+    "stream_resume_max_attempts": 1,
+    "stream_resume_timeout": 60
   },
   "models": {
     "refresh_seconds": 300,
     "protocols": {},
+    "aliases": {},
+    "strip_free_suffix": false,
     "free_only": false,
     "active_probes": false
   },
@@ -42,6 +51,7 @@
   "logging": {
     "level": "info",
     "ring_size": 2000,
+    "file_path": "",
     "dump_request_bodies": false
   },
   "webui": {
