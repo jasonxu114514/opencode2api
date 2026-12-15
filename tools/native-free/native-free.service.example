@@ -41,17 +41,33 @@ RestartSec=5s
 TimeoutStopSec=15s
 
 # Sandboxing: the broker only reads the credential DB, the body template, and
-# the clean pool; its only writable location is the state directory.
+# the clean pool; its only writable location is the state directory. The
+# IP filter below assumes the broker reaches upstream only through a local
+# mihomo proxy (MIHOMO_PROXY). Direct no-proxy mode and kernels/systemd
+# without cgroup-BPF support require removing the two IPAddress* lines.
 NoNewPrivileges=yes
 PrivateTmp=yes
+PrivateDevices=yes
 ProtectSystem=strict
 ProtectHome=read-only
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
+ProtectKernelLogs=yes
 ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
 LockPersonality=yes
+CapabilityBoundingSet=
+IPAddressAllow=localhost
+IPAddressDeny=any
 StateDirectory=native-free
 StateDirectoryMode=0700
 ReadWritePaths=%h/.local/state/native-free

@@ -13,10 +13,14 @@ concurrency:
   group: checks-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  GOFLAGS: -mod=readonly
+
 jobs:
   build:
     name: Go ${{ matrix.go }} / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -36,6 +40,7 @@ jobs:
   test:
     name: Tests (Go + Node tools)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -46,15 +51,16 @@ jobs:
         with:
           node-version: "22"
       - name: Test Go packages
-        run: go test ./...
+        run: go test -timeout 10m ./...
       - name: Build native-free tool
         run: go build -o /tmp/native-free ./tools/native-free
       - name: Test Node tools
-        run: node --test tools/clean-exit/lib.test.mjs tools/free-egress/lib.test.mjs
+        run: node --test --test-timeout=120000 tools/clean-exit tools/free-egress
 
   format:
     name: Formatting and WebUI syntax
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
