@@ -60,7 +60,10 @@ OpenAI client -> 127.0.0.1:8790 -> clean-exit pool -> mihomo ofm-outlet
 Live probes showed that a freshly minted canonical session can time out even
 with the rest of the envelope exact. The default is therefore the session from
 the verified HTTP 200 capture, reused per conversation through an in-memory
-affinity map. A downstream official `x-opencode-session*` header is kept
+affinity map. That map also pins each conversation to the clean exit that
+served it, for one hour, so follow-up turns keep the provider-side cache warm
+and TTFT stable; the pin is dropped on failure and the session id itself never
+changes. A downstream official `x-opencode-session*` header is kept
 verbatim. `--session` (or `NATIVE_FREE_SESSION`) selects a different fixed
 official id; `--session-template` supports per-conversation variation by
 replacing `{{conversation}}` (or `%s`) with a stable Base62 suffix, e.g.
@@ -86,10 +89,12 @@ another request's upstream exchange. For each request the broker:
    on the mihomo controller, waits until the selector reports the node, and
    lets new connections settle;
 3. sends the request over a fresh proxied TLS connection;
-4. on HTTP 429, marks that node burned, records a cooldown from `Retry-After`
-   (or a conservative default), retires the lease, rotates to the next clean
-   node, and retries up to `--max-attempts`; burned nodes are never selected
-   again in the same process;
+4. on HTTP 429, classifies the response: quota-exhausted burns that node for
+   the process (with persisted state), while rate-limited applies only a
+   short cooldown derived from `Retry-After` (or a conservative default);
+   either way it retires the lease, rotates to the next clean node, and
+   retries up to `--max-attempts`; burned nodes are never selected again in
+   the same process;
 5. on HTTP 5xx or a transport/malformed-response failure, retires the lease
    and retries another clean node within `--max-attempts`;
 6. on HTTP 401/403, fails closed with a clear local JSON error and does **not**
@@ -97,6 +102,11 @@ another request's upstream exchange. For each request the broker:
 7. on success, streams SSE to streaming clients. Non-streaming clients get a
    collapsed `chat.completion` JSON when the SSE can be collapsed; otherwise
    the SSE response is forwarded with its headers and status.
+
+Validation is on demand, not on a timer: refresh/run the clean-exit judge when
+the pool is empty/expired or when validated clean exits drop below 10x the
+number of concurrently active upstream exchanges. Above that margin, reuse the
+existing pool; re-probing would only duplicate host IP measurement.
 
 Requests beyond `--max-concurrency` wait in-process. Existing upstream
 connections stay pinned to the exit they dialed, so retiring a lease only
@@ -185,15 +195,32 @@ supply a safe one and are included in logs. The completion route accepts only
 `x-opencode-project` in that shape overrides it. `--session` and the rendered
 `--session-template` must match the official `ses_` layout.
 
+## Observability and load
+
+`/metrics` (JSON) carries `requests_total`, `successes_total`,
+`upstream_429_total`, `node_rotations_total`, `active_leases`, and latency
+totals/average; `/healthz` adds `ready`, `pool_ok`, `clean_nodes`,
+`current_node`, `burned`, and `cooldowns`. Watch error ratio, 429 split
+(quota burns vs rate-limit cooldowns), node rotations (a static count means a
+single-exit dependency), and `active_leases` vs `--max-concurrency`.
+
+The reproducible 500 RPM / 10-minute evidence run lives in
+`tools/native-free/bench` (`go run ./tools/native-free/bench --help`). It emits
+a machine-readable latency/error/TTFT/affinity report and rejects scenarios
+that only ever use one proxy or one upstream. Smoke at 50–100 RPM first; 500
+RPM is ~8.34 req/s, so size concurrency from measured latency.
+
 ## Tests
 
 ```sh
-go test ./tools/native-free ./internal/httpx
+go test ./tools/native-free/... ./internal/httpx
 ```
 
 The tests are offline and deterministic: they cover body templating (system and
 tools preserved, user messages replaced, gzip round-trip), exact raw header
 order and forbidden headers, credential JSON parsing through a mock sqlite
-runner, clean-pool expiry/burned rotation, official-session affinity, SSE
-collapse, trace id minting, and secret redaction. No live request, real
+runner, clean-pool expiry/burned rotation and the 10x threshold, official
+session affinity/pinning and expiry, quota-vs-rate 429 classification, SSE
+collapse, trace id minting, and secret redaction. The bench harness tests add
+scheduling, report, and single-dependency detection. No live request, real
 credential, or proxy is used.

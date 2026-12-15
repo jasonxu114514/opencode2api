@@ -42,7 +42,7 @@ OpenAI client -> 127.0.0.1:8790 (native-free)
 | Clean pool | `./clean-exit.json` (otherwise `--clean-pool`) |
 | Credential database | `~/.local/share/opencode/opencode.db` |
 | Body template | `tools/native-free/official-body.json` |
-| Upstream timeout | `180s` per request/attempt |
+| Upstream timeout | `180s` overall per request (`--timeout`); every attempt shares the remaining budget |
 
 `sqlite3` must be on the service `PATH`; the broker shells out to it read-only
 for the credential lookup.
@@ -114,6 +114,18 @@ held through an in-memory per-conversation affinity map.
 - Treat session ids as internal identifiers: do not commit them or paste them
   into public logs or reports.
 
+### Session affinity (1 hour)
+
+The broker pins each client conversation to the clean exit that served it
+successfully, so follow-up turns of the same conversation keep hitting the same
+upstream node and its provider-side cache. A pin lives for **one hour**; after
+that the next request may re-pin to another clean node without changing the
+session id. Affinity is in-memory, keyed by the conversation/session, and
+bounded so a busy 500 RPM run cannot grow it without limit; a failed request
+drops the pin so retries are free to rotate. A downstream official session
+header that is accepted verbatim is also used as the affinity key. Session ids
+themselves are never logged or persisted.
+
 ## Clean pool
 
 The pool is local state produced by `tools/clean-exit/judge.mjs`. The broker
@@ -130,6 +142,17 @@ restarting changes the starting point. A missing or malformed pool, or an
 unsupported version, makes chat requests fail with `502` until it is fixed. An
 empty pool, or one whose entries are all expired, returns `503`.
 
+### On-demand validation and the 10x threshold
+
+The broker never probes exit IPs itself; the judge already did. Run the judge
+only when the pool is empty, has expired entries, or validated clean exits fall
+below **10x the number of concurrently active upstream exchanges** (the active
+lease demand). Above that 10x margin, re-probing buys nothing and only repeats
+IP measurement the host already does; reuse the validated pool instead. This
+keeps judge runs on demand at the threshold instead of on a timer, which also
+avoids piling duplicate measurements on top of the existing ThroneCore/mihomo
+resource consumers.
+
 The pool file is `0600` local state: it contains exit IPs, node names, verdict
 timestamps, and the probed model — no controller secret or proxy password — but
 it should still never be committed or attached to bug reports.
@@ -138,6 +161,23 @@ The broker's own burn map and 429 cooldowns are separate state. Pass
 `--state-file <path>` (mode `0600`) to persist them across restarts; with no
 state file they live only in memory and a restart forgets them. The state file
 records node names and cooldown timestamps, never credentials.
+
+### Quota exhaustion vs rate limiting
+
+Both arrive as HTTP `429`, but they mean different things and the broker treats
+them differently:
+
+| Signal | Meaning | Broker behavior |
+| --- | --- | --- |
+| Quota exhausted (free allowance/usage message, no useful retry hint) | The account/daily allowance behind that exit is spent; retrying now cannot help. | Burn the node for the process (and persisted state), rotate to the next clean node, never select it again until the pool/state is refreshed. |
+| Rate limited (`Retry-After`, burst/throttle message) | The exit is temporarily throttled. | Cool the node down for the hinted/bounded interval, rotate to another clean node now, and allow the node back after the cooldown. |
+
+Each upstream try consumes one of `--max-attempts` (default 3, range 1–20), so
+classification never turns into unbounded retries: when every candidate fails,
+the last upstream `429` (status and body) is passed through unchanged. Tests:
+`go test ./tools/native-free -run 'Quota|Rate'`. If the upstream response is
+ambiguous, the broker prefers the conservative quota-burn behavior so an
+exhausted exit is not hammered.
 
 ## One selector writer, one exchange at a time
 
@@ -188,12 +228,12 @@ Therefore run **at most one selector-driving process per mihomo instance**:
 | Status seen by client | Meaning and action |
 | --- | --- |
 | `200` | Success. Streaming clients receive SSE; non-streaming clients get a collapsed `chat.completion` when the SSE can be collapsed. |
-| `429` | The selected exit is quota-burned. The broker marks that node burned in memory and retries the next clean node, up to `--max-attempts`. If every attempt returns 429, the last upstream 429 body/status is passed through. The burn is not persisted; refresh the pool or restart to change candidates. |
+| `429` | Two classes, see "Quota exhaustion vs rate limiting": quota-exhausted burns the node, rate-limited cools it down; either way the broker rotates to another clean node up to `--max-attempts`, then passes the last upstream 429 body/status through. Burn/cooldown state is in memory unless `--state-file` persists it. |
 | `401` | Passed through unchanged, with no rotation. The active credential is missing, expired, revoked, or the database row is wrong. Re-login with the official client, confirm the active row, and restart the broker. Do not rotate exits. |
 | `403` | Passed through unchanged, with no rotation. The account/workspace/session is not allowed for this lane, the org id is wrong, the free lane is disabled, or the provider is enforcing terms. Do not rotate exits; fix identity or stop. |
 | `503` | No clean exit is available: the pool is empty/expired, names do not match the selector, or every candidate is burned in this process. Refresh the pool; restart clears the in-memory burn map. |
 | `502` | Local transport/pool failure: mihomo controller or proxy unreachable, proxy authentication wrong, pool unreadable/wrong version, or the upstream exchange timed out or was malformed. Check mihomo and the broker log. |
-| `400` / `413` | Client request is invalid JSON, has no messages, or exceeds the 8 MiB request cap. |
+| `400` / `413` | Client request is invalid JSON, has no messages, or exceeds the 1 MiB `--max-request-bytes` cap. |
 | other upstream 4xx/5xx | Forwarded with the upstream status and body; the broker only special-cases 429. |
 
 A timeout or connection failure during an attempt is retried on the next clean
@@ -262,6 +302,39 @@ If the service must keep running after your last session logs out, enable
 lingering once: `loginctl enable-linger "$USER"`. Stop any `:8788` provider and
 other selector writers before enabling this service (see above).
 
+## Observability and the 500 RPM profile
+
+The broker exposes JSON only; no panel is required. Scrape these every few
+seconds during a load run:
+
+```sh
+curl -fsS http://127.0.0.1:8790/metrics
+curl -fsS http://127.0.0.1:8790/healthz
+```
+
+`/metrics` counters include `requests_total`, `successes_total`,
+`upstream_429_total`, `node_rotations_total`, `active_leases`, and latency
+totals/average. `/healthz` adds `status`, `ready`, `pool_ok`, `clean_nodes`,
+`current_node`, `burned`, and `cooldowns`. During a run watch:
+
+- `successes_total / requests_total` (error budget) and the
+  `upstream_429_total` delta split by quota vs rate behavior (burns vs short
+  cooldowns; see `/healthz` `burned` vs `cooldowns`);
+- `node_rotations_total` — it must move, otherwise one exit is carrying all
+  traffic (a single-proxy dependency);
+- `active_leases` against `--max-concurrency` (queueing) and pool
+  `clean_nodes` (must stay above the 10x margin for the active demand);
+- latency total/average plus client-side TTFT and p95 from the harness.
+
+For the reproducible 500 RPM / 10-minute evidence run use the load harness in
+`tools/native-free/bench` (see `go run ./tools/native-free/bench --help`); it
+emits machine-readable latency/error/TTFT/affinity reports and rejects runs
+that only ever touch one proxy or one upstream. 500 RPM is about 8.34 req/s;
+budget concurrency from measured latency (`concurrency ≈ rpm/60 × latency_s`)
+and keep it under `--max-concurrency × clean-node count`. Run a short smoke
+(e.g. 50–100 RPM for 1–2 minutes) first, then the full 10-minute scenario, and
+archive only the aggregate report, never raw logs with request ids.
+
 ## Refresh runbook
 
 1. Stop the broker (`systemctl --user stop native-free` or Ctrl-C).
@@ -290,3 +363,15 @@ The broker redacts the credential, controller secret, and proxy password from
 its own errors. That is a safety net, not permission to paste raw upstream
 bodies or logs into issues: rotate anything that may have leaked and never
 transmit secret values.
+
+### Worktree and ownership hygiene
+
+Changes to this tool ship through isolated git worktrees with one writer per
+path: broker code/tests, the pool package, the bench harness, and this docs/CI
+slice each have a single owner. Do not edit another task's worktree or mix
+unrelated changes into one branch. CI (`.github/workflows/checks.yml`) is the
+gate: Go vet/build/tests, the native-free and Node tool suites, gofmt, and the
+WebUI syntax check run on every push without secrets or live network. Keep
+pool/state files, the built binary, and broker logs untracked (`.gitignore`
+covers the defaults); `tools/native-free/official-body.json` is source and
+stays tracked.
