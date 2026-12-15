@@ -1,0 +1,663 @@
+#!/usr/bin/env node
+// Discover public free-proxy subscriptions on GitHub and emit a mihomo
+// load-balance config plus a one-line opencode2api proxyfile.
+//
+// Node ESM, builtins only. The only project import is ./lib.mjs.
+
+import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { randomBytes } from 'node:crypto';
+import {
+  buildMihomoConfig,
+  buildProxyFile,
+  classifySubscription,
+  extractSubscriptionCandidates,
+  filterMihomoUriList,
+  isSafeRemoteUrl,
+  normalizeHttpUrl,
+  redactUrl,
+} from './lib.mjs';
+
+const HELP = `Usage: node tools/free-egress/scrape.mjs [options]
+
+Discover public free-VPN/free-proxy subscription links on GitHub, validate
+them, and write a mihomo load-balance config plus an opencode2api proxyfile.
+
+Options:
+  --out <dir>          output directory (default: ./free-egress-out)
+  --seeds <file>       extra seeds: one GitHub "owner/repo" or http(s) URL per line
+  --no-search          skip the GitHub repository search API (built-in seeds still run)
+  --max-repos <n>      maximum GitHub repos whose README is scanned (default: 20)
+  --max-subs <n>       maximum subscription URLs fetched (default: 40)
+  --concurrency <n>    parallel fetches (default: 8)
+  --timeout-ms <n>     per-request timeout in milliseconds (default: 15000)
+  --mixed-port <n>     mihomo mixed-port (default: 7890)
+  --bind-address <ip>  mihomo bind address (default: 127.0.0.1)
+  --proxy-host <host>  host the gateway uses to reach mihomo (default: 127.0.0.1)
+  --allow-lan          allow the bind address to serve non-loopback clients
+  --user <name>        proxy username for mihomo and opencode2api (default: free)
+  --password <value>   proxy password (default: random 16-byte base64url)
+  -h, --help           show this help and exit without touching the network
+
+Outputs (directory mode 0700, files mode 0600):
+  mihomo.yaml             proxy-providers + load-balance group
+  opencode2api.proxies    http://[user:pass@]127.0.0.1:<port>#pool
+  report.json             counts, redacted provider hosts, non-secret errors
+  providers/              mihomo provider cache directory
+
+Environment:
+  GITHUB_TOKEN         optional; raises GitHub search/API rate limits.
+
+Exit status: 0 when at least one valid provider is written, 1 otherwise.
+`;
+
+const BUILTIN_REPOS = [
+  'EEvanescence/4Diana',
+  'NiREvil/vless',
+  'freefq/free',
+  'aiboboxx/v2rayfree',
+  'mfuu/v2ray',
+  'ermaozi/get_subscribe',
+  'peasoft/NoMoreWalls',
+  'ripaojiedian/freenode',
+  'anaer/Sub',
+  'barry-flynn/free-proxy',
+  'barry-far/V2ray-Config',
+  'igareck/vpn-configs-for-russia',
+];
+
+const BUILTIN_DIRECT_URLS = [
+  'https://raw.githubusercontent.com/EEvanescence/4Diana/main/AllConfigsSub.txt',
+  'https://raw.githubusercontent.com/barry-far/V2ray-Config/main/All_Configs_Sub.txt',
+];
+
+const SEARCH_QUERIES = [
+  'free vpn config',
+  'free proxy',
+  'v2ray subscription',
+  'clash subscription',
+  'free v2ray',
+];
+
+const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const MAX_BODY_BYTES = 5 * 1024 * 1024;
+const MAX_REDIRECTS = 5;
+const UA = 'free-egress/1.0 (+https://github.com/opencode2api/free-egress)';
+
+class UsageError extends Error {}
+
+function parsePositiveInt(name, raw, { min = 1, max = Number.MAX_SAFE_INTEGER } = {}) {
+  if (!/^\d+$/.test(String(raw))) throw new UsageError(`${name} must be an integer`);
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    throw new UsageError(`${name} must be between ${min} and ${max}`);
+  }
+  return value;
+}
+
+function parseArgs(argv) {
+  const opts = {
+    out: './free-egress-out',
+    seeds: '',
+    noSearch: false,
+    maxRepos: 20,
+    maxSubs: 40,
+    concurrency: 8,
+    timeoutMs: 15000,
+    mixedPort: 7890,
+    bindAddress: '127.0.0.1',
+    proxyHost: '127.0.0.1',
+    allowLan: false,
+    user: 'free',
+    password: '',
+  };
+
+  for (let i = 0; i < argv.length; i += 1) {
+    let arg = argv[i];
+    let inline;
+    const eq = arg.indexOf('=');
+    if (arg.startsWith('--') && eq !== -1) {
+      inline = arg.slice(eq + 1);
+      arg = arg.slice(0, eq);
+    }
+    const takeValue = () => {
+      if (inline !== undefined) return inline;
+      const next = argv[i + 1];
+      if (next === undefined) throw new UsageError(`missing value for ${arg}`);
+      i += 1;
+      return next;
+    };
+    const noValue = () => {
+      if (inline !== undefined) throw new UsageError(`${arg} does not take a value`);
+    };
+
+    switch (arg) {
+      case '--out':
+        opts.out = takeValue();
+        break;
+      case '--seeds':
+        opts.seeds = takeValue();
+        break;
+      case '--no-search':
+        noValue();
+        opts.noSearch = true;
+        break;
+      case '--max-repos':
+        opts.maxRepos = parsePositiveInt('--max-repos', takeValue(), { min: 0 });
+        break;
+      case '--max-subs':
+        opts.maxSubs = parsePositiveInt('--max-subs', takeValue(), { min: 0 });
+        break;
+      case '--concurrency':
+        opts.concurrency = parsePositiveInt('--concurrency', takeValue(), { min: 1, max: 64 });
+        break;
+      case '--timeout-ms':
+        opts.timeoutMs = parsePositiveInt('--timeout-ms', takeValue(), { min: 100, max: 600000 });
+        break;
+      case '--mixed-port':
+        opts.mixedPort = parsePositiveInt('--mixed-port', takeValue(), { min: 1, max: 65535 });
+        break;
+      case '--bind-address':
+        opts.bindAddress = takeValue();
+        break;
+      case '--proxy-host':
+        opts.proxyHost = takeValue();
+        break;
+      case '--allow-lan':
+        noValue();
+        opts.allowLan = true;
+        break;
+      case '--user':
+        opts.user = takeValue();
+        break;
+      case '--password':
+        opts.password = takeValue();
+        break;
+      default:
+        throw new UsageError(arg.startsWith('-') ? `unknown option ${arg}` : `unexpected argument ${arg}`);
+    }
+  }
+
+  if (!opts.out.trim()) throw new UsageError('--out must not be empty');
+  if (!opts.bindAddress.trim()) throw new UsageError('--bind-address must not be empty');
+  if (!opts.proxyHost.trim()) throw new UsageError('--proxy-host must not be empty');
+  if (!opts.user) throw new UsageError('--user must not be empty');
+  if (opts.password === '') opts.password = randomBytes(16).toString('base64url');
+  return opts;
+}
+
+function scrubMessage(err) {
+  const raw = err && typeof err === 'object' && 'message' in err ? err.message : String(err);
+  let text = String(raw ?? '');
+  const token = (process.env.GITHUB_TOKEN || '').trim();
+  if (token) text = text.split(token).join('[redacted-token]');
+  return text
+    .replace(/https?:\/\/[^\s"'<>]+/g, (match) => redactUrl(match))
+    .replace(/\s+/g, ' ')
+    .slice(0, 240);
+}
+
+async function readCapped(response, limit = MAX_BODY_BYTES) {
+  if (!response.body) {
+    const buffer = await response.arrayBuffer();
+    if (buffer.byteLength > limit) throw new Error(`response exceeds ${limit} bytes`);
+    return new TextDecoder('utf-8').decode(buffer);
+  }
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > limit) {
+        try {
+          await reader.cancel();
+        } catch {
+          // The connection is already failing; nothing useful to do.
+        }
+        throw new Error(`response exceeds ${limit} bytes`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore: the reader may already be closed after cancellation.
+    }
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder('utf-8').decode(merged);
+}
+
+// Fetch text with manual redirect handling so every hop is SSRF-checked.
+async function fetchText(rawUrl, { timeoutMs, headers = {} } = {}) {
+  let current = normalizeHttpUrl(rawUrl);
+  if (!current) throw new Error('invalid URL');
+  if (!isSafeRemoteUrl(current)) throw new Error('blocked unsafe URL');
+  let requestHeaders = { 'user-agent': UA, accept: '*/*', ...headers };
+
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+    if (!isSafeRemoteUrl(current)) throw new Error('blocked unsafe URL');
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await fetch(current, {
+        redirect: 'manual',
+        signal: controller.signal,
+        headers: requestHeaders,
+      });
+
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get('location');
+        if (location) {
+          const next = normalizeHttpUrl(location, current);
+          if (response.body) {
+            try {
+              await response.body.cancel();
+            } catch {
+              // Ignore cancellation errors on redirect bodies.
+            }
+          }
+          if (!next) throw new Error('invalid redirect location');
+          if (!isSafeRemoteUrl(next)) throw new Error('blocked unsafe redirect');
+          if (new URL(next).origin !== new URL(current).origin) {
+            requestHeaders = Object.fromEntries(
+              Object.entries(requestHeaders).filter(([key]) => key.toLowerCase() !== 'authorization'),
+            );
+          }
+          current = next;
+          continue;
+        }
+      }
+
+      if (response.status < 200 || response.status >= 300) {
+        if (response.body) {
+          try {
+            await response.body.cancel();
+          } catch {
+            // Ignore cancellation errors on rejected responses.
+          }
+        }
+        throw new Error(`HTTP ${response.status}`);
+      }
+
+      const finalUrl = normalizeHttpUrl(response.url || current);
+      if (!finalUrl) throw new Error('invalid final URL');
+      if (!isSafeRemoteUrl(finalUrl)) throw new Error('blocked unsafe final URL');
+
+      const contentType = (response.headers.get('content-type') || '').toLowerCase();
+      if (contentType.includes('text/html')) {
+        if (response.body) {
+          try {
+            await response.body.cancel();
+          } catch {
+            // Ignore cancellation errors on rejected responses.
+          }
+        }
+        throw new Error('HTML response');
+      }
+
+      const text = await readCapped(response);
+      return { text, url: finalUrl, contentType };
+    } catch (error) {
+      if (error && error.name === 'AbortError') {
+        throw new Error(`timeout after ${timeoutMs}ms`);
+      }
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw new Error('too many redirects');
+}
+
+async function mapLimit(items, limit, worker) {
+  const results = new Array(items.length);
+  let index = 0;
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    for (;;) {
+      const current = index;
+      index += 1;
+      if (current >= items.length) return;
+      results[current] = await worker(items[current], current);
+    }
+  });
+  await Promise.all(runners);
+  return results;
+}
+
+function repoKey(name) {
+  return name.toLowerCase();
+}
+
+function addRepo(list, seen, repo) {
+  if (!REPO_RE.test(repo)) return false;
+  if (repo.split('/').some((part) => part === '.' || part === '..')) return false;
+  const key = repoKey(repo);
+  if (seen.has(key)) return false;
+  seen.add(key);
+  list.push(repo);
+  return true;
+}
+
+function addUrl(list, seen, raw, base = '') {
+  const url = normalizeHttpUrl(raw, base);
+  if (!url || seen.has(url) || !isSafeRemoteUrl(url)) return false;
+  seen.add(url);
+  list.push(url);
+  return true;
+}
+
+async function loadSeedFile(path) {
+  const repos = [];
+  const urls = [];
+  const repoSeen = new Set();
+  const urlSeen = new Set();
+  let text = '';
+  try {
+    text = await readFile(path, 'utf8');
+  } catch (error) {
+    return { repos, urls, error: `cannot read seeds file: ${scrubMessage(error)}` };
+  }
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine
+      .trim()
+      .replace(/^[-*+]\s+/, '')
+      .replace(/\s+#.*$/, '')
+      .trim();
+    if (!line || line.startsWith('#')) continue;
+    const url = normalizeHttpUrl(line);
+    if (url) {
+      addUrl(urls, urlSeen, url);
+    } else {
+      addRepo(repos, repoSeen, line);
+    }
+  }
+  return { repos, urls, error: '' };
+}
+
+async function searchRepos({ timeoutMs, limit, warn }) {
+  const queries = SEARCH_QUERIES.slice();
+  const found = [];
+  const seen = new Set();
+  const token = (process.env.GITHUB_TOKEN || '').trim();
+  const headers = {
+    accept: 'application/vnd.github+json',
+    'x-github-api-version': '2022-11-28',
+  };
+  if (token) headers.authorization = `Bearer ${token}`;
+
+  for (const query of queries) {
+    if (found.length >= limit) break;
+    const endpoint = `https://api.github.com/search/repositories?q=${encodeURIComponent(query)}&sort=stars&order=desc&per_page=10`;
+    try {
+      const { text } = await fetchText(endpoint, { timeoutMs, headers });
+      let payload;
+      try {
+        payload = JSON.parse(text);
+      } catch {
+        warn('search', endpoint, 'invalid GitHub search JSON');
+        continue;
+      }
+      const items = Array.isArray(payload?.items) ? payload.items : [];
+      for (const item of items) {
+        const fullName = item && typeof item.full_name === 'string' ? item.full_name : '';
+        if (addRepo(found, seen, fullName) && found.length >= limit) break;
+      }
+    } catch (error) {
+      const message = scrubMessage(error);
+      if (/HTTP (401|403|429)/.test(message)) {
+        warn('search', endpoint, `${message}; continuing with built-in seeds`);
+        break;
+      }
+      warn('search', endpoint, message);
+    }
+  }
+  return found;
+}
+
+async function fetchReadme(repo, timeoutMs) {
+  const errors = [];
+  for (const branch of ['main', 'master']) {
+    const url = `https://raw.githubusercontent.com/${repo}/${branch}/README.md`;
+    try {
+      const { text, url: finalUrl } = await fetchText(url, { timeoutMs });
+      return { repo, url: finalUrl, text, errors };
+    } catch (error) {
+      const message = scrubMessage(error);
+      if (!/HTTP 404/.test(message)) errors.push(message);
+    }
+  }
+  return { repo, url: '', text: '', errors };
+}
+
+async function fetchSubscription(url, timeoutMs) {
+  let lastError;
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    try {
+      const { text, url: finalUrl, contentType } = await fetchText(url, { timeoutMs });
+      const result = classifySubscription(text, contentType);
+      return { url: finalUrl, result, text };
+    } catch (error) {
+      lastError = error;
+      if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, 250 * attempt));
+    }
+  }
+  throw lastError;
+}
+
+function providerHost(url) {
+  try {
+    return new URL(url).host;
+  } catch {
+    return '';
+  }
+}
+
+async function writePrivateFile(path, content) {
+  await writeFile(path, content, { mode: 0o600 });
+  await chmod(path, 0o600);
+}
+
+async function main() {
+  const argv = process.argv.slice(2);
+  if (argv.includes('--help') || argv.includes('-h')) {
+    process.stdout.write(HELP);
+    return;
+  }
+
+  const opts = parseArgs(argv);
+  const outDir = resolve(opts.out);
+  const authentication = `${opts.user}:${opts.password}`;
+  const errors = [];
+
+  const warn = (stage, url, message) => {
+    const entry = {
+      stage,
+      url: url ? redactUrl(url) : '',
+      message: scrubMessage(message),
+    };
+    if (errors.length < 100) errors.push(entry);
+    process.stderr.write(`free-egress: ${stage}: ${entry.url || '(no url)'}: ${entry.message}\n`);
+  };
+
+  const repoList = [];
+  const repoSeen = new Set();
+  const directUrls = [];
+  const directSeen = new Set();
+
+  if (opts.seeds) {
+    const seeded = await loadSeedFile(opts.seeds);
+    if (seeded.error) warn('seeds', '', seeded.error);
+    for (const repo of seeded.repos) addRepo(repoList, repoSeen, repo);
+    for (const url of seeded.urls) addUrl(directUrls, directSeen, url);
+  }
+  for (const repo of BUILTIN_REPOS) addRepo(repoList, repoSeen, repo);
+  for (const url of BUILTIN_DIRECT_URLS) addUrl(directUrls, directSeen, url);
+
+  if (!opts.noSearch && repoList.length < opts.maxRepos) {
+    const found = await searchRepos({
+      timeoutMs: opts.timeoutMs,
+      limit: opts.maxRepos,
+      warn,
+    });
+    for (const repo of found) addRepo(repoList, repoSeen, repo);
+  }
+
+  const repos = repoList.slice(0, opts.maxRepos);
+  const readmes = await mapLimit(repos, opts.concurrency, async (repo) => {
+    const readme = await fetchReadme(repo, opts.timeoutMs);
+    for (const message of readme.errors) warn('readme', `https://raw.githubusercontent.com/${repo}/`, message);
+    if (!readme.text) return { candidates: [], found: false };
+    let candidates = [];
+    try {
+      candidates = extractSubscriptionCandidates(readme.text, readme.url);
+    } catch (error) {
+      warn('candidates', readme.url, scrubMessage(error));
+    }
+    return { candidates, found: true };
+  });
+  const readmeCount = readmes.filter((item) => item.found).length;
+
+  const candidateUrls = [...directUrls];
+  const candidateSeen = new Set(candidateUrls);
+  for (const readme of readmes) {
+    for (const candidate of readme.candidates) addUrl(candidateUrls, candidateSeen, candidate);
+  }
+
+  const attempts = candidateUrls.slice(0, opts.maxSubs);
+  const fetched = await mapLimit(attempts, opts.concurrency, async (url) => {
+    try {
+      const { url: finalUrl, result, text } = await fetchSubscription(url, opts.timeoutMs);
+      return { url: finalUrl, result, text };
+    } catch (error) {
+      const message = scrubMessage(error);
+      if (errors.length < 100) {
+        errors.push({ stage: 'subscription', url: redactUrl(url), message });
+      }
+      return { url, result: { kind: 'unknown', proxyCount: 0, encoded: false, error: message } };
+    }
+  });
+
+  const valid = [];
+  const validSeen = new Set();
+  for (const item of fetched) {
+    const kind = item.result?.kind;
+    const proxyCount = Number(item.result?.proxyCount) || 0;
+    if (!item.url || !item.text || validSeen.has(item.url)) continue;
+    if (kind === 'uri-list' && proxyCount > 0) {
+      const materialized = filterMihomoUriList(item.text);
+      const filteredCount = classifySubscription(materialized).proxyCount;
+      if (filteredCount === 0) continue;
+      validSeen.add(item.url);
+      valid.push({
+        url: item.url,
+        kind,
+        proxyCount: filteredCount,
+        type: 'file',
+        text: materialized,
+      });
+    } else if (kind === 'clash' && proxyCount > 0) {
+      validSeen.add(item.url);
+      valid.push({ url: item.url, kind, proxyCount, type: 'http', text: '' });
+    }
+    if (valid.length >= opts.maxSubs) break;
+  }
+
+  await mkdir(outDir, { recursive: true, mode: 0o700 });
+  await chmod(outDir, 0o700);
+  const providersDir = join(outDir, 'providers');
+  await mkdir(providersDir, { recursive: true, mode: 0o700 });
+  await chmod(providersDir, 0o700);
+
+  const providers = valid.map((provider, index) => ({
+    name: `p${index}`,
+    type: provider.type,
+    url: provider.type === 'http' ? provider.url : '',
+    path: `providers/p${index}.yaml`,
+  }));
+
+  for (const [index, provider] of valid.entries()) {
+    if (provider.type === 'file') {
+      await writePrivateFile(join(providersDir, `p${index}.yaml`), provider.text);
+    }
+  }
+
+  const rejected = attempts.length - valid.length;
+  const report = {
+    timestamp: new Date().toISOString(),
+    counts: {
+      repos: repos.length,
+      readmes: readmeCount,
+      candidates: candidateUrls.length,
+      attempted: attempts.length,
+      valid: valid.length,
+      rejected,
+      skipped: candidateUrls.length - attempts.length,
+    },
+    providers: valid.map((provider, index) => ({
+      name: `p${index}`,
+      type: provider.type,
+      host: providerHost(provider.url),
+      kind: provider.kind,
+      proxyCount: provider.proxyCount,
+    })),
+    totalProxyCount: valid.reduce((sum, provider) => sum + provider.proxyCount, 0),
+    rejectedCount: rejected,
+    errors,
+  };
+
+  const reportPath = join(outDir, 'report.json');
+  await writePrivateFile(reportPath, `${JSON.stringify(report, null, 2)}\n`);
+
+  if (valid.length === 0) {
+    process.stderr.write(
+      `free-egress: no valid providers after ${attempts.length} attempts; see ${reportPath}\n`,
+    );
+    process.exitCode = 1;
+    return;
+  }
+
+  const mihomoYaml = buildMihomoConfig({
+    providers,
+    mixedPort: opts.mixedPort,
+    authentication,
+    bindAddress: opts.bindAddress,
+    allowLan: opts.allowLan,
+  });
+  const proxyFileBody = buildProxyFile({
+    mixedPort: opts.mixedPort,
+    authentication,
+    host: opts.proxyHost,
+  });
+
+  await writePrivateFile(join(outDir, 'mihomo.yaml'), mihomoYaml.endsWith('\n') ? mihomoYaml : `${mihomoYaml}\n`);
+  await writePrivateFile(
+    join(outDir, 'opencode2api.proxies'),
+    proxyFileBody.endsWith('\n') ? proxyFileBody : `${proxyFileBody}\n`,
+  );
+
+  process.stdout.write(
+    `free-egress: ${valid.length} providers, ${report.totalProxyCount} proxies ` +
+      `(${rejected} rejected) -> ${outDir}\n`,
+  );
+  process.exitCode = 0;
+}
+
+main().catch((error) => {
+  if (error instanceof UsageError) {
+    process.stderr.write(`free-egress: ${error.message}\n\n${HELP}`);
+    process.exitCode = 2;
+    return;
+  }
+  process.stderr.write(`free-egress: fatal: ${scrubMessage(error)}\n`);
+  process.exitCode = 1;
+});

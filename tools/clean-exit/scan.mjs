@@ -1,0 +1,560 @@
+#!/usr/bin/env node
+// Replenish the clean-exit pool in bounded batches.
+//
+// The scanner reads the mihomo ofm-outlet group through the controller, skips
+// nodes that already have an unexpired pool entry, selects a bounded candidate
+// list, and serialises judges by default because the mihomo selector is global
+// state. Each judgement is delegated to ./judge.mjs, whose only oracle is the
+// official /usr/bin/opencode client. The native broker is never started.
+
+import { spawn } from 'node:child_process';
+import { constants } from 'node:fs';
+import { access, open, mkdir, readFile, rename, unlink } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { basename, dirname, join, resolve } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+import {
+  DEFAULT_MODEL,
+  DEFAULT_SCAN_LIMIT,
+  DEFAULT_TTLS,
+  DEFAULT_TIMEOUT_MS,
+  GROUP_NAME,
+  MAX_SCAN_CONCURRENCY,
+  MAX_SCAN_LIMIT,
+  OFFICIAL_OPENCODE_BIN,
+  POOL_VERSION,
+  SCAN_ORDERS,
+  STATUSES,
+  UsageError,
+  createPool,
+  mergePoolEntries,
+  normalizePool,
+  parseExitIp,
+  parseScanArgs,
+  selectScanCandidates,
+  summarizeScanResults,
+} from './lib.mjs';
+
+const JUDGE = fileURLToPath(new URL('./judge.mjs', import.meta.url));
+const CONTROLLER_TIMEOUT_MS = 10_000;
+const MAX_GROUP_RESPONSE_BYTES = 4 * 1024 * 1024;
+const MAX_JUDGE_CAPTURE_BYTES = 256 * 1024;
+const JUDGE_MARGIN_MS = 90_000;
+const STATUS_SET = new Set(STATUSES);
+
+const HELP = `Usage: node tools/clean-exit/scan.mjs [options]
+
+Replenish the clean-exit pool in bounded batches. The scanner reads the
+${GROUP_NAME} group from the mihomo controller, skips nodes that already have an
+unexpired pool entry (fresh clean or spent/burned), selects up to --limit
+candidates, and judges each one with tools/clean-exit/judge.mjs, which uses
+only the official /usr/bin/opencode client. Verified entries are merged into
+--out atomically. The native broker is never run.
+
+Required:
+  --secret <secret>        mihomo controller secret (or MIHOMO_SECRET)
+
+Options:
+  --controller <url>       mihomo controller (default: http://127.0.0.1:17893)
+  --proxy <url>            mihomo mixed HTTP proxy (default: http://127.0.0.1:17892)
+  --proxy-auth <user:pass> proxy credentials (or CLEAN_EXIT_PROXY_AUTH)
+  --node <name>            restrict the scan to this node; repeatable
+  --limit <n>              maximum candidates per run
+                           (default: ${DEFAULT_SCAN_LIMIT}, range 1..${MAX_SCAN_LIMIT})
+  --concurrency <n>        judges in flight (default: 1, range 1..${MAX_SCAN_CONCURRENCY})
+  --order <first|random>   candidate order (default: first)
+  --model <model>          official client model (default: ${DEFAULT_MODEL})
+  --out <path>             pool file (default: ./clean-exit.json)
+  --timeout-ms <n>         per-judge official client timeout
+                           (default: ${DEFAULT_TIMEOUT_MS}, range 1000..900000)
+  --clean-ttl-ms <n>       clean entry TTL (default: ${DEFAULT_TTLS.clean} = 6 h)
+  --burned-ttl-ms <n>      burned entry TTL (default: ${DEFAULT_TTLS.burned} = 48 h)
+  -h, --help               show this help and exit without any network I/O
+
+Selector safety:
+  The ofm-outlet choice is global mihomo state. Keep --concurrency 1 (the
+  default) so each judge selects and measures one node at a time. Values above
+  1 race the selector: a judge may measure another candidate's exit IP, so a
+  verdict can be attributed to the wrong node. Never run this scanner beside a
+  rotator, the native broker, or another judge.
+
+Pool:
+  Candidates are filtered by node name against unexpired entries in --out:
+  fresh clean entries stay usable and burned/unknown entries count as spent.
+  Each judge writes a private temporary pool; the scanner then merges the
+  verified entry into --out with a same-directory atomic rename and mode 0600.
+  Controller and proxy secrets are never printed or stored.
+
+Exit status: 0 when every selected candidate produced a verdict (including no
+candidates), 2 for usage errors, 1 when the controller, pool, or any judge could
+not produce a stored verdict.
+`;
+
+function redact(value, options) {
+  let text = String(value?.message || value || 'error');
+  for (const secret of [options?.secret, options?.proxyAuth]) {
+    if (typeof secret === 'string' && secret) {
+      text = text.split(secret).join('[redacted]');
+    }
+  }
+  return text;
+}
+
+function shorten(value, max = 400) {
+  const text = String(value ?? '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return text.length > max ? `${text.slice(0, max)}...` : text;
+}
+
+function controllerEndpoint(base, path) {
+  const root = base.endsWith('/') ? base : `${base}/`;
+  return new URL(path.replace(/^\//, ''), root).toString();
+}
+
+async function readGroup(options) {
+  const response = await fetch(
+    controllerEndpoint(options.controller, `/proxies/${GROUP_NAME}`),
+    {
+      headers: { authorization: `Bearer ${options.secret}` },
+      redirect: 'error',
+      signal: AbortSignal.timeout(CONTROLLER_TIMEOUT_MS),
+    },
+  );
+
+  const text = await response.text();
+  if (!response.ok) {
+    throw new Error(
+      `mihomo controller GET /proxies/${GROUP_NAME} returned HTTP ${response.status}`,
+    );
+  }
+  if (text.length > MAX_GROUP_RESPONSE_BYTES) {
+    throw new Error(`mihomo group ${GROUP_NAME} response was too large`);
+  }
+
+  let group;
+  try {
+    group = JSON.parse(text);
+  } catch {
+    throw new Error(`mihomo controller GET /proxies/${GROUP_NAME} returned invalid JSON`);
+  }
+  if (
+    !group ||
+    typeof group !== 'object' ||
+    Array.isArray(group) ||
+    !Array.isArray(group.all) ||
+    group.all.length === 0
+  ) {
+    throw new Error(`mihomo group ${GROUP_NAME} is missing or has no nodes`);
+  }
+  return group.all;
+}
+
+async function readPool(path, now) {
+  let text;
+  try {
+    text = await readFile(path, 'utf8');
+  } catch (error) {
+    if (error?.code === 'ENOENT') return createPool(now);
+    throw error;
+  }
+
+  let raw;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    throw new Error(`${path} is not valid JSON; refusing to overwrite the pool`);
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || raw.version !== POOL_VERSION) {
+    throw new Error(`${path} is not a version ${POOL_VERSION} pool; refusing to overwrite it`);
+  }
+  return normalizePool(raw, now);
+}
+
+async function writePoolAtomic(path, pool) {
+  const directory = dirname(path);
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+
+  const temporary = join(
+    directory,
+    `.${basename(path)}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`,
+  );
+  let handle;
+  try {
+    handle = await open(temporary, 'wx', 0o600);
+    await handle.chmod(0o600);
+    await handle.writeFile(`${JSON.stringify(pool, null, 2)}\n`, 'utf8');
+    await handle.sync();
+    await handle.close();
+    handle = null;
+    await rename(temporary, path);
+  } catch (error) {
+    if (handle) {
+      try {
+        await handle.close();
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      await unlink(temporary);
+    } catch {
+      // ignore
+    }
+    throw error;
+  }
+}
+
+function tempPoolPath(outPath) {
+  return join(
+    dirname(outPath),
+    `.${basename(outPath)}.scan-${process.pid}-${randomBytes(6).toString('hex')}.json`,
+  );
+}
+
+function parseJudgeSummary(stdout) {
+  const lines = String(stdout ?? '').split(/\r?\n/);
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const line = lines[index].trim();
+    if (!line.startsWith('{')) continue;
+    try {
+      const value = JSON.parse(line);
+      if (value && typeof value === 'object' && !Array.isArray(value)) return value;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function judgeEnv(options) {
+  const env = { ...process.env };
+  delete env.MIHOMO_SECRET;
+  delete env.CLEAN_EXIT_PROXY_AUTH;
+  env.MIHOMO_SECRET = options.secret;
+  if (options.proxyAuth) env.CLEAN_EXIT_PROXY_AUTH = options.proxyAuth;
+  return env;
+}
+
+function runJudge(options, node, tempOut) {
+  const args = [
+    JUDGE,
+    '--node',
+    node,
+    '--model',
+    options.model,
+    '--controller',
+    options.controller,
+    '--proxy',
+    options.proxy,
+    '--out',
+    tempOut,
+    '--timeout-ms',
+    String(options.timeoutMs),
+    '--clean-ttl-ms',
+    String(options.cleanTtlMs),
+    '--burned-ttl-ms',
+    String(options.burnedTtlMs),
+  ];
+
+  return new Promise((resolvePromise) => {
+    let child;
+    try {
+      child = spawn(process.execPath, args, {
+        cwd: process.cwd(),
+        env: judgeEnv(options),
+        shell: false,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (error) {
+      resolvePromise({ ok: false, error: `could not start judge: ${error?.message || error}` });
+      return;
+    }
+
+    let stdout = '';
+    let stderr = '';
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let timedOut = false;
+    let overflow = false;
+    let spawnError = null;
+    let settled = false;
+    let killTimer = null;
+    const stdoutDecoder = new StringDecoder('utf8');
+    const stderrDecoder = new StringDecoder('utf8');
+
+    const finish = (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearTimeout(killTimer);
+      stdout += stdoutDecoder.end();
+      stderr += stderrDecoder.end();
+
+      if (spawnError) {
+        resolvePromise({
+          ok: false,
+          error: `could not start judge: ${spawnError?.message || spawnError}`,
+        });
+        return;
+      }
+      if (timedOut) {
+        resolvePromise({ ok: false, error: 'judge timed out' });
+        return;
+      }
+      if (overflow) {
+        resolvePromise({ ok: false, error: 'judge output exceeded the capture limit' });
+        return;
+      }
+      if (code !== 0) {
+        const detail = shorten(stderr.split(/\r?\n/).filter(Boolean).pop() || '');
+        resolvePromise({
+          ok: false,
+          error: `judge exited with code ${code}${detail ? `: ${detail}` : ''}`,
+        });
+        return;
+      }
+
+      const summary = parseJudgeSummary(stdout);
+      if (!summary) {
+        resolvePromise({ ok: false, error: 'judge printed no JSON summary' });
+        return;
+      }
+      if (!STATUS_SET.has(summary.status)) {
+        resolvePromise({ ok: false, error: 'judge summary has an invalid status' });
+        return;
+      }
+      if (summary.node !== node) {
+        resolvePromise({ ok: false, error: 'judge summary node did not match the candidate' });
+        return;
+      }
+      const ip = parseExitIp(summary.ip);
+      if (!ip) {
+        resolvePromise({ ok: false, error: 'judge summary has an invalid exit IP' });
+        return;
+      }
+      resolvePromise({
+        ok: true,
+        node,
+        status: summary.status,
+        ip,
+        reason: typeof summary.reason === 'string' ? summary.reason : '',
+      });
+    };
+
+    const terminate = () => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // already gone
+      }
+      if (!killTimer) {
+        killTimer = setTimeout(() => finish(null), 5_000);
+      }
+    };
+
+    const capture = (chunk, stream) => {
+      if (settled) return;
+      if (stream === 'stdout') {
+        stdoutBytes += chunk.length;
+        if (stdoutBytes > MAX_JUDGE_CAPTURE_BYTES) {
+          overflow = true;
+          terminate();
+          return;
+        }
+        stdout += stdoutDecoder.write(chunk);
+      } else {
+        stderrBytes += chunk.length;
+        if (stderrBytes > MAX_JUDGE_CAPTURE_BYTES) {
+          overflow = true;
+          terminate();
+          return;
+        }
+        stderr += stderrDecoder.write(chunk);
+      }
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      terminate();
+    }, options.timeoutMs + JUDGE_MARGIN_MS);
+
+    child.stdout?.on('data', (chunk) => capture(chunk, 'stdout'));
+    child.stderr?.on('data', (chunk) => capture(chunk, 'stderr'));
+    child.once('error', (error) => {
+      spawnError = error;
+      finish(null);
+    });
+    child.once('close', (code) => finish(code));
+  });
+}
+
+async function readJudgeEntry(tempOut, run, now) {
+  let text;
+  try {
+    text = await readFile(tempOut, 'utf8');
+  } catch (error) {
+    throw new Error(`judge did not write a pool entry: ${error?.message || error}`);
+  }
+
+  let raw;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    throw new Error('judge wrote an unreadable pool entry');
+  }
+
+  const pool = normalizePool(raw, now);
+  const entry = Object.values(pool.nodes).find(
+    (item) => item.ip === run.ip && item.node === run.node,
+  );
+  if (!entry) throw new Error('judge pool entry did not match its summary');
+  return entry;
+}
+
+function createPoolWriter(outPath) {
+  let chain = Promise.resolve();
+  return (entries) => {
+    const task = chain.then(async () => {
+      const now = Date.now();
+      const current = await readPool(outPath, now);
+      const merged = mergePoolEntries(current, entries, now);
+      await writePoolAtomic(outPath, merged);
+    });
+    chain = task.catch(() => {});
+    return task;
+  };
+}
+
+async function judgeCandidate(options, node, writePool) {
+  const tempOut = tempPoolPath(options.out);
+  try {
+    const run = await runJudge(options, node, tempOut);
+    if (!run.ok) return { node, failed: true, error: redact(run.error, options) };
+
+    const entry = await readJudgeEntry(tempOut, run, Date.now());
+    await writePool([entry]);
+
+    const result = { node, status: run.status, ip: run.ip };
+    if (run.reason) result.reason = run.reason;
+    return result;
+  } catch (error) {
+    return { node, failed: true, error: redact(error, options) };
+  } finally {
+    await unlink(tempOut).catch(() => {});
+  }
+}
+
+async function runWorkers(items, concurrency, worker) {
+  const results = new Array(items.length);
+  let next = 0;
+  const runners = [];
+  const count = Math.min(concurrency, items.length);
+  for (let index = 0; index < count; index += 1) {
+    runners.push(
+      (async () => {
+        while (true) {
+          const at = next;
+          next += 1;
+          if (at >= items.length) return;
+          results[at] = await worker(items[at], at);
+        }
+      })(),
+    );
+  }
+  await Promise.all(runners);
+  return results;
+}
+
+async function scan(options) {
+  await access(OFFICIAL_OPENCODE_BIN, constants.X_OK).catch(() => {
+    throw new Error(`official client is not executable: ${OFFICIAL_OPENCODE_BIN}`);
+  });
+
+  const outPath = resolve(options.out);
+  const startedAt = Date.now();
+  const existing = await readPool(outPath, startedAt);
+  const groupNodes = await readGroup(options);
+
+  const selection = selectScanCandidates({
+    groupNodes,
+    pool: existing,
+    nodes: options.nodes,
+    limit: options.limit,
+    now: startedAt,
+    order: options.order,
+  });
+  if (selection.stats.groupValid === 0) {
+    throw new Error(`mihomo group ${GROUP_NAME} has no valid node names`);
+  }
+  if (options.concurrency > 1) {
+    console.error(
+      'warning: --concurrency > 1 races the global ofm-outlet selector; ' +
+        'verdicts may be attributed to the wrong node.',
+    );
+  }
+
+  const writePool = createPoolWriter(outPath);
+  const results = await runWorkers(selection.candidates, options.concurrency, (node) =>
+    judgeCandidate(options, node, writePool),
+  );
+  const finishedAt = Date.now();
+  const summary = summarizeScanResults(results, { startedAt, finishedAt });
+
+  const report = {
+    out: outPath,
+    order: options.order,
+    concurrency: options.concurrency,
+    selection: selection.stats,
+    ...summary,
+    results,
+  };
+  process.stdout.write(`${JSON.stringify(report)}\n`);
+  return summary.failed === 0 ? 0 : 1;
+}
+
+export async function main(argv = process.argv.slice(2), env = process.env) {
+  let options;
+  try {
+    options = parseScanArgs(argv, env);
+  } catch (error) {
+    if (error instanceof UsageError) {
+      console.error(`error: ${error.message}`);
+      console.error('Try --help.');
+      return 2;
+    }
+    throw error;
+  }
+
+  if (options.help) {
+    process.stdout.write(HELP);
+    return 0;
+  }
+
+  try {
+    return await scan(options);
+  } catch (error) {
+    if (error instanceof UsageError) {
+      console.error(`error: ${error.message}`);
+      console.error('Try --help.');
+      return 2;
+    }
+    console.error(`error: ${redact(error, options)}`);
+    return 1;
+  }
+}
+
+const entryPoint = process.argv[1];
+if (entryPoint && pathToFileURL(resolve(entryPoint)).href === import.meta.url) {
+  main().then(
+    (code) => {
+      process.exitCode = code;
+    },
+    (error) => {
+      console.error(`error: ${error?.message || error}`);
+      process.exitCode = 1;
+    },
+  );
+}

@@ -1,0 +1,45 @@
+# Illustrative free-egress output. Placeholder URLs/credentials only.
+mixed-port: 7890
+bind-address: 127.0.0.1
+allow-lan: false
+authentication:
+  - "free:change-me"
+mode: rule
+log-level: warning
+
+proxy-providers:
+  p0:
+    type: http
+    url: "https://raw.githubusercontent.com/example/free-subscriptions/main/clash.yaml"
+    interval: 86400
+    path: "providers/p0.yaml"
+    health-check:
+      enable: true
+      url: "http://www.gstatic.com/generate_204"
+      interval: 300
+      timeout: 5000
+      expected-status: 204
+  p1:
+    type: http
+    url: "https://subscriptions.example.net/free/uri-list.txt"
+    interval: 86400
+    path: "providers/p1.yaml"
+    health-check:
+      enable: true
+      url: "http://www.gstatic.com/generate_204"
+      interval: 300
+      timeout: 5000
+      expected-status: 204
+
+proxy-groups:
+  - name: "ofm-outlet"
+    type: load-balance
+    strategy: round-robin
+    use:
+      - "p0"
+      - "p1"
+    url: "http://www.gstatic.com/generate_204"
+    interval: 300
+
+rules:
+  - "MATCH,ofm-outlet"

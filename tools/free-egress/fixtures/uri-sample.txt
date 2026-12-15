@@ -1,0 +1,6 @@
+# Synthetic URI subscription used by tests.
+vless://fixture-user@node1.example.com:443?security=tls&type=ws#fixture-1
+vmess://eyJ2IjoiMiIsInBzIjoiZml4dHVyZSIsImFkZCI6Im5vZGUyLmV4YW1wbGUuY29tIiwicG9ydCI6NDQzfQ==
+trojan://fixture-user@node3.example.com:443?security=tls#fixture-3
+
+vless://fixture-user@node1.example.com:443?security=tls&type=ws#fixture-1

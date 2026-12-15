@@ -20,3 +20,12 @@ coverage.out
 # Local credentials, deployment backups, and verification artifacts
 .local/
 *.availability.json
+
+# tools/native-free: built broker binary, local clean pool/state, and logs
+/native-free
+/native-free.exe
+/tools/native-free/native-free
+/tools/native-free/native-free.exe
+clean-exit.json
+.clean-exit.json.*.tmp
+native-free*.log

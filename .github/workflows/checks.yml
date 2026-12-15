@@ -33,6 +33,25 @@ jobs:
       - name: Build
         run: go build -trimpath ./cmd/opencode2api
 
+  test:
+    name: Tests (Go + Node tools)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Test Go packages
+        run: go test ./...
+      - name: Build native-free tool
+        run: go build -o /tmp/native-free ./tools/native-free
+      - name: Test Node tools
+        run: node --test tools/clean-exit/lib.test.mjs tools/free-egress/lib.test.mjs
+
   format:
     name: Formatting and WebUI syntax
     runs-on: ubuntu-latest
