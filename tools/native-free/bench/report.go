@@ -1,0 +1,351 @@
+package bench
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"sort"
+	"strings"
+)
+
+// Dependency summarizes how concentrated the observed traffic was. A single
+// live exit behind "no single proxy dependency" must surface, not hide.
+type Dependency struct {
+	DistinctProxies int     `json:"distinct_proxies"`
+	DistinctNodes   int     `json:"distinct_nodes"`
+	MaxProxyShare   float64 `json:"max_proxy_share"`
+	MaxNodeShare    float64 `json:"max_node_share"`
+	SingleProxy     bool    `json:"single_proxy"`
+	SingleNode      bool    `json:"single_node"`
+	Detail          string  `json:"detail"`
+}
+
+// AnalyzeDependency measures concentration against the scenario minimums.
+func AnalyzeDependency(sum Summary, s Scenario) Dependency {
+	s = s.normalize()
+	dep := Dependency{}
+	var totalProxies, totalNodes int
+	for _, b := range sum.PerProxy {
+		if b.Count == 0 {
+			continue
+		}
+		totalProxies += b.Count
+		dep.DistinctProxies++
+		if b.Share > dep.MaxProxyShare {
+			dep.MaxProxyShare = b.Share
+		}
+	}
+	for _, b := range sum.PerNode {
+		if b.Count == 0 {
+			continue
+		}
+		totalNodes += b.Count
+		dep.DistinctNodes++
+		if b.Share > dep.MaxNodeShare {
+			dep.MaxNodeShare = b.Share
+		}
+	}
+	minProxies := s.MinDistinctProxies
+	if minProxies < 1 {
+		minProxies = 2
+	}
+	minNodes := s.MinDistinctNodes
+	if minNodes < 1 {
+		minNodes = 2
+	}
+	if dep.DistinctProxies > 0 {
+		dep.SingleProxy = dep.DistinctProxies < minProxies || (s.MaxProxyShare < 1 && dep.MaxProxyShare > s.MaxProxyShare)
+	}
+	if dep.DistinctNodes > 0 {
+		dep.SingleNode = dep.DistinctNodes < minNodes || (s.MaxNodeShare < 1 && dep.MaxNodeShare > s.MaxNodeShare)
+	}
+	if dep.DistinctProxies == 0 && dep.DistinctNodes == 0 {
+		dep.Detail = "no proxy or node attribution observed"
+		return dep
+	}
+	dep.Detail = fmt.Sprintf("proxies=%d max share=%.4f nodes=%d max share=%.4f",
+		dep.DistinctProxies, dep.MaxProxyShare, dep.DistinctNodes, dep.MaxNodeShare)
+	return dep
+}
+
+// AffinityOptions controls SessionAffinity analysis.
+type AffinityOptions struct {
+	WarmupMs             int64 `json:"warmup_ms"`
+	MaxViolations        int   `json:"max_violations"`
+	MinSamplesPerSession int   `json:"min_samples_per_session"`
+}
+
+// AffinitySession is one client session's cross-node count.
+type AffinitySession struct {
+	Session    string   `json:"session"`
+	Samples    int      `json:"samples"`
+	Nodes      []string `json:"nodes"`
+	Violations int      `json:"violations"`
+}
+
+// AffinityResult is the verdict that a client session stayed on one node.
+type AffinityResult struct {
+	Sessions   int               `json:"sessions"`
+	Analyzed   int               `json:"analyzed"`
+	Violations int               `json:"violations"`
+	PerSession []AffinitySession `json:"per_session"`
+	Pass       bool              `json:"pass"`
+	Detail     string            `json:"detail"`
+}
+
+// AnalyzeAffinity counts how many times a client session moved between nodes.
+func AnalyzeAffinity(samples []Sample, opts AffinityOptions) AffinityResult {
+	res := AffinityResult{PerSession: []AffinitySession{}}
+	if opts.MinSamplesPerSession < 1 {
+		opts.MinSamplesPerSession = 2
+	}
+	if opts.MaxViolations < 0 {
+		opts.MaxViolations = 0
+	}
+	type acc struct {
+		nodes map[string]bool
+		order []string
+		count int
+	}
+	bySession := map[string]*acc{}
+	var order []string
+	for _, s := range samples {
+		if opts.WarmupMs > 0 && s.ScheduledMs < opts.WarmupMs {
+			continue
+		}
+		if s.Session == "" {
+			continue
+		}
+		a := bySession[s.Session]
+		if a == nil {
+			a = &acc{nodes: map[string]bool{}}
+			bySession[s.Session] = a
+			order = append(order, s.Session)
+		}
+		a.count++
+		if s.Node == "" {
+			continue
+		}
+		if !a.nodes[s.Node] {
+			a.nodes[s.Node] = true
+			a.order = append(a.order, s.Node)
+		}
+	}
+	sort.Strings(order)
+	for _, name := range order {
+		a := bySession[name]
+		row := AffinitySession{Session: name, Samples: a.count, Nodes: append([]string{}, a.order...)}
+		if len(a.order) > 1 {
+			row.Violations = len(a.order) - 1
+		}
+		res.PerSession = append(res.PerSession, row)
+	}
+	res.Sessions = len(order)
+	for _, row := range res.PerSession {
+		if row.Samples < opts.MinSamplesPerSession {
+			continue
+		}
+		res.Analyzed++
+		res.Violations += row.Violations
+	}
+	res.Pass = res.Violations <= opts.MaxViolations
+	res.Detail = fmt.Sprintf("%d sessions analyzed, %d cross-node moves", res.Analyzed, res.Violations)
+	return res
+}
+
+// Verdict is one machine-readable pass/fail row.
+type Verdict struct {
+	ID       string `json:"id"`
+	Pass     bool   `json:"pass"`
+	Expected string `json:"expected"`
+	Observed string `json:"observed"`
+}
+
+// ReportSchema names the report document.
+const ReportSchema = "opencode2api/native-free-bench-report/v1"
+
+// ReportCommands are the commands that reproduce this artifact.
+var ReportCommands = []string{
+	"go test ./tools/native-free/bench",
+	"go run ./tools/native-free/perf --plan-only --scenario 500rpm10m",
+	"go run ./tools/native-free/harness smoke --profile steady-success",
+	"BENCH_LIVE=1 go run ./tools/native-free/harness live --base-url http://127.0.0.1:8790",
+}
+
+// Report is the machine-readable evidence document.
+type Report struct {
+	Schema     string         `json:"$schema"`
+	Plan       Plan           `json:"plan"`
+	Summary    Summary        `json:"summary"`
+	Dependency Dependency     `json:"dependency"`
+	Affinity   AffinityResult `json:"affinity"`
+	Verdicts   []Verdict      `json:"verdicts"`
+	WindowMs   int64          `json:"window_ms"`
+	Commands   []string       `json:"commands"`
+}
+
+// BuildReport folds a plan and its summary into a verdict report.
+func BuildReport(plan Plan, sum Summary) Report {
+	s := plan.Scenario
+	dep := AnalyzeDependency(sum, s)
+	aff := affinityFromSummary(sum)
+	report := Report{
+		Schema:     ReportSchema,
+		Plan:       plan,
+		Summary:    sum,
+		Dependency: dep,
+		Affinity:   aff,
+		WindowMs:   sum.WindowMs,
+		Commands:   append([]string{}, ReportCommands...),
+		Verdicts:   []Verdict{},
+	}
+
+	// throughput
+	rpm := float64(s.RPM) * 0.9
+	report.Verdicts = append(report.Verdicts, Verdict{
+		ID:       "throughput",
+		Pass:     sum.Count > 0 && sum.RatePerMinute >= rpm,
+		Expected: fmt.Sprintf(">= %.0f of %d rpm over the load window", rpm, s.RPM),
+		Observed: fmt.Sprintf("%.2f rpm (%d samples, %d ms window)", sum.RatePerMinute, sum.Count, sum.WindowMs),
+	})
+
+	// error_rate
+	errors := 0
+	for outcome, n := range sum.ByOutcome {
+		if outcome.IsError() {
+			errors += n
+		}
+	}
+	rate := 0.0
+	if sum.Count > 0 {
+		rate = float64(errors) / float64(sum.Count)
+	}
+	report.Verdicts = append(report.Verdicts, Verdict{
+		ID:       "error_rate",
+		Pass:     sum.Count > 0 && rate <= s.MaxErrorRate,
+		Expected: fmt.Sprintf("error rate <= %.2f%%", s.MaxErrorRate*100),
+		Observed: fmt.Sprintf("%.2f%% (%d of %d)", rate*100, errors, sum.Count),
+	})
+
+	// latency_p99
+	report.Verdicts = append(report.Verdicts, Verdict{
+		ID:       "latency_p99",
+		Pass:     sum.Latency.Count > 0 && sum.Latency.P99Ms <= float64(s.MaxLatencyMs),
+		Expected: fmt.Sprintf("p99 latency <= %d ms", s.MaxLatencyMs),
+		Observed: fmt.Sprintf("p99=%.0f ms (n=%d)", sum.Latency.P99Ms, sum.Latency.Count),
+	})
+
+	// ttft_p99
+	if !s.Stream {
+		report.Verdicts = append(report.Verdicts, Verdict{
+			ID:       "ttft_p99",
+			Pass:     true,
+			Expected: "non-streaming scenario",
+			Observed: fmt.Sprintf("p99 ttft=%.0f ms (n=%d)", sum.TTFT.P99Ms, sum.TTFT.Count),
+		})
+	} else {
+		report.Verdicts = append(report.Verdicts, Verdict{
+			ID:       "ttft_p99",
+			Pass:     sum.TTFT.Count > 0 && sum.TTFT.P99Ms <= float64(s.TTFTTargetMs),
+			Expected: fmt.Sprintf("p99 time to first token <= %d ms", s.TTFTTargetMs),
+			Observed: fmt.Sprintf("p99=%.0f ms (n=%d)", sum.TTFT.P99Ms, sum.TTFT.Count),
+		})
+	}
+
+	// no_single_proxy / no_single_node
+	report.Verdicts = append(report.Verdicts, Verdict{
+		ID:       "no_single_proxy",
+		Pass:     !dep.SingleProxy,
+		Expected: fmt.Sprintf("at least %d distinct proxies observed", s.MinDistinctProxies),
+		Observed: fmt.Sprintf("%d proxies, max share %.4f", dep.DistinctProxies, dep.MaxProxyShare),
+	})
+	report.Verdicts = append(report.Verdicts, Verdict{
+		ID:       "no_single_node",
+		Pass:     !dep.SingleNode,
+		Expected: fmt.Sprintf("at least %d distinct nodes observed", s.MinDistinctNodes),
+		Observed: fmt.Sprintf("%d nodes, max share %.4f", dep.DistinctNodes, dep.MaxNodeShare),
+	})
+
+	// session_affinity
+	report.Verdicts = append(report.Verdicts, Verdict{
+		ID:       "session_affinity",
+		Pass:     aff.Pass,
+		Expected: "no cross-node moves within an analyzed session",
+		Observed: aff.Detail,
+	})
+
+	// quota_exhausted / rate_limited
+	report.Verdicts = append(report.Verdicts, Verdict{
+		ID:       "quota_exhausted",
+		Pass:     sum.ByOutcome[OutcomeQuotaExhausted] == 0,
+		Expected: "no upstream quota-exhaustion responses",
+		Observed: fmt.Sprintf("%d quota responses of %d samples", sum.ByOutcome[OutcomeQuotaExhausted], sum.Count),
+	})
+	report.Verdicts = append(report.Verdicts, Verdict{
+		ID:       "rate_limited",
+		Pass:     sum.ByOutcome[OutcomeRateLimited] == 0,
+		Expected: "no upstream rate-limit responses",
+		Observed: fmt.Sprintf("%d rate-limited responses of %d samples", sum.ByOutcome[OutcomeRateLimited], sum.Count),
+	})
+	return report
+}
+
+func affinityFromSummary(sum Summary) AffinityResult {
+	res := AffinityResult{PerSession: []AffinitySession{}}
+	names := make([]string, 0, len(sum.PerSession))
+	for name := range sum.PerSession {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		b := sum.PerSession[name]
+		row := AffinitySession{Session: name, Samples: b.Requests, Nodes: append([]string{}, b.Nodes...)}
+		if b.Requests > 1 && b.DistinctNodes > 1 {
+			row.Violations = b.AffinityViolations
+		}
+		res.PerSession = append(res.PerSession, row)
+	}
+	res.Sessions = len(names)
+	for _, row := range res.PerSession {
+		if row.Samples < 2 {
+			continue
+		}
+		res.Analyzed++
+		res.Violations += row.Violations
+	}
+	res.Pass = res.Violations == 0
+	res.Detail = fmt.Sprintf("%d sessions analyzed, %d cross-node moves", res.Analyzed, res.Violations)
+	return res
+}
+
+// Verdict returns the verdict with id and whether it was present.
+func (r Report) Verdict(id string) (Verdict, bool) {
+	for _, v := range r.Verdicts {
+		if v.ID == id {
+			return v, true
+		}
+	}
+	return Verdict{}, false
+}
+
+// WriteJSON emits the report as indented, machine-readable JSON.
+func (r Report) WriteJSON(w io.Writer) error {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(r)
+}
+
+// Redact removes secrets from text and caps the result at 512 bytes so no
+// credential, key or password can reach a report.
+func Redact(text string, secrets ...string) string {
+	for _, secret := range secrets {
+		if secret == "" {
+			continue
+		}
+		text = strings.ReplaceAll(text, secret, "[redacted]")
+	}
+	if len(text) > 512 {
+		text = strings.ToValidUTF8(text[:512], "")
+	}
+	return text
+}
