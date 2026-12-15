@@ -4,12 +4,11 @@
 // The scanner reads the mihomo ofm-outlet group through the controller, skips
 // nodes that already have an unexpired pool entry, selects a bounded candidate
 // list, and serialises judges by default because the mihomo selector is global
-// state. Each judgement is delegated to ./judge.mjs, whose only oracle is the
-// official /usr/bin/opencode client. The native broker is never started.
+// state. Each judgement is delegated to ./judge.mjs, which asks the already
+// running native-free broker for one real inference through the candidate.
 
 import { spawn } from 'node:child_process';
-import { constants } from 'node:fs';
-import { access, open, mkdir, readFile, rename, unlink } from 'node:fs/promises';
+import { open, mkdir, readFile, rename, unlink } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { basename, dirname, join, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
@@ -23,7 +22,6 @@ import {
   GROUP_NAME,
   MAX_SCAN_CONCURRENCY,
   MAX_SCAN_LIMIT,
-  OFFICIAL_OPENCODE_BIN,
   POOL_VERSION,
   SCAN_ORDERS,
   STATUSES,
@@ -44,6 +42,7 @@ const CONTROLLER_TIMEOUT_MS = 10_000;
 const MAX_GROUP_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_JUDGE_CAPTURE_BYTES = 256 * 1024;
 const JUDGE_MARGIN_MS = 90_000;
+const NATIVE_PROBE_TIMEOUT_MS = 5_000;
 const STATUS_SET = new Set(STATUSES);
 
 const HELP = `Usage: node tools/clean-exit/scan.mjs [options]
@@ -51,12 +50,13 @@ const HELP = `Usage: node tools/clean-exit/scan.mjs [options]
 Replenish the clean-exit pool in bounded batches. The scanner reads the
 ${GROUP_NAME} group from the mihomo controller, skips nodes that already have an
 unexpired pool entry (fresh clean or spent/burned), selects up to --limit
-candidates, and judges each one with tools/clean-exit/judge.mjs, which uses
-only the official /usr/bin/opencode client. Verified entries are merged into
---out atomically. The native broker is never run.
+candidates, and judges each one with tools/clean-exit/judge.mjs, which asks the
+native-free broker for one real inference through the candidate. Verified
+entries are merged into --out atomically.
 
 Required:
   --secret <secret>        mihomo controller secret (or MIHOMO_SECRET)
+  --native <url>           native-free broker base URL (or NATIVE_FREE_URL)
 
 Options:
   --controller <url>       mihomo controller (default: http://127.0.0.1:17893)
@@ -71,9 +71,10 @@ Options:
                            below the 10x active-IP validation target
   --active-ips <n>         exits actively carrying traffic (default: 1)
   --validation-factor <n>  margin over active IPs (default: 10, range 1..100)
-  --model <model>          official client model (default: ${DEFAULT_MODEL})
+  --model <model>          native model id (default: ${DEFAULT_MODEL})
+  --api-key <key>          native broker bearer key (or NATIVE_FREE_API_KEY)
   --out <path>             pool file (default: ./clean-exit.json)
-  --timeout-ms <n>         per-judge official client timeout
+  --timeout-ms <n>         per-judge native request timeout
                            (default: ${DEFAULT_TIMEOUT_MS}, range 1000..900000)
   --clean-ttl-ms <n>       clean entry TTL (default: ${DEFAULT_TTLS.clean} = 6 h)
   --burned-ttl-ms <n>      burned entry TTL (default: ${DEFAULT_TTLS.burned} = 48 h)
@@ -89,9 +90,10 @@ Selector safety:
 Pool:
   Candidates are filtered by node name against unexpired entries in --out:
   fresh clean entries stay usable and burned/unknown entries count as spent.
-  Each judge writes a private temporary pool; the scanner then merges the
-  verified entry into --out with a same-directory atomic rename and mode 0600.
-  Controller and proxy secrets are never printed or stored.
+  Each judge sends X-Native-Proxy to the native broker, writes a private
+  temporary pool, and the scanner merges the verified entry into --out with a
+  same-directory atomic rename and mode 0600. Secrets are never printed or
+  stored.
 
 Exit status: 0 when every selected candidate produced a verdict (including no
 candidates), 2 for usage errors, 1 when the controller, pool, or any judge could
@@ -118,6 +120,39 @@ function shorten(value, max = 400) {
 function controllerEndpoint(base, path) {
   const root = base.endsWith('/') ? base : `${base}/`;
   return new URL(path.replace(/^\//, ''), root).toString();
+}
+
+async function probeNative(options) {
+  let response;
+  try {
+    response = await fetch(controllerEndpoint(options.native, '/healthz'), {
+      redirect: 'error',
+      signal: AbortSignal.timeout(NATIVE_PROBE_TIMEOUT_MS),
+    });
+  } catch (error) {
+    throw new Error(
+      `native broker is not reachable at ${options.native}: ${error?.message || error}. ` +
+      'Start tools/native-free or pass the correct --native URL.',
+    );
+  }
+  const text = await response.text().catch(() => '');
+  if (!response.ok) {
+    throw new Error(
+      `native broker ${options.native} /healthz returned HTTP ${response.status}`,
+    );
+  }
+  let payload;
+  try {
+    payload = JSON.parse(text);
+  } catch {
+    payload = null;
+  }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new Error(
+      `native broker ${options.native} did not return a native-free health payload`,
+    );
+  }
+  return payload;
 }
 
 async function readGroup(options) {
@@ -239,8 +274,12 @@ function judgeEnv(options) {
   const env = { ...process.env };
   delete env.MIHOMO_SECRET;
   delete env.CLEAN_EXIT_PROXY_AUTH;
+  delete env.NATIVE_FREE_URL;
+  delete env.NATIVE_FREE_API_KEY;
   env.MIHOMO_SECRET = options.secret;
+  env.NATIVE_FREE_URL = options.native;
   if (options.proxyAuth) env.CLEAN_EXIT_PROXY_AUTH = options.proxyAuth;
+  if (options.apiKey) env.NATIVE_FREE_API_KEY = options.apiKey;
   return env;
 }
 
@@ -255,6 +294,8 @@ function runJudge(options, node, tempOut) {
     options.controller,
     '--proxy',
     options.proxy,
+    '--native',
+    options.native,
     '--out',
     tempOut,
     '--timeout-ms',
@@ -264,6 +305,7 @@ function runJudge(options, node, tempOut) {
     '--burned-ttl-ms',
     String(options.burnedTtlMs),
   ];
+  if (options.apiKey) args.push('--api-key', options.apiKey);
 
   return new Promise((resolvePromise) => {
     let child;
@@ -494,9 +536,7 @@ async function scan(options) {
     }
   }
 
-  await access(OFFICIAL_OPENCODE_BIN, constants.X_OK).catch(() => {
-    throw new Error(`official client is not executable: ${OFFICIAL_OPENCODE_BIN}`);
-  });
+  await probeNative(options);
 
   const outPath = resolve(options.out);
   const startedAt = Date.now();

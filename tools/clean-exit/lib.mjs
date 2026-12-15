@@ -1,18 +1,20 @@
 // Pure, dependency-free helpers for the clean-exit oracle.
 //
-// A "clean" exit means the official OpenCode client succeeded through that
-// exit: it exited 0 and emitted at least one non-empty `text` JSON event.
-// Everything else is either "burned" (429 / Free usage limit) or "unknown".
-// This module has no I/O and no network so the tests can run offline.
+// A "clean" exit means the native-free broker completed a real upstream
+// request through that exit: the broker returned HTTP 200 with a non-empty
+// assistant text. Everything else is either "burned" (429 / quota) or
+// "unknown" (timeout, transport failure, malformed response, ...). This module
+// has no I/O and no network so the tests can run offline.
 
 import { isIP } from 'node:net';
 
 export const POOL_VERSION = 1;
 export const GROUP_NAME = 'ofm-outlet';
-export const OFFICIAL_OPENCODE_BIN = '/usr/bin/opencode';
-export const DEFAULT_MODEL = 'opencode/deepseek-v4.1-flash-free';
+export const DEFAULT_MODEL = 'deepseek-v4.1-flash-free';
 export const DEFAULT_CONTROLLER = 'http://127.0.0.1:17893';
 export const DEFAULT_PROXY = 'http://127.0.0.1:17892';
+export const NATIVE_FREE_URL_ENV = 'NATIVE_FREE_URL';
+export const NATIVE_FREE_API_KEY_ENV = 'NATIVE_FREE_API_KEY';
 export const DEFAULT_OUT = './clean-exit.json';
 export const DEFAULT_TIMEOUT_MS = 180_000;
 export const MIN_TIMEOUT_MS = 1_000;
@@ -136,6 +138,15 @@ export function validateProxyAuth(value) {
   return value;
 }
 
+/**
+ * Optional native-free broker bearer key. Empty disables local auth.
+ * @param {unknown} value
+ * @returns {string}
+ */
+export function validateApiKey(value) {
+  return validateProxyAuth(value);
+}
+
 function validateHttpBase(value, label, protocols) {
   if (typeof value !== 'string' || !value.trim()) {
     throw new UsageError(`${label} must be a non-empty URL`);
@@ -165,6 +176,21 @@ function validateHttpBase(value, label, protocols) {
  */
 export function validateControllerUrl(value) {
   return validateHttpBase(value, '--controller', ['http:', 'https:']);
+}
+
+/**
+ * The native-free broker is a local HTTP service. Require an explicit base URL
+ * (or NATIVE_FREE_URL) so a missing native path fails clearly before any work.
+ * @param {unknown} value
+ * @returns {string}
+ */
+export function validateNativeUrl(value) {
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new UsageError(
+      `--native is required (${NATIVE_FREE_URL_ENV} may be set instead): native-free broker base URL`,
+    );
+  }
+  return validateHttpBase(value, '--native', ['http:', 'https:']);
 }
 
 /**
@@ -222,6 +248,12 @@ export function parseArgs(argv, env = {}) {
     node: '',
     model: DEFAULT_MODEL,
     controller: DEFAULT_CONTROLLER,
+    native:
+      typeof env[NATIVE_FREE_URL_ENV] === 'string' ? env[NATIVE_FREE_URL_ENV] : '',
+    apiKey:
+      typeof env[NATIVE_FREE_API_KEY_ENV] === 'string'
+        ? env[NATIVE_FREE_API_KEY_ENV]
+        : '',
     secret: typeof env.MIHOMO_SECRET === 'string' ? env.MIHOMO_SECRET : '',
     proxy: DEFAULT_PROXY,
     proxyAuth:
@@ -259,6 +291,12 @@ export function parseArgs(argv, env = {}) {
         break;
       case '--controller':
         options.controller = value;
+        break;
+      case '--native':
+        options.native = value;
+        break;
+      case '--api-key':
+        options.apiKey = value;
         break;
       case '--secret':
         options.secret = value;
@@ -308,6 +346,8 @@ export function parseArgs(argv, env = {}) {
   options.node = node;
   options.model = model;
   options.secret = secret;
+  options.native = validateNativeUrl(options.native);
+  options.apiKey = validateApiKey(options.apiKey);
   options.controller = validateControllerUrl(options.controller);
   options.proxy = validateProxyUrl(options.proxy);
   options.proxyAuth = validateProxyAuth(options.proxyAuth);
@@ -337,6 +377,12 @@ export function parseScanArgs(argv, env = {}) {
     nodes: [],
     model: DEFAULT_MODEL,
     controller: DEFAULT_CONTROLLER,
+    native:
+      typeof env[NATIVE_FREE_URL_ENV] === 'string' ? env[NATIVE_FREE_URL_ENV] : '',
+    apiKey:
+      typeof env[NATIVE_FREE_API_KEY_ENV] === 'string'
+        ? env[NATIVE_FREE_API_KEY_ENV]
+        : '',
     secret: typeof env.MIHOMO_SECRET === 'string' ? env.MIHOMO_SECRET : '',
     proxy: DEFAULT_PROXY,
     proxyAuth:
@@ -384,6 +430,12 @@ export function parseScanArgs(argv, env = {}) {
         break;
       case '--controller':
         options.controller = value;
+        break;
+      case '--native':
+        options.native = value;
+        break;
+      case '--api-key':
+        options.apiKey = value;
         break;
       case '--secret':
         options.secret = value;
@@ -462,6 +514,8 @@ export function parseScanArgs(argv, env = {}) {
   options.nodes = nodes;
   options.model = model;
   options.secret = secret;
+  options.native = validateNativeUrl(options.native);
+  options.apiKey = validateApiKey(options.apiKey);
   options.controller = validateControllerUrl(options.controller);
   options.proxy = validateProxyUrl(options.proxy);
   options.proxyAuth = validateProxyAuth(options.proxyAuth);
@@ -852,54 +906,9 @@ export function summarizeScanResults(results, options = {}) {
   return summary;
 }
 
-/**
- * @param {unknown} entry
- * @returns {boolean}
- */
-export function isOfficialTextEvent(entry) {
-  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
-  if (entry.type !== 'text') return false;
-  const part = entry.part;
-  if (!part || typeof part !== 'object' || Array.isArray(part)) return false;
-  if (part.type !== undefined && part.type !== 'text') return false;
-  return typeof part.text === 'string';
-}
-
-/**
- * Parse newline-delimited OpenCode `--format json` output. Non-JSON log lines
- * are ignored; lines that start with `{` but do not parse are reported as
- * malformed so callers can distinguish noise from a truncated event.
- * @param {unknown} stdout
- * @returns {{events: object[], malformed: {line: string, error: string}[], text: string}}
- */
-export function parseOpencodeJsonLines(stdout) {
-  const events = [];
-  const malformed = [];
-  let text = '';
-
-  for (const rawLine of String(stdout ?? '').split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line.startsWith('{')) continue;
-    let event;
-    try {
-      event = JSON.parse(line);
-    } catch (error) {
-      malformed.push({ line, error: String(error?.message || error) });
-      continue;
-    }
-    if (!event || typeof event !== 'object' || Array.isArray(event)) {
-      malformed.push({ line, error: 'expected a JSON object' });
-      continue;
-    }
-    events.push(event);
-    if (isOfficialTextEvent(event)) text += event.part.text;
-  }
-
-  return { events, malformed, text };
-}
-
 const BURN_PATTERNS = [
   /free usage limit/i,
+  /\bquota\b/i,
   /\busage limit (?:reached|exceeded)\b/i,
   /\b429\b/,
   /\btoo many requests\b/i,
@@ -915,55 +924,128 @@ export function hasBurnMarker(output) {
   return BURN_PATTERNS.some((pattern) => pattern.test(value));
 }
 
+function contentFromChoice(choice) {
+  if (!choice || typeof choice !== 'object' || Array.isArray(choice)) return '';
+  const message = choice.message || choice.delta;
+  if (!message || typeof message !== 'object' || Array.isArray(message)) return '';
+  return typeof message.content === 'string' ? message.content : '';
+}
+
+function parseSsePayloads(body) {
+  const chunks = [];
+  let malformed = 0;
+  for (const rawLine of String(body ?? '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line.startsWith('data:')) continue;
+    const payload = line.slice(5).trim();
+    if (!payload || payload === '[DONE]') continue;
+    try {
+      const value = JSON.parse(payload);
+      if (value && typeof value === 'object' && !Array.isArray(value)) chunks.push(value);
+      else malformed += 1;
+    } catch {
+      malformed += 1;
+    }
+  }
+  return { chunks, malformed };
+}
+
 /**
- * Classify the official client's result. The clean check comes first and is
- * deliberately strict: exit 0 plus at least one non-empty official text event.
- * @param {{code?: number|null, stdout?: string, stderr?: string,
- *          timedOut?: boolean, overflow?: boolean, spawnError?: unknown}} result
- * @returns {{status: 'clean'|'burned'|'unknown', reason: string, text: string,
- *            eventCount: number, malformedCount: number}}
+ * Parse one native-free chat response body. The broker collapses upstream SSE
+ * to a `chat.completion` for non-streaming clients when possible, but it
+ * forwards SSE unchanged when collapse fails, so both shapes are accepted.
+ * @param {unknown} body
+ * @param {unknown} [contentType]
+ * @returns {{text: string, chunks: number, malformed: number, sse: boolean}}
  */
-export function classifyOpencodeResult(result = {}) {
-  const stdout = typeof result.stdout === 'string' ? result.stdout : '';
-  const stderr = typeof result.stderr === 'string' ? result.stderr : '';
-  const parsed = parseOpencodeJsonLines(stdout);
-  const text = parsed.text;
+export function parseNativeResponse(body, contentType = '') {
+  const raw = typeof body === 'string' ? body : '';
+  const looksSse =
+    /text\/event-stream/i.test(String(contentType ?? '')) ||
+    /(^|\n)\s*data:/.test(raw);
+
+  if (looksSse) {
+    const { chunks, malformed } = parseSsePayloads(raw);
+    let text = '';
+    for (const chunk of chunks) {
+      if (Array.isArray(chunk.choices)) {
+        for (const choice of chunk.choices) text += contentFromChoice(choice);
+      }
+    }
+    return { text, chunks: chunks.length, malformed, sse: true };
+  }
+
+  let value;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return { text: '', chunks: 0, malformed: raw.trim() ? 1 : 0, sse: false };
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return { text: '', chunks: 0, malformed: 1, sse: false };
+  }
+  let text = '';
+  let chunks = 0;
+  if (Array.isArray(value.choices)) {
+    chunks = value.choices.length;
+    for (const choice of value.choices) text += contentFromChoice(choice);
+  }
+  return { text, chunks, malformed: 0, sse: false };
+}
+
+/**
+ * Classify a native-free broker response. The contract is deliberately strict:
+ * - clean  only for HTTP 200 plus non-empty assistant text;
+ * - burned for HTTP 429 or a quota/usage-limit marker anywhere in the body;
+ * - unknown for timeouts, transport failures, overflow, other statuses, or an
+ *   empty/malformed 200 body.
+ * @param {{status?: number|null, body?: string, contentType?: string,
+ *          timedOut?: boolean, overflow?: boolean, networkError?: unknown}} result
+ * @returns {{status: 'clean'|'burned'|'unknown', reason: string, text: string,
+ *            chunks: number, malformed: number}}
+ */
+export function classifyNativeResult(result = {}) {
+  const body = typeof result.body === 'string' ? result.body : '';
+  const parsed = parseNativeResponse(body, result.contentType);
   const common = {
-    text,
-    eventCount: parsed.events.length,
-    malformedCount: parsed.malformed.length,
+    text: parsed.text,
+    chunks: parsed.chunks,
+    malformed: parsed.malformed,
   };
 
   if (
     !result.timedOut &&
     !result.overflow &&
-    !result.spawnError &&
-    result.code === 0 &&
-    text.trim().length > 0
+    !result.networkError &&
+    result.status === 200 &&
+    parsed.text.trim().length > 0
   ) {
     return {
       status: 'clean',
-      reason: 'official client exited 0 with a non-empty text event',
+      reason: 'native broker returned 200 with non-empty text',
       ...common,
     };
   }
 
-  if (hasBurnMarker(`${stdout}\n${stderr}`)) {
+  if (result.status === 429 || hasBurnMarker(body)) {
     return {
       status: 'burned',
-      reason: 'official client reported 429 / Free usage limit',
+      reason: 'native broker reported 429 or a quota/usage limit',
       ...common,
     };
   }
 
   let reason;
-  if (result.timedOut) reason = 'official client timed out';
-  else if (result.overflow) reason = 'official client output exceeded the capture limit';
-  else if (result.spawnError) reason = 'could not start the official client';
-  else if (result.code === null || result.code === undefined) {
-    reason = 'official client did not exit normally';
-  } else if (result.code !== 0) reason = 'official client exited non-zero';
-  else reason = 'official client produced no non-empty text event';
+  if (result.timedOut) reason = 'native request timed out';
+  else if (result.overflow) reason = 'native response exceeded the capture limit';
+  else if (result.networkError) reason = 'native request failed before a response';
+  else if (result.status === null || result.status === undefined) {
+    reason = 'native request did not return an HTTP status';
+  } else if (result.status !== 200) {
+    reason = `native broker returned HTTP ${result.status}`;
+  } else {
+    reason = 'native response contained no non-empty text';
+  }
 
   return { status: 'unknown', reason, ...common };
 }

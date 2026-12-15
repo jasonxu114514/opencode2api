@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import http from 'node:http';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -9,9 +10,8 @@ import {
   DEFAULT_TTLS,
   MAX_SCAN_CONCURRENCY,
   MAX_SCAN_LIMIT,
-  OFFICIAL_OPENCODE_BIN,
   buildPoolEntry,
-  classifyOpencodeResult,
+  classifyNativeResult,
   createPool,
   isEntryExpired,
   isValidIp,
@@ -20,7 +20,7 @@ import {
   normalizePool,
   parseArgs,
   parseExitIp,
-  parseOpencodeJsonLines,
+  parseNativeResponse,
   parseScanArgs,
   selectCleanEntries,
   cleanEntryCount,
@@ -30,15 +30,27 @@ import {
   summarizeScanResults,
   ttlForStatus,
 } from './lib.mjs';
+import { probeNative, runNative } from './judge.mjs';
 
-const textEvent = (text) => JSON.stringify({ type: 'text', part: { type: 'text', text } });
-const result = (overrides = {}) => ({
-  code: 0,
-  stdout: '',
-  stderr: '',
+const completion = (text) =>
+  JSON.stringify({
+    object: 'chat.completion',
+    choices: [{ index: 0, message: { role: 'assistant', content: text } }],
+  });
+const sse = (text) =>
+  [
+    `data: ${JSON.stringify({ choices: [{ index: 0, delta: { role: 'assistant', content: text } }] })}`,
+    '',
+    'data: [DONE]',
+    '',
+  ].join('\n');
+const nativeResult = (overrides = {}) => ({
+  status: 200,
+  body: completion('OK'),
+  contentType: 'application/json',
   timedOut: false,
   overflow: false,
-  spawnError: null,
+  networkError: null,
   ...overrides,
 });
 const JUDGE = fileURLToPath(new URL('./judge.mjs', import.meta.url));
@@ -66,86 +78,137 @@ const lcg = (seed) => () => {
   return seed / 2 ** 32;
 };
 
-test('parseOpencodeJsonLines extracts only official text events and reports malformed JSON', () => {
-  const stdout = [
-    JSON.stringify({ type: 'step_start', part: { type: 'step-start' } }),
-    textEvent('O'),
-    textEvent('K'),
-    JSON.stringify({ type: 'reasoning', part: { type: 'reasoning', text: 'IGNORED' } }),
-    'plain log line',
-    '{"broken":',
-    textEvent(''),
+test('parseNativeResponse accepts collapsed completions and forwarded SSE', () => {
+  assert.equal(parseNativeResponse(completion('OK'), 'application/json').text, 'OK');
+  assert.equal(parseNativeResponse(sse('OK'), 'text/event-stream').text, 'OK');
+  assert.equal(parseNativeResponse(sse('OK'), '').text, 'OK');
+  assert.equal(parseNativeResponse(completion('O'), '').chunks, 1);
+
+  const malformed = parseNativeResponse('{"broken":', 'application/json');
+  assert.equal(malformed.text, '');
+  assert.equal(malformed.malformed, 1);
+
+  const brokenChunks = [
+    'data: {"choices":[{"delta":{"content":"O"}}]}',
+    'data: {broken}',
+    '',
   ].join('\n');
-
-  const parsed = parseOpencodeJsonLines(stdout);
-  assert.equal(parsed.text, 'OK');
-  assert.equal(parsed.events.length, 5);
-  assert.equal(parsed.malformed.length, 1);
-  assert.match(parsed.malformed[0].error, /JSON/i);
+  const parsed = parseNativeResponse(brokenChunks, 'text/event-stream');
+  assert.equal(parsed.text, 'O');
+  assert.equal(parsed.malformed, 1);
+  assert.equal(parsed.sse, true);
 });
 
-test('clean requires an official text event, exit 0, and non-empty text', () => {
-  assert.equal(classifyOpencodeResult(result({ stdout: textEvent('OK') })).status, 'clean');
-  assert.equal(classifyOpencodeResult(result({ stdout: textEvent('') })).status, 'unknown');
-  assert.equal(classifyOpencodeResult(result({ stdout: textEvent('   ') })).status, 'unknown');
-  assert.equal(classifyOpencodeResult(result({ stdout: 'OK\n' })).status, 'unknown');
-  assert.equal(classifyOpencodeResult(result({ stderr: 'OK\n' })).status, 'unknown');
+test('clean requires native HTTP 200 with non-empty assistant text', () => {
+  assert.equal(classifyNativeResult(nativeResult()).status, 'clean');
+  assert.equal(classifyNativeResult(nativeResult({ body: completion('') })).status, 'unknown');
+  assert.equal(classifyNativeResult(nativeResult({ body: completion('   ') })).status, 'unknown');
+  assert.equal(classifyNativeResult(nativeResult({ body: sse('OK') })).status, 'clean');
+  assert.equal(classifyNativeResult(nativeResult({ body: 'OK\n' })).status, 'unknown');
+  assert.equal(classifyNativeResult(nativeResult({ body: '' })).status, 'unknown');
+  assert.equal(classifyNativeResult(nativeResult({ status: 201 })).status, 'unknown');
   assert.equal(
-    classifyOpencodeResult(result({ code: 1, stdout: textEvent('OK') })).status,
-    'unknown',
-  );
-  assert.equal(
-    classifyOpencodeResult(result({ code: 0, stdout: textEvent('OK'), timedOut: true })).status,
+    classifyNativeResult(nativeResult({ timedOut: true })).status,
     'unknown',
   );
 });
 
-test('official-only acceptance rejects non-official shapes even when a body says OK', () => {
-  const nonOfficial = [
-    JSON.stringify({ type: 'tool', part: { text: 'OK' } }),
-    JSON.stringify({ type: 'text', part: { type: 'reasoning', text: 'OK' } }),
-    JSON.stringify({ type: 'text', text: 'OK' }),
-    JSON.stringify({ result: 'OK' }),
-    '50.7.95.228 is reachable',
-  ];
-  for (const stdout of nonOfficial) {
-    assert.equal(classifyOpencodeResult(result({ stdout })).status, 'unknown', stdout);
+test('native 429 and quota/usage markers are burned; other failures stay unknown', () => {
+  assert.equal(
+    classifyNativeResult(
+      nativeResult({ status: 429, body: '{"error":{"message":"Free usage limit reached"}}' }),
+    ).status,
+    'burned',
+  );
+  assert.equal(
+    classifyNativeResult(nativeResult({ status: 429, body: 'too many requests' })).status,
+    'burned',
+  );
+  assert.equal(
+    classifyNativeResult(nativeResult({ status: 429, body: '' })).status,
+    'burned',
+  );
+  assert.equal(
+    classifyNativeResult(nativeResult({ status: 502, body: 'upstream request failed' })).status,
+    'unknown',
+  );
+  assert.equal(
+    classifyNativeResult(nativeResult({ status: 401, body: 'unauthorized' })).status,
+    'unknown',
+  );
+  assert.equal(
+    classifyNativeResult(nativeResult({ networkError: new Error('ECONNRESET') })).status,
+    'unknown',
+  );
+  assert.equal(
+    classifyNativeResult(nativeResult({ overflow: true, body: completion('OK') })).status,
+    'unknown',
+  );
+  assert.equal(
+    classifyNativeResult(nativeResult({ status: null, body: '' })).status,
+    'unknown',
+  );
+});
+
+test('native HTTP fixture verifies X-Native-Proxy, auth, and 429 classification', async () => {
+  const seen = [];
+  let mode = 'ok';
+  const server = http.createServer((request, response) => {
+    if (request.url === '/healthz') {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ status: 'ok' }));
+      return;
+    }
+    let raw = '';
+    request.on('data', (chunk) => {
+      raw += chunk;
+    });
+    request.on('end', () => {
+      seen.push({
+        path: request.url,
+        proxy: request.headers['x-native-proxy'],
+        authorization: request.headers.authorization,
+        body: JSON.parse(raw),
+      });
+      if (mode === '429') {
+        response.writeHead(429, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ error: { message: 'Free usage limit reached' } }));
+        return;
+      }
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(completion('OK'));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const native = `http://127.0.0.1:${server.address().port}`;
+  const options = {
+    native,
+    proxy: 'http://127.0.0.1:17892',
+    proxyAuth: 'user:pass',
+    apiKey: 'fixture-key',
+    model: DEFAULT_MODEL,
+    timeoutMs: 5_000,
+  };
+
+  try {
+    assert.equal((await probeNative(options)).status, 'ok');
+
+    const clean = await runNative(options);
+    assert.equal(clean.status, 200);
+    assert.equal(classifyNativeResult(clean).status, 'clean');
+    assert.equal(seen[0].path, '/v1/chat/completions');
+    assert.equal(seen[0].proxy, 'http://user:pass@127.0.0.1:17892');
+    assert.equal(seen[0].authorization, 'Bearer fixture-key');
+    assert.equal(seen[0].body.stream, false);
+    assert.equal(seen[0].body.messages[0].content, 'Reply exactly: OK');
+
+    mode = '429';
+    const burned = await runNative(options);
+    assert.equal(burned.status, 429);
+    assert.equal(classifyNativeResult(burned).status, 'burned');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
   }
-  assert.equal(OFFICIAL_OPENCODE_BIN, '/usr/bin/opencode');
-  assert.equal(parseArgs(['--node', 'n', '--secret', 's']).opencodeBin, undefined);
-});
-
-test('429 and Free usage limit are burned; other failures stay unknown', () => {
-  assert.equal(
-    classifyOpencodeResult(result({ code: 1, stderr: 'Error: Free usage limit reached' })).status,
-    'burned',
-  );
-  assert.equal(
-    classifyOpencodeResult(result({ code: 1, stdout: 'HTTP 429 Too Many Requests' })).status,
-    'burned',
-  );
-  assert.equal(
-    classifyOpencodeResult(result({ code: 1, stderr: 'status code: 429' })).status,
-    'burned',
-  );
-  assert.equal(
-    classifyOpencodeResult(result({ code: 1, stderr: 'Model unavailable: deepseek' })).status,
-    'unknown',
-  );
-  assert.equal(classifyOpencodeResult(result({ code: null })).status, 'unknown');
-  assert.equal(classifyOpencodeResult(result({ timedOut: true })).status, 'unknown');
-  assert.equal(
-    classifyOpencodeResult(result({ overflow: true, stdout: textEvent('OK') })).status,
-    'unknown',
-  );
-  assert.equal(
-    classifyOpencodeResult(result({ spawnError: new Error('ENOENT') })).status,
-    'unknown',
-  );
-  assert.equal(
-    classifyOpencodeResult(result({ timedOut: true, stderr: 'Free usage limit reached' })).status,
-    'burned',
-  );
 });
 
 test('IP validation accepts literal IPv4/IPv6 and rejects annotation or multi-line output', () => {
@@ -286,45 +349,122 @@ test('pool normalization drops malformed pools, mismatched keys, and bad entries
   assert.deepEqual(normalizePool(mismatched, now).nodes, {});
 });
 
-test('parseArgs uses safe defaults, validates required flags, and supports --flag=value', () => {
-  const parsed = parseArgs(['--node', 'node A', '--secret', 's'], {});
+test('parseArgs uses safe defaults, requires the native path, and supports --flag=value', () => {
+  const native = 'http://127.0.0.1:18089';
+  const parsed = parseArgs(
+    ['--node', 'node A', '--secret', 's', '--native', native],
+    {},
+  );
   assert.equal(parsed.help, undefined);
   assert.equal(parsed.node, 'node A');
   assert.equal(parsed.model, DEFAULT_MODEL);
+  assert.equal(parsed.native, native);
   assert.equal(parsed.controller, 'http://127.0.0.1:17893');
   assert.equal(parsed.proxy, 'http://127.0.0.1:17892');
   assert.equal(parsed.out, './clean-exit.json');
   assert.equal(parsed.timeoutMs, 180_000);
 
   const equals = parseArgs(
-    ['--node=n', '--secret=s', '--proxy-auth=user:pass', '--timeout-ms=5000'],
+    [
+      '--node=n',
+      '--secret=s',
+      '--proxy-auth=user:pass',
+      '--native=http://127.0.0.1:18089',
+      '--api-key=k',
+      '--timeout-ms=5000',
+    ],
     {},
   );
   assert.equal(equals.node, 'n');
   assert.equal(equals.secret, 's');
+  assert.equal(equals.native, native);
+  assert.equal(equals.apiKey, 'k');
   assert.equal(equals.proxyAuth, 'user:pass');
   assert.equal(equals.timeoutMs, 5_000);
 
-  assert.equal(parseArgs(['--node', 'n'], { MIHOMO_SECRET: 'env-secret' }).secret, 'env-secret');
   assert.equal(
-    parseArgs(['--node', 'n'], { MIHOMO_SECRET: 's', CLEAN_EXIT_PROXY_AUTH: 'u:p' }).proxyAuth,
-    'u:p',
+    parseArgs(['--node', 'n'], {
+      MIHOMO_SECRET: 'env-secret',
+      NATIVE_FREE_URL: 'http://127.0.0.1:18090',
+    }).native,
+    'http://127.0.0.1:18090',
+  );
+  assert.equal(
+    parseArgs(['--node', 'n'], {
+      MIHOMO_SECRET: 's',
+      NATIVE_FREE_URL: native,
+      CLEAN_EXIT_PROXY_AUTH: 'u:p',
+      NATIVE_FREE_API_KEY: 'env-key',
+    }).apiKey,
+    'env-key',
   );
 
-  assert.throws(() => parseArgs(['--secret', 's'], {}), /--node/);
-  assert.throws(() => parseArgs(['--node', 'n'], {}), /--secret/);
-  assert.throws(() => parseArgs(['--node', 'n', '--secret', 's', '--bogus', 'x'], {}), /unknown/);
-  assert.throws(() => parseArgs(['--node', 'n', '--secret', 's', 'extra'], {}), /unexpected/);
+  assert.throws(() => parseArgs(['--secret', 's', '--native', native], {}), /--node/);
+  assert.throws(() => parseArgs(['--node', 'n', '--native', native], {}), /--secret/);
   assert.throws(
-    () => parseArgs(['--node', 'n', '--secret', 's', '--model', 'bad model'], {}),
+    () => parseArgs(['--node', 'n', '--secret', 's'], {}),
+    /--native is required/,
+  );
+  assert.throws(
+    () => parseArgs(['--node', 'n', '--secret', 's', '--native', 'file:///broker'], {}),
+    /--native/,
+  );
+  assert.throws(
+    () =>
+      parseArgs(
+        ['--node', 'n', '--secret', 's', '--native', native, '--bogus', 'x'],
+        {},
+      ),
+    /unknown/,
+  );
+  assert.throws(
+    () =>
+      parseArgs(
+        ['--node', 'n', '--secret', 's', '--native', native, 'extra'],
+        {},
+      ),
+    /unexpected/,
+  );
+  assert.throws(
+    () =>
+      parseArgs(
+        ['--node', 'n', '--secret', 's', '--native', native, '--model', 'bad model'],
+        {},
+      ),
     /--model/,
   );
   assert.throws(
-    () => parseArgs(['--node', 'n', '--secret', 's', '--controller', 'file:///x'], {}),
+    () =>
+      parseArgs(
+        [
+          '--node',
+          'n',
+          '--secret',
+          's',
+          '--native',
+          native,
+          '--controller',
+          'file:///x',
+        ],
+        {},
+      ),
     /--controller/,
   );
   assert.throws(
-    () => parseArgs(['--node', 'n', '--secret', 's', '--proxy', 'http://127.0.0.1:1/path'], {}),
+    () =>
+      parseArgs(
+        [
+          '--node',
+          'n',
+          '--secret',
+          's',
+          '--native',
+          native,
+          '--proxy',
+          'http://127.0.0.1:1/path',
+        ],
+        {},
+      ),
     /--proxy/,
   );
   assert.throws(
@@ -335,6 +475,8 @@ test('parseArgs uses safe defaults, validates required flags, and supports --fla
           'n',
           '--secret',
           's',
+          '--native',
+          native,
           '--clean-ttl-ms',
           '1000',
           '--burned-ttl-ms',
@@ -346,6 +488,30 @@ test('parseArgs uses safe defaults, validates required flags, and supports --fla
   );
   assert.deepEqual(parseArgs(['--help'], {}), { help: true });
   assert.deepEqual(parseArgs(['--bogus', '--help'], {}), { help: true });
+});
+
+test('judge and scan reject a missing native path with a clear usage error', () => {
+  for (const script of [JUDGE, SCAN]) {
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.NATIVE_FREE_URL;
+    delete cleanEnv.NATIVE_FREE_API_KEY;
+    const args =
+      script === JUDGE
+        ? ['--node', 'n', '--secret', 's']
+        : ['--secret', 's'];
+    const run = spawnSync(process.execPath, [script, ...args], {
+      encoding: 'utf8',
+      timeout: 20_000,
+      env: {
+        ...cleanEnv,
+        HTTP_PROXY: 'http://127.0.0.1:9',
+        HTTPS_PROXY: 'http://127.0.0.1:9',
+      },
+    });
+    assert.equal(run.status, 2, run.stderr);
+    assert.match(run.stderr, /--native is required/);
+    assert.match(run.stderr, /NATIVE_FREE_URL/);
+  }
 });
 
 test('judge --help exits 0 without requiring flags, credentials, or a reachable proxy', () => {
@@ -366,9 +532,10 @@ test('judge --help exits 0 without requiring flags, credentials, or a reachable 
   assert.match(run.stdout, /--node/);
   assert.match(run.stdout, /--controller/);
   assert.match(run.stdout, /--secret/);
+  assert.match(run.stdout, /--native/);
   assert.match(run.stdout, /--out/);
   assert.match(run.stdout, /ofm-outlet/);
-  assert.match(run.stdout, /official/i);
+  assert.match(run.stdout, /X-Native-Proxy/);
   assert.ok(!run.stdout.includes('help-test-secret'));
   assert.ok(!run.stderr.includes('help-test-secret'));
   assert.ok(!run.stdout.includes('help-test-auth'));
@@ -552,12 +719,20 @@ test('scan summary counts verdicts, failures, and elapsed time', () => {
 });
 
 test('parseScanArgs defaults, repeatable --node, and bounded scan flags', () => {
+  const native = 'http://127.0.0.1:18089';
+  const env = (overrides = {}) => ({
+    MIHOMO_SECRET: 's',
+    NATIVE_FREE_URL: native,
+    ...overrides,
+  });
   const parsed = parseScanArgs([], {
     MIHOMO_SECRET: 'scan-secret',
+    NATIVE_FREE_URL: native,
     CLEAN_EXIT_PROXY_AUTH: 'user:pass',
   });
   assert.deepEqual(parsed.nodes, []);
   assert.equal(parsed.secret, 'scan-secret');
+  assert.equal(parsed.native, native);
   assert.equal(parsed.proxyAuth, 'user:pass');
   assert.equal(parsed.limit, DEFAULT_SCAN_LIMIT);
   assert.equal(parsed.concurrency, 1);
@@ -572,6 +747,10 @@ test('parseScanArgs defaults, repeatable --node, and bounded scan flags', () => 
       '--node=A',
       '--node',
       'B',
+      '--native',
+      native,
+      '--api-key',
+      'k',
       '--limit',
       '3',
       '--concurrency',
@@ -584,9 +763,11 @@ test('parseScanArgs defaults, repeatable --node, and bounded scan flags', () => 
       '--burned-ttl-ms',
       '2000',
     ],
-    { MIHOMO_SECRET: 's' },
+    env(),
   );
   assert.deepEqual(custom.nodes, ['A', 'A', 'B']);
+  assert.equal(custom.native, native);
+  assert.equal(custom.apiKey, 'k');
   assert.equal(custom.limit, 3);
   assert.equal(custom.concurrency, 2);
   assert.equal(custom.order, 'random');
@@ -595,31 +776,24 @@ test('parseScanArgs defaults, repeatable --node, and bounded scan flags', () => 
   assert.equal(custom.burnedTtlMs, 2_000);
 
   assert.throws(() => parseScanArgs([], {}), /--secret/);
-  assert.throws(() => parseScanArgs(['--limit', '0'], { MIHOMO_SECRET: 's' }), /--limit/);
+  assert.throws(() => parseScanArgs([], { MIHOMO_SECRET: 's' }), /--native is required/);
   assert.throws(
-    () => parseScanArgs(['--limit', String(MAX_SCAN_LIMIT + 1)], { MIHOMO_SECRET: 's' }),
+    () => parseScanArgs(['--native', 'file:///x'], env()),
+    /--native/,
+  );
+  assert.throws(() => parseScanArgs(['--limit', '0'], env()), /--limit/);
+  assert.throws(
+    () => parseScanArgs(['--limit', String(MAX_SCAN_LIMIT + 1)], env()),
     /--limit/,
   );
   assert.throws(
-    () =>
-      parseScanArgs(['--concurrency', String(MAX_SCAN_CONCURRENCY + 1)], {
-        MIHOMO_SECRET: 's',
-      }),
+    () => parseScanArgs(['--concurrency', String(MAX_SCAN_CONCURRENCY + 1)], env()),
     /--concurrency/,
   );
+  assert.throws(() => parseScanArgs(['--order', 'bogus'], env()), /--order/);
+  assert.throws(() => parseScanArgs(['--node', ''], env()), /--node/);
   assert.throws(
-    () => parseScanArgs(['--order', 'bogus'], { MIHOMO_SECRET: 's' }),
-    /--order/,
-  );
-  assert.throws(
-    () => parseScanArgs(['--node', ''], { MIHOMO_SECRET: 's' }),
-    /--node/,
-  );
-  assert.throws(
-    () =>
-      parseScanArgs(['--clean-ttl-ms', '2000', '--burned-ttl-ms', '1000'], {
-        MIHOMO_SECRET: 's',
-      }),
+    () => parseScanArgs(['--clean-ttl-ms', '2000', '--burned-ttl-ms', '1000'], env()),
     /burned-ttl-ms/,
   );
   assert.deepEqual(parseScanArgs(['--help', '--bogus'], {}), { help: true });
@@ -646,7 +820,7 @@ test('scan --help exits 0 without network I/O or secrets', () => {
   assert.match(run.stdout, /--out/);
   assert.match(run.stdout, /ofm-outlet/);
   assert.match(run.stdout, /selector/i);
-  assert.match(run.stdout, /official/i);
+  assert.match(run.stdout, /--native/);
   assert.ok(!run.stdout.includes('scan-help-secret'));
   assert.ok(!run.stderr.includes('scan-help-secret'));
   assert.ok(!run.stdout.includes('scan-help-auth'));
@@ -662,6 +836,7 @@ test('scan rejects unknown flags with exit 2 before any network I/O', () => {
       HTTP_PROXY: 'http://127.0.0.1:9',
       HTTPS_PROXY: 'http://127.0.0.1:9',
       MIHOMO_SECRET: 'scan-arg-secret',
+      NATIVE_FREE_URL: 'http://127.0.0.1:18089',
     },
   });
 
@@ -742,7 +917,10 @@ test('10x active-IP threshold drives on-demand validation', () => {
 });
 
 test('scan parser accepts the if-needed gate without swallowing the next flag', () => {
-  const env = { MIHOMO_SECRET: 'if-needed-secret' };
+  const env = {
+    MIHOMO_SECRET: 'if-needed-secret',
+    NATIVE_FREE_URL: 'http://127.0.0.1:18089',
+  };
   const defaults = parseScanArgs(['--node', 'n1'], env);
   assert.equal(defaults.ifNeeded, false);
   assert.equal(defaults.activeIPs, 1);

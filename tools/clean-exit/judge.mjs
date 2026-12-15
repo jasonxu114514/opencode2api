@@ -1,32 +1,28 @@
 #!/usr/bin/env node
-// Judge one mihomo exit with the official OpenCode client.
+// Judge one mihomo exit with the native-free broker.
 //
-// The only oracle accepted here is /usr/bin/opencode: a clean result requires
-// exit code 0 and a non-empty `text` event in its JSON output. Proxy
-// reachability, the mihomo node's own health check, and the verified exit IP
-// are necessary preconditions but are never enough on their own.
+// The oracle is a real native inference request sent through the candidate
+// proxy: HTTP 200 with non-empty assistant text is clean, 429/quota is burned,
+// and a transport failure is unknown. Proxy reachability and the verified exit
+// IP are necessary preconditions but never enough on their own.
 //
 // Node ESM, builtins only. The only project import is ./lib.mjs.
 
-import { spawn } from 'node:child_process';
-import { constants } from 'node:fs';
-import { access, mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
+import { mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import http from 'node:http';
 import tls from 'node:tls';
-import { StringDecoder } from 'node:string_decoder';
 import { setTimeout as delay } from 'node:timers/promises';
 import { gunzipSync } from 'node:zlib';
 
 import {
   DEFAULT_MODEL,
   GROUP_NAME,
-  OFFICIAL_OPENCODE_BIN,
   UsageError,
   buildPoolEntry,
-  classifyOpencodeResult,
+  classifyNativeResult,
   createPool,
   mergePoolEntry,
   normalizePool,
@@ -40,29 +36,31 @@ const IP_URL = 'https://api.ipify.org';
 const MAX_CAPTURE_BYTES = 2 * 1024 * 1024;
 const MAX_IP_RESPONSE_BYTES = 8 * 1024;
 const CONTROLLER_TIMEOUT_MS = 10_000;
+const NATIVE_PROBE_TIMEOUT_MS = 5_000;
 const SETTLE_MS = 300;
 
-const HELP = `Usage: node tools/clean-exit/judge.mjs --node <name> [options]
+const HELP = `Usage: node tools/clean-exit/judge.mjs --node <name> --native <url> [options]
 
-Judge one mihomo exit using only the official OpenCode client. The tool selects
-the node in the ofm-outlet group, verifies the exit IP through the local mihomo
-proxy, runs the official client through that same proxy, and records the verdict
-in a reusable JSON pool.
+Judge one mihomo exit through the native-free broker. The tool selects the node
+in the ofm-outlet group, verifies the exit IP through the local mihomo proxy,
+then asks the broker for one real inference through that same proxy using
+X-Native-Proxy, and records the verdict in a reusable JSON pool.
 
 Required:
   --node <name>            exact node name from the ofm-outlet group
   --secret <secret>        mihomo controller secret (or MIHOMO_SECRET)
+  --native <url>           native-free broker base URL (or NATIVE_FREE_URL)
 
 Options:
-  --model <model>          official client model
-                           (default: ${DEFAULT_MODEL})
+  --model <model>          native model id (default: ${DEFAULT_MODEL})
   --controller <url>       mihomo controller
                            (default: http://127.0.0.1:17893)
   --proxy <url>            mihomo mixed HTTP proxy
                            (default: http://127.0.0.1:17892)
   --proxy-auth <user:pass> proxy credentials (or CLEAN_EXIT_PROXY_AUTH)
+  --api-key <key>          native broker bearer key (or NATIVE_FREE_API_KEY)
   --out <path>             pool file (default: ./clean-exit.json)
-  --timeout-ms <n>         official client timeout in ms
+  --timeout-ms <n>         native request timeout in ms
                            (default: 180000, range 1000..900000)
   --clean-ttl-ms <n>       clean entry TTL (default: 21600000 = 6 h)
   --burned-ttl-ms <n>      burned entry TTL (default: 172800000 = 48 h)
@@ -72,12 +70,15 @@ Options:
 Environment:
   MIHOMO_SECRET            alternative to --secret
   CLEAN_EXIT_PROXY_AUTH    alternative to --proxy-auth
+  NATIVE_FREE_URL          alternative to --native
+  NATIVE_FREE_API_KEY      alternative to --api-key
 
 Verdicts:
-  clean    /usr/bin/opencode exited 0 and emitted a non-empty text event
-  burned   its output reported 429 or "Free usage limit"
-  unknown  anything else (timeout, non-zero exit, no text event, ...)
+  clean    native broker returned HTTP 200 with non-empty assistant text
+  burned   native broker returned HTTP 429 or a quota/usage-limit marker
+  unknown  anything else (timeout, transport failure, other status, ...)
 
+The broker must be started with a working credential and X-Native-Proxy support.
 The pool is written atomically with mode 0600 and never contains the controller
 secret or proxy credentials. Expired entries are pruned on every merge; burned
 entries get a longer TTL than clean entries. Exit status is 0 when a verdict was
@@ -86,7 +87,13 @@ recorded, 2 for usage/validation errors, and 1 for operational failures.
 
 function redact(value, options) {
   let text = String(value?.message || value || 'error');
-  for (const secret of [options?.secret, options?.proxyAuth]) {
+  const secrets = [
+    options?.secret,
+    options?.proxyAuth,
+    options?.apiKey,
+    options?.proxy ? proxyUrlForEnv(options.proxy, options.proxyAuth) : '',
+  ];
+  for (const secret of secrets) {
     if (typeof secret === 'string' && secret) {
       text = text.split(secret).join('[redacted]');
     }
@@ -116,22 +123,43 @@ function proxyUrlForEnv(base, auth) {
   return url.href.replace(/\/$/, '');
 }
 
-function officialEnv(options) {
-  const proxy = proxyUrlForEnv(options.proxy, options.proxyAuth);
-  const env = { ...process.env };
-  delete env.ALL_PROXY;
-  delete env.all_proxy;
-  delete env.MIHOMO_SECRET;
-  delete env.CLEAN_EXIT_PROXY_AUTH;
-  env.HTTP_PROXY = proxy;
-  env.HTTPS_PROXY = proxy;
-  env.http_proxy = proxy;
-  env.https_proxy = proxy;
-  env.NO_PROXY = '127.0.0.1,localhost,::1';
-  env.no_proxy = env.NO_PROXY;
-  env.OPENCODE_DISABLE_AUTOUPDATE = '1';
-  env.CI = '1';
-  return env;
+function nativeProxy(options) {
+  return proxyUrlForEnv(options.proxy, options.proxyAuth);
+}
+
+export async function probeNative(options) {
+  const endpoint = controllerEndpoint(options.native, '/healthz');
+  let response;
+  try {
+    response = await fetch(endpoint, {
+      redirect: 'error',
+      signal: AbortSignal.timeout(Math.min(NATIVE_PROBE_TIMEOUT_MS, options.timeoutMs)),
+    });
+  } catch (error) {
+    throw new Error(
+      `native broker is not reachable at ${options.native}: ${error?.message || error}. ` +
+      'Start tools/native-free or pass the correct --native URL.',
+    );
+  }
+
+  const text = await response.text().catch(() => '');
+  if (!response.ok) {
+    throw new Error(
+      `native broker ${options.native} /healthz returned HTTP ${response.status}`,
+    );
+  }
+  let payload;
+  try {
+    payload = JSON.parse(text);
+  } catch {
+    payload = null;
+  }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new Error(
+      `native broker ${options.native} did not return a native-free health payload`,
+    );
+  }
+  return payload;
 }
 
 function controllerEndpoint(base, path) {
@@ -397,113 +425,101 @@ async function resolveExitIp(options) {
   return ip;
 }
 
-function runOfficial(options) {
-  const args = [
-    'run',
-    '--model',
-    options.model,
-    '--auto',
-    '--thinking',
-    '--format',
-    'json',
-    PROMPT,
-  ];
-
+function readResponseLimited(response, timeoutMs) {
   return new Promise((resolvePromise) => {
-    let child;
-    try {
-      child = spawn(OFFICIAL_OPENCODE_BIN, args, {
-        cwd: process.cwd(),
-        env: officialEnv(options),
-        shell: false,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-    } catch (error) {
-      resolvePromise({
-        code: null,
-        stdout: '',
-        stderr: '',
-        timedOut: false,
-        overflow: false,
-        spawnError: error,
-      });
-      return;
-    }
-
-    let stdout = '';
-    let stderr = '';
-    let stdoutBytes = 0;
-    let stderrBytes = 0;
-    let timedOut = false;
-    let overflow = false;
-    let spawnError = null;
+    const chunks = [];
+    let total = 0;
     let settled = false;
-    let killTimer = null;
-    const stdoutDecoder = new StringDecoder('utf8');
-    const stderrDecoder = new StringDecoder('utf8');
-
-    const finish = (code) => {
+    const finish = (value) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      clearTimeout(killTimer);
-      stdout += stdoutDecoder.end();
-      stderr += stderrDecoder.end();
-      resolvePromise({
-        code,
-        stdout,
-        stderr,
-        timedOut,
-        overflow,
-        spawnError,
-      });
+      resolvePromise(value);
     };
+    const timer = setTimeout(
+      () => finish({ timedOut: true, overflow: false, text: '' }),
+      Math.max(1, timeoutMs),
+    );
 
-    const terminate = () => {
+    const body = response.body;
+    if (!body) {
+      finish({ timedOut: false, overflow: false, text: '' });
+      return;
+    }
+    const reader = body.getReader();
+    const decoder = new TextDecoder();
+    let text = '';
+
+    const pump = async () => {
       try {
-        child.kill('SIGKILL');
-      } catch {
-        // already gone
-      }
-      if (!killTimer) {
-        killTimer = setTimeout(() => finish(null), 5_000);
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.length;
+          if (total > MAX_CAPTURE_BYTES) {
+            await reader.cancel().catch(() => { });
+            finish({ timedOut: false, overflow: true, text: '' });
+            return;
+          }
+          text += decoder.decode(value, { stream: true });
+        }
+        text += decoder.decode();
+        finish({ timedOut: false, overflow: false, text });
+      } catch (error) {
+        if (settled) return;
+        const timedOut = error?.name === 'AbortError' || error?.name === 'TimeoutError';
+        finish({ timedOut, overflow: false, text, error });
       }
     };
-
-    const capture = (chunk, stream) => {
-      if (settled) return;
-      if (stream === 'stdout') {
-        stdoutBytes += chunk.length;
-        if (stdoutBytes > MAX_CAPTURE_BYTES) {
-          overflow = true;
-          terminate();
-          return;
-        }
-        stdout += stdoutDecoder.write(chunk);
-      } else {
-        stderrBytes += chunk.length;
-        if (stderrBytes > MAX_CAPTURE_BYTES) {
-          overflow = true;
-          terminate();
-          return;
-        }
-        stderr += stderrDecoder.write(chunk);
-      }
-    };
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      terminate();
-    }, options.timeoutMs);
-
-    child.stdout?.on('data', (chunk) => capture(chunk, 'stdout'));
-    child.stderr?.on('data', (chunk) => capture(chunk, 'stderr'));
-    child.once('error', (error) => {
-      spawnError = error;
-      finish(null);
-    });
-    child.once('close', (code) => finish(code));
+    pump();
   });
+}
+
+export async function runNative(options) {
+  const endpoint = controllerEndpoint(options.native, '/v1/chat/completions');
+  const headers = {
+    'content-type': 'application/json',
+    accept: 'application/json',
+    'x-native-proxy': nativeProxy(options),
+  };
+  if (options.apiKey) headers.authorization = `Bearer ${options.apiKey}`;
+  const payload = JSON.stringify({
+    model: options.model,
+    messages: [{ role: 'user', content: PROMPT }],
+    stream: false,
+  });
+
+  let response;
+  try {
+    response = await fetch(endpoint, {
+      method: 'POST',
+      headers,
+      body: payload,
+      redirect: 'error',
+      signal: AbortSignal.timeout(options.timeoutMs),
+    });
+  } catch (error) {
+    const timedOut = error?.name === 'AbortError' || error?.name === 'TimeoutError';
+    return {
+      status: null,
+      contentType: '',
+      body: '',
+      timedOut,
+      overflow: false,
+      networkError: timedOut ? null : error,
+    };
+  }
+
+  const contentType = response.headers.get('content-type') || '';
+  const read = await readResponseLimited(response, options.timeoutMs);
+  return {
+    status: response.status,
+    contentType,
+    body: read.text,
+    timedOut: read.timedOut,
+    overflow: read.overflow,
+    networkError: null,
+  };
 }
 
 async function readPool(path, now) {
@@ -561,15 +577,13 @@ async function writePoolAtomic(path, pool) {
 }
 
 async function judge(options) {
-  await access(OFFICIAL_OPENCODE_BIN, constants.X_OK).catch(() => {
-    throw new Error(`official client is not executable: ${OFFICIAL_OPENCODE_BIN}`);
-  });
+  await probeNative(options);
 
   await selectNode(options);
   const ip = await resolveExitIp(options);
 
-  const run = await runOfficial(options);
-  const verdict = classifyOpencodeResult(run);
+  const run = await runNative(options);
+  const verdict = classifyNativeResult(run);
   const now = Date.now();
   const ttlMs = ttlForStatus(verdict.status, options);
   const entry = buildPoolEntry({
