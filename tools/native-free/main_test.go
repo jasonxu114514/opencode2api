@@ -1772,6 +1772,7 @@ func TestQuotaAndRateClassification(t *testing.T) {
 		{"insufficient_quota", `{"error":{"type":"insufficient_quota","message":"billing"}}`, true, false},
 		{"quota_beats_rate", `{"error":{"message":"rate limited while quota is exhausted"}}`, true, false},
 		{"rate_limit_message", `{"error":{"message":"Rate limit exceeded"}}`, false, true},
+		{"rate_limit_reached", `{"error":{"message":"Rate limit reached for requests"}}`, false, true},
 		{"rate_underscore", `{"error":{"type":"rate_limit_exceeded"}}`, false, true},
 		{"too_many_requests", `{"error":{"message":"Too many requests"}}`, false, true},
 		{"plain_429", `{}`, false, true},

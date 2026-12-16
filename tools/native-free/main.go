@@ -1790,7 +1790,7 @@ func (e *upstreamStatusError) Error() string {
 func classify429(body []byte) (quota, rate bool) {
 	text := strings.ToLower(string(body))
 	for _, marker := range []string{
-		"quota", "usage limit", "usage_limit", "limit reached", "billing",
+		"quota", "usage limit", "usage_limit", "billing",
 		"insufficient credit", "credit balance", "free tier limit", "subscription required",
 	} {
 		if strings.Contains(text, marker) {
