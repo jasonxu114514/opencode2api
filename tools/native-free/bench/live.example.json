@@ -1,0 +1,64 @@
+{
+  "base_urls": [
+    "http://127.0.0.1:18790"
+  ],
+  "upstream_label": "native-free@127.0.0.1:18790",
+  "proxies": [
+    {
+      "label": "free-lane-se",
+      "url_env": "BENCH_PROXY_FREE_LANE"
+    },
+    {
+      "label": "deploy-main",
+      "url": "http://127.0.0.1:54900"
+    },
+    {
+      "label": "deploy-l2",
+      "url": "socks5h://127.0.0.1:52002"
+    },
+    {
+      "label": "harvest-l600",
+      "url": "socks5h://127.0.0.1:47600"
+    },
+    {
+      "label": "sweep-l2395",
+      "url": "socks5h://127.0.0.1:53397"
+    },
+    {
+      "label": "sweep-46004",
+      "url": "socks5h://127.0.0.1:46004"
+    },
+    {
+      "label": "sweep-46005",
+      "url": "socks5h://127.0.0.1:46005"
+    },
+    {
+      "label": "sweep-46300",
+      "url": "socks5h://127.0.0.1:46300"
+    }
+  ],
+  "scenario": {
+    "name": "live-500rpm-60s",
+    "rpm": 500,
+    "warmup": "5s",
+    "duration": "60s",
+    "cooldown": "5s",
+    "mode": "steady",
+    "stream": true,
+    "sessions": 8,
+    "concurrency": 64,
+    "session_rotation": "1h",
+    "model": "deepseek-v4.1-flash-free",
+    "seed": 1,
+    "min_distinct_proxies": 2,
+    "min_distinct_nodes": 2,
+    "max_latency_ms": 60000,
+    "ttft_target_ms": 8000,
+    "max_error_rate": 0.02
+  },
+  "ip_probe": true,
+  "request_timeout": "90s",
+  "probe_timeout": "15s",
+  "abort_on_quota": true,
+  "api_key_env": "NATIVE_FREE_API_KEY"
+}

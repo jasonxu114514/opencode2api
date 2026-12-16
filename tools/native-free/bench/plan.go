@@ -45,6 +45,11 @@ type Scenario struct {
 	MaxLatencyMs       int64         `json:"max_latency_ms"`
 	TTFTTargetMs       int64         `json:"ttft_target_ms"`
 	MaxErrorRate       float64       `json:"max_error_rate"`
+	// MaxCPUPercent bounds measured process CPU usage (100 = one saturated
+	// core). Zero disables the gate. MinCacheHitRate bounds cached prompt
+	// tokens over reported prompt tokens; zero disables the gate.
+	MaxCPUPercent   float64 `json:"max_cpu_percent,omitempty"`
+	MinCacheHitRate float64 `json:"min_cache_hit_rate,omitempty"`
 }
 
 const (
@@ -167,6 +172,12 @@ func (s Scenario) Validate() error {
 	}
 	if s.Mode != "" && s.Mode != RateSteady && s.Mode != RatePoisson {
 		return fmt.Errorf("bench: unknown rate mode %q", s.Mode)
+	}
+	if s.MaxCPUPercent < 0 {
+		return errors.New("bench: scenario max_cpu_percent must be >= 0")
+	}
+	if s.MinCacheHitRate < 0 || s.MinCacheHitRate > 1 {
+		return errors.New("bench: scenario min_cache_hit_rate must be in [0, 1]")
 	}
 	return nil
 }

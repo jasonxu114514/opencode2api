@@ -92,6 +92,7 @@ func testConfig(pool, state string) config {
 		maxRequestBytes: defaultMaxRequestBytes,
 		maxConcurrency:  defaultMaxConcurrency,
 		maxAttempts:     2,
+		rateBurst:       20,
 		timeout:         5 * time.Second,
 	}
 }
@@ -326,12 +327,14 @@ func TestParseFlagsHardening(t *testing.T) {
 		"--api-key", "flag-api-key",
 		"--max-request-bytes", "4096",
 		"--max-concurrency", "7",
+		"--rate-rpm", "500",
+		"--rate-burst", "20",
 		"--state-file", "~/native-free-state.json",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.apiKey != "flag-api-key" || cfg.maxRequestBytes != 4096 || cfg.maxConcurrency != 7 {
+	if cfg.apiKey != "flag-api-key" || cfg.maxRequestBytes != 4096 || cfg.maxConcurrency != 7 || cfg.rateRPM != 500 || cfg.rateBurst != 20 {
 		t.Fatalf("parsed config = %+v", cfg)
 	}
 	if !strings.HasSuffix(cfg.stateFile, "native-free-state.json") || strings.HasPrefix(cfg.stateFile, "~") {
@@ -342,11 +345,99 @@ func TestParseFlagsHardening(t *testing.T) {
 		{"--max-concurrency", "0"},
 		{"--max-concurrency", "65"},
 		{"--max-request-bytes", "0"},
+		{"--rate-rpm", "-1"},
+		{"--rate-rpm", "60001"},
+		{"--rate-burst", "0"},
+		{"--rate-burst", "1001"},
 		{"--api-key", "bad\nkey"},
 	} {
 		if _, err := parseFlags(args); err == nil {
 			t.Fatalf("parseFlags(%q) was accepted", args)
 		}
+	}
+}
+
+func TestWaitRateTokenBucket(t *testing.T) {
+	cfg := testConfig(cleanPoolFile(t, time.Now(), "node-a"), "")
+	cfg.rateRPM = 600 // 10 tokens/s
+	cfg.rateBurst = 2
+	b := newTestBroker(t, cfg, nil, nil)
+	fakeNow := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	b.now = func() time.Time { return fakeNow }
+	b.rateLast = fakeNow
+	b.rateTokens = 2
+	var waits []time.Duration
+	b.rateSleep = func(ctx context.Context, d time.Duration) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		waits = append(waits, d)
+		fakeNow = fakeNow.Add(d)
+		return nil
+	}
+	for i := 0; i < 5; i++ {
+		if err := b.waitRate(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := []time.Duration{100 * time.Millisecond, 100 * time.Millisecond, 100 * time.Millisecond}
+	if !reflect.DeepEqual(waits, want) {
+		t.Fatalf("waits = %v, want %v", waits, want)
+	}
+
+	// Long idle refills only up to the burst cap.
+	waits = nil
+	fakeNow = fakeNow.Add(10 * time.Second)
+	for i := 0; i < 3; i++ {
+		if err := b.waitRate(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !reflect.DeepEqual(waits, []time.Duration{100 * time.Millisecond}) {
+		t.Fatalf("post-idle waits = %v, want one 100ms wait", waits)
+	}
+
+	b.cfg.rateRPM = 0
+	b.rateSleep = func(context.Context, time.Duration) error {
+		return errors.New("rate sleep called while disabled")
+	}
+	if err := b.waitRate(context.Background()); err != nil {
+		t.Fatalf("disabled waitRate error = %v", err)
+	}
+
+	b.cfg.rateRPM = 60
+	b.cfg.rateBurst = 1
+	b.rateTokens = 0
+	b.rateLast = fakeNow
+	b.rateSleep = sleepContext
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := b.waitRate(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled waitRate error = %v, want context.Canceled", err)
+	}
+}
+
+func TestChatCompletionsLocalRateLimitTimeout(t *testing.T) {
+	cfg := testConfig(cleanPoolFile(t, time.Now(), "node-a"), "")
+	cfg.rateRPM = 60 // one token per second
+	cfg.rateBurst = 1
+	cfg.timeout = 50 * time.Millisecond
+	cfg.maxAttempts = 1
+	selector := &fakeSelector{}
+	dial := &fakeDialer{selector: selector}
+	b := newTestBroker(t, cfg, selector, dial.dial)
+	b.rateLast = time.Now()
+	b.rateTokens = 0
+
+	rec := perform(b.routes(), http.MethodPost, "/v1/chat/completions", chatBody("hi"), nil)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429 (body %q)", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("Retry-After") != "1" {
+		t.Fatalf("Retry-After = %q, want 1", rec.Header().Get("Retry-After"))
+	}
+	if calls := len(dial.snapshot()); calls != 0 {
+		t.Fatalf("upstream dial calls = %d, want 0 while rate-limited", calls)
 	}
 }
 
@@ -1106,6 +1197,9 @@ func TestHealthAndMetrics(t *testing.T) {
 		Ready        bool   `json:"ready"`
 		PoolOK       bool   `json:"pool_ok"`
 		CleanNodes   int    `json:"clean_nodes"`
+		ActiveIPs    int64  `json:"active_ips"`
+		TargetIPs    int    `json:"target_ips"`
+		NeedsRefill  bool   `json:"needs_refill"`
 		CurrentNode  string `json:"current_node"`
 		Burned       int    `json:"burned"`
 		Cooldowns    int    `json:"cooldowns"`
@@ -1124,6 +1218,9 @@ func TestHealthAndMetrics(t *testing.T) {
 	if health.CleanNodes != 2 || health.CurrentNode != "node-a" || health.Burned != 0 || health.ActiveLeases != 1 {
 		t.Fatalf("health = %+v", health)
 	}
+	if health.ActiveIPs != 1 || health.TargetIPs != 10 || !health.NeedsRefill {
+		t.Fatalf("health refill gate = %+v", health)
+	}
 
 	b.burnLease(lease, "60")
 	b.releaseLease(lease)
@@ -1137,6 +1234,25 @@ func TestHealthAndMetrics(t *testing.T) {
 	if !health.Ready || health.CleanNodes != 1 || health.Burned != 1 || health.Cooldowns != 1 || health.CurrentNode != "" || health.ActiveLeases != 0 {
 		t.Fatalf("health after burn = %+v", health)
 	}
+	if health.ActiveIPs != 0 || health.TargetIPs != 10 || !health.NeedsRefill {
+		t.Fatalf("idle health refill gate = %+v", health)
+	}
+
+	names := make([]string, cleanPoolFactor)
+	for i := range names {
+		names[i] = fmt.Sprintf("ready-%02d", i)
+	}
+	full := newTestBroker(t, testConfig(cleanPoolFile(t, now, names...), ""), &fakeSelector{}, nil)
+	rec = perform(full.routes(), http.MethodGet, "/healthz", "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("full-pool health status = %d", rec.Code)
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &health); err != nil {
+		t.Fatal(err)
+	}
+	if !health.Ready || health.CleanNodes != cleanPoolFactor || health.TargetIPs != cleanPoolFactor || health.NeedsRefill {
+		t.Fatalf("full-pool health refill gate = %+v", health)
+	}
 
 	missing := newTestBroker(t, testConfig(filepath.Join(t.TempDir(), "missing.json"), ""), &fakeSelector{}, nil)
 	rec = perform(missing.routes(), http.MethodGet, "/healthz", "", nil)
@@ -1146,7 +1262,7 @@ func TestHealthAndMetrics(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &health); err != nil {
 		t.Fatal(err)
 	}
-	if health.Ready || health.PoolOK || health.CleanNodes != 0 {
+	if health.Ready || health.PoolOK || health.CleanNodes != 0 || !health.NeedsRefill {
 		t.Fatalf("missing-pool health = %+v", health)
 	}
 
@@ -1788,36 +1904,36 @@ func TestQuotaAndRateClassification(t *testing.T) {
 	}
 }
 
-func TestChatCompletionsQuotaExhaustedDoesNotRotate(t *testing.T) {
+func TestChatCompletionsQuotaExhaustedRotatesToNextCleanNode(t *testing.T) {
 	pool := affinityPoolFile(t, time.Now(), 6*time.Hour, "node-a", "node-b")
 	cfg := testConfig(pool, "")
-	cfg.maxAttempts = 3
+	cfg.maxAttempts = 2
 	selector := &fakeSelector{}
-	dial := &fakeDialer{selector: selector, handler: func(string, int, []byte, []byte) (*http.Response, net.Conn, func() bool, error) {
-		resp := jsonHTTPResponse(http.StatusTooManyRequests, `{"error":{"message":"Free usage limit reached","type":"FreeTierError"}}`)
-		resp.Header.Set("Retry-After", "3600")
-		return resp, nil, nil, nil
+	dial := &fakeDialer{selector: selector, handler: func(node string, _ int, _, _ []byte) (*http.Response, net.Conn, func() bool, error) {
+		if node == "node-a" {
+			resp := jsonHTTPResponse(http.StatusTooManyRequests, `{"error":{"message":"Free usage limit reached","type":"FreeTierError"}}`)
+			resp.Header.Set("Retry-After", "3600")
+			return resp, nil, nil, nil
+		}
+		return sseHTTPResponse("OK"), nil, nil, nil
 	}}
 	b := newTestBroker(t, cfg, selector, dial.dial)
 	rec := perform(b.routes(), http.MethodPost, "/v1/chat/completions", chatBody("quota probe"), nil)
-	if rec.Code != http.StatusTooManyRequests {
+	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
 	}
-	if got := rec.Header().Get("Retry-After"); got != "3600" {
-		t.Fatalf("Retry-After = %q", got)
-	}
-	if !strings.Contains(rec.Body.String(), "usage limit") {
+	if !strings.Contains(rec.Body.String(), `"content":"OK"`) {
 		t.Fatalf("body = %s", rec.Body.String())
 	}
-	if calls := dial.callCount(); calls != 1 {
-		t.Fatalf("dial attempts = %d, want no rotation", calls)
+	if calls := dial.callCount(); calls != 2 {
+		t.Fatalf("dial attempts = %d, want 2", calls)
 	}
-	if _, calls := selector.snapshot(); len(calls) != 1 {
-		t.Fatalf("selector calls = %q, want one", calls)
+	if _, calls := selector.snapshot(); !reflect.DeepEqual(calls, []string{"node-a", "node-b"}) {
+		t.Fatalf("selector calls = %q", calls)
 	}
-	burned, _, _ := b.nodeSnapshot()
-	if len(burned) != 0 {
-		t.Fatalf("quota exhaustion burned exits: %+v", burned)
+	burned, cooldowns, _ := b.nodeSnapshot()
+	if !burned["node-a"] || len(burned) != 1 || len(cooldowns) != 1 {
+		t.Fatalf("burned=%+v cooldowns=%+v", burned, cooldowns)
 	}
 	if got := b.quotaExhausted.Load(); got != 1 {
 		t.Fatalf("quota counter = %d", got)
@@ -1828,6 +1944,9 @@ func TestChatCompletionsQuotaExhaustedDoesNotRotate(t *testing.T) {
 	if got := b.upstream429s.Load(); got != 1 {
 		t.Fatalf("429 counter = %d", got)
 	}
+	if got := b.rotations.Load(); got != 1 {
+		t.Fatalf("rotation counter = %d, want 1", got)
+	}
 	var counters map[string]int64
 	metrics := perform(b.routes(), http.MethodGet, "/metrics", "", nil)
 	if err := json.Unmarshal(metrics.Body.Bytes(), &counters); err != nil {
@@ -1836,18 +1955,60 @@ func TestChatCompletionsQuotaExhaustedDoesNotRotate(t *testing.T) {
 	if counters["upstream_quota_exhausted_total"] != 1 || counters["upstream_rate_limited_total"] != 0 {
 		t.Fatalf("metrics = %+v", counters)
 	}
+}
 
-	// The exit stayed clean, so the next request reuses it instead of
-	// spending another rotation.
-	rec = perform(b.routes(), http.MethodPost, "/v1/chat/completions", chatBody("after quota"), nil)
-	if rec.Code != http.StatusTooManyRequests {
-		t.Fatalf("second status = %d", rec.Code)
-	}
-	if calls := dial.callCount(); calls != 2 {
-		t.Fatalf("dial attempts after quota = %d", calls)
-	}
-	if _, calls := selector.snapshot(); len(calls) != 1 {
-		t.Fatalf("selector re-rotated after quota: %q", calls)
+func TestChatCompletions401ReloadsCredentialOnce(t *testing.T) {
+	for _, alwaysReject := range []bool{false, true} {
+		name := "reload_succeeds"
+		if alwaysReject {
+			name = "reload_still_rejected"
+		}
+		t.Run(name, func(t *testing.T) {
+			pool := affinityPoolFile(t, time.Now(), 6*time.Hour, "node-a")
+			cfg := testConfig(pool, "")
+			cfg.maxAttempts = 2
+			selector := &fakeSelector{}
+			dial := &fakeDialer{selector: selector, handler: func(_ string, _ int, head, _ []byte) (*http.Response, net.Conn, func() bool, error) {
+				if !alwaysReject && strings.Contains(string(head), "Authorization: fresh-credential\r\n") {
+					return sseHTTPResponse("OK"), nil, nil, nil
+				}
+				return jsonHTTPResponse(http.StatusUnauthorized, `{"error":{"message":"rejected"}}`), nil, nil, nil
+			}}
+			b := newTestBroker(t, cfg, selector, dial.dial)
+			var reloads atomic.Int64
+			b.reloadCred = func(context.Context) (string, error) {
+				reloads.Add(1)
+				return "fresh-credential", nil
+			}
+			rec := perform(b.routes(), http.MethodPost, "/v1/chat/completions", chatBody("hello"), map[string]string{"X-Request-Id": "reload-1"})
+			if alwaysReject {
+				if rec.Code != http.StatusUnauthorized {
+					t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+				}
+			} else if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+			}
+			if got := reloads.Load(); got != 1 {
+				t.Fatalf("credential reloads = %d, want 1", got)
+			}
+			if calls := dial.callCount(); calls != 2 {
+				t.Fatalf("dial calls = %d, want 2", calls)
+			}
+			first, second := dial.snapshot()[0], dial.snapshot()[1]
+			if !strings.Contains(first.head, "Authorization: test-credential\r\n") {
+				t.Fatalf("first request did not use the original credential")
+			}
+			if !strings.Contains(second.head, "Authorization: fresh-credential\r\n") {
+				t.Fatalf("second request did not use the reloaded credential")
+			}
+			if _, calls := selector.snapshot(); len(calls) != 1 {
+				t.Fatalf("selector calls = %q, want the node reused", calls)
+			}
+			burned, cooldowns, _ := b.nodeSnapshot()
+			if len(burned) != 0 || len(cooldowns) != 0 {
+				t.Fatalf("burned=%+v cooldowns=%+v", burned, cooldowns)
+			}
+		})
 	}
 }
 
@@ -1884,6 +2045,57 @@ func TestChatCompletionsRateLimitedBoundedRotation(t *testing.T) {
 	}
 	if got := b.rotations.Load(); got != 1 {
 		t.Fatalf("rotation counter = %d, want one rotation", got)
+	}
+}
+
+// TestControllerSelectorDecodesLargeGroup guards against the selector poll
+// truncating a provider-backed group response whose all list precedes now.
+func TestControllerSelectorDecodesLargeGroup(t *testing.T) {
+	nodes := make([]string, 20000)
+	for i := range nodes {
+		nodes[i] = fmt.Sprintf("node-%05d-ss", i)
+	}
+	var group bytes.Buffer
+	group.WriteString(`{"alive":true,"all":`)
+	if err := json.NewEncoder(&group).Encode(nodes); err != nil {
+		t.Fatal(err)
+	}
+	group.WriteString(`,"name":"ofm-outlet","now":"node-19999-ss","type":"Selector"}`)
+	if group.Len() <= int(maxErrorBytes) {
+		t.Fatalf("test group is %d bytes, want > %d", group.Len(), maxErrorBytes)
+	}
+	var selected atomic.Value
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/proxies/ofm-outlet" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method == http.MethodPut {
+			var body struct {
+				Name string `json:"name"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Name == "" {
+				http.Error(w, "bad selection", http.StatusBadRequest)
+				return
+			}
+			selected.Store(body.Name)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		now, _ := selected.Load().(string)
+		if now == "" {
+			now = "node-00000-ss"
+		}
+		_, _ = io.WriteString(w, strings.Replace(group.String(), `"now":"node-19999-ss"`, `"now":"`+now+`"`, 1))
+	}))
+	defer server.Close()
+
+	selector := &controllerSelector{base: server.URL, client: server.Client()}
+	if err := selector.Select(context.Background(), "node-19999-ss"); err != nil {
+		t.Fatalf("Select: %v", err)
+	}
+	if got, _ := selected.Load().(string); got != "node-19999-ss" {
+		t.Fatalf("selected = %q", got)
 	}
 }
 

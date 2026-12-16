@@ -321,3 +321,46 @@ func TestSignalsWithoutAttributionNA(t *testing.T) {
 		t.Fatal("no rate-limit responses means the rate_limited verdict passes")
 	}
 }
+
+func TestReportCacheAndCPUGates(t *testing.T) {
+	scenario := SmokeScenario()
+	scenario.MinCacheHitRate = 0.5
+	scenario.MaxCPUPercent = 250
+	plan, err := BuildPlan(scenario)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	sum := Summarize([]Sample{
+		{Status: 200, Outcome: OutcomeOK, StartMs: 0, FirstByteMs: 2, EndMs: 10, PromptTokens: 1000, CachedTokens: 800},
+	}, 500)
+	if sum.PromptTokens != 1000 || sum.CachedTokens != 800 || sum.CacheHitRate != 0.8 {
+		t.Fatalf("usage summary = %+v", sum)
+	}
+	report := BuildReportWithResources(plan, sum, Resources{CPUMeasured: true, CPUPercent: 200, CPUSamples: 1})
+	if v, ok := report.Verdict("cache_hit_rate"); !ok || !v.Pass {
+		t.Fatalf("cache_hit_rate verdict = %+v ok=%v", v, ok)
+	}
+	if v, ok := report.Verdict("cpu_budget"); !ok || !v.Pass {
+		t.Fatalf("cpu_budget verdict = %+v ok=%v", v, ok)
+	}
+
+	lowCache := Summarize([]Sample{
+		{Status: 200, Outcome: OutcomeOK, PromptTokens: 1000, CachedTokens: 100},
+	}, 500)
+	lowReport := BuildReportWithResources(plan, lowCache, Resources{CPUMeasured: true, CPUPercent: 300})
+	if v, _ := lowReport.Verdict("cache_hit_rate"); v.Pass {
+		t.Fatal("10% cache hit rate must fail a 50% gate")
+	}
+	if v, _ := lowReport.Verdict("cpu_budget"); v.Pass {
+		t.Fatal("300% CPU must fail a 250% gate")
+	}
+
+	noUsage := Summarize([]Sample{{Status: 200, Outcome: OutcomeOK}}, 500)
+	noUsageReport := BuildReportWithResources(plan, noUsage, Resources{})
+	if v, _ := noUsageReport.Verdict("cache_hit_rate"); v.Pass {
+		t.Fatal("missing usage must fail a configured cache gate")
+	}
+	if v, _ := noUsageReport.Verdict("cpu_budget"); v.Pass {
+		t.Fatal("unmeasured CPU must fail a configured CPU gate")
+	}
+}

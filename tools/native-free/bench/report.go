@@ -166,10 +166,17 @@ const ReportSchema = "opencode2api/native-free-bench-report/v1"
 
 // ReportCommands are the commands that reproduce this artifact.
 var ReportCommands = []string{
-	"go test ./tools/native-free/bench",
-	"go run ./tools/native-free/perf --plan-only --scenario 500rpm10m",
-	"go run ./tools/native-free/harness smoke --profile steady-success",
-	"BENCH_LIVE=1 go run ./tools/native-free/harness live --base-url http://127.0.0.1:8790",
+	"go test ./tools/native-free/bench/...",
+	"go run ./tools/native-free/bench/cmd/benchlive --plan-only --scenario 500rpm10m",
+	"go run ./tools/native-free/bench/cmd/benchlive --config tools/native-free/bench/live.example.json --out /tmp/bench-live-report.json",
+}
+
+// Resources is optional in-run host/process telemetry used by resource gates.
+// CPUPercent is process CPU usage where 100 means one saturated core.
+type Resources struct {
+	CPUPercent  float64 `json:"cpu_percent,omitempty"`
+	CPUSamples  int     `json:"cpu_samples,omitempty"`
+	CPUMeasured bool    `json:"cpu_measured"`
 }
 
 // Report is the machine-readable evidence document.
@@ -181,14 +188,27 @@ type Report struct {
 	Affinity   AffinityResult `json:"affinity"`
 	Verdicts   []Verdict      `json:"verdicts"`
 	WindowMs   int64          `json:"window_ms"`
+	Resources  *Resources     `json:"resources,omitempty"`
 	Commands   []string       `json:"commands"`
 }
 
 // BuildReport folds a plan and its summary into a verdict report.
 func BuildReport(plan Plan, sum Summary) Report {
+	return BuildReportWithResources(plan, sum, Resources{})
+}
+
+// BuildReportWithResources folds a plan, summary and measured resources into a
+// verdict report. Resource gates are only emitted when the scenario configures
+// a threshold; a configured gate fails when its measurement is missing.
+func BuildReportWithResources(plan Plan, sum Summary, resources Resources) Report {
 	s := plan.Scenario
 	dep := AnalyzeDependency(sum, s)
 	aff := affinityFromSummary(sum)
+	var measured *Resources
+	if resources.CPUMeasured || resources.CPUSamples != 0 || resources.CPUPercent != 0 {
+		r := resources
+		measured = &r
+	}
 	report := Report{
 		Schema:     ReportSchema,
 		Plan:       plan,
@@ -196,6 +216,7 @@ func BuildReport(plan Plan, sum Summary) Report {
 		Dependency: dep,
 		Affinity:   aff,
 		WindowMs:   sum.WindowMs,
+		Resources:  measured,
 		Commands:   append([]string{}, ReportCommands...),
 		Verdicts:   []Verdict{},
 	}
@@ -287,6 +308,34 @@ func BuildReport(plan Plan, sum Summary) Report {
 		Expected: "no upstream rate-limit responses",
 		Observed: fmt.Sprintf("%d rate-limited responses of %d samples", sum.ByOutcome[OutcomeRateLimited], sum.Count),
 	})
+	if s.MinCacheHitRate > 0 {
+		observed := "no usage reported"
+		pass := false
+		if sum.PromptTokens > 0 {
+			pass = sum.CacheHitRate >= s.MinCacheHitRate
+			observed = fmt.Sprintf("%.2f%% (%d/%d cached prompt tokens)", sum.CacheHitRate*100, sum.CachedTokens, sum.PromptTokens)
+		}
+		report.Verdicts = append(report.Verdicts, Verdict{
+			ID:       "cache_hit_rate",
+			Pass:     pass,
+			Expected: fmt.Sprintf("cached prompt-token share >= %.2f%%", s.MinCacheHitRate*100),
+			Observed: observed,
+		})
+	}
+	if s.MaxCPUPercent > 0 {
+		pass := false
+		observed := "not measured"
+		if resources.CPUMeasured {
+			pass = resources.CPUPercent <= s.MaxCPUPercent
+			observed = fmt.Sprintf("%.1f%% CPU (%d samples)", resources.CPUPercent, resources.CPUSamples)
+		}
+		report.Verdicts = append(report.Verdicts, Verdict{
+			ID:       "cpu_budget",
+			Pass:     pass,
+			Expected: fmt.Sprintf("process CPU <= %.1f%% (100%% = one saturated core)", s.MaxCPUPercent),
+			Observed: observed,
+		})
+	}
 	return report
 }
 

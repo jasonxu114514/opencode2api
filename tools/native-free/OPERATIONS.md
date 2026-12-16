@@ -78,8 +78,11 @@ The selected row's JSON `key` is used verbatim as the upstream `Authorization`
 value (there is no `Bearer` prefix). The broker fails closed when the database,
 the active row, the JSON, or the key is missing or malformed.
 
-- The credential is loaded **once at startup**. After logging in with the
-  official client again, restart the broker so it reads the new active row.
+- The credential is loaded at startup and reloaded **once per request** from the
+  same SQLite row after an upstream `401`/`403`; if the row changed, the request
+  is retried once with the fresh value before failing closed. If the database
+  row is still rejected, re-login with the official client and restart the
+  broker. There is no in-process OAuth refresh.
 - Never copy the token into this document, a unit file, an environment file
   that could be committed, an issue, or a chat. The broker never logs it.
 - Do not run two brokers with different copies of the database if the account
@@ -87,22 +90,26 @@ the active row, the JSON, or the key is missing or malformed.
 
 ### Org and project
 
-`--org-id` populates `x-opencode-org-id`, and must match the workspace of the
-account behind the credential. There is no built-in default: pass the workspace
-id observed in a legitimate official client request for **your** account. Keep
+`--org-id` (or `NATIVE_FREE_ORG_ID`) populates `x-opencode-org-id`. The binary
+ships a built-in verified workspace default so the service starts without extra
+identity flags; override it with the workspace id observed in a legitimate
+official client request for **your** account if your deployment differs. Keep
 the value out of committed files if your policy treats workspace identifiers as
 identifying data.
 
-`--project` is a 40-lowercase-hex official-shaped fallback. A downstream
-`x-opencode-project` in that shape overrides it.
+`--project` is a 40-lowercase-hex official-shaped fallback (built-in verified
+default). A downstream `x-opencode-project` in that shape overrides it.
 
 ### Session bootstrap caveat
 
 A freshly minted canonical session id has been observed to time out even with
-the rest of the 2.5.1 envelope exact. No session id is built in: the operator
-must pass `--session` with a session minted by the official client, or
-`--session-template` with an official-shaped template. The selected value is
-held through an in-memory per-conversation affinity map.
+the rest of the 2.5.1 envelope exact. The binary's default is the verified
+2.5.1 session reused per conversation; you can override it with `--session` or
+`NATIVE_FREE_SESSION` using a session minted by the official client, or with
+`--session-template` using an official-shaped template. The selected value is
+held through an in-memory per-conversation affinity map. This makes the default
+startable, but a fallback session is shared identity state: rotate it with your
+own official capture when possible and keep it out of committed logs/reports.
 
 - A downstream official `x-opencode-session`/`x-opencode-session-id` header in
   the expected `ses_` layout is kept verbatim.
@@ -144,14 +151,17 @@ empty pool, or one whose entries are all expired, returns `503`.
 
 ### On-demand validation and the 10x threshold
 
-The broker never probes exit IPs itself; the judge already did. Run the judge
-only when the pool is empty, has expired entries, or validated clean exits fall
-below **10x the number of concurrently active upstream exchanges** (the active
-lease demand). Above that 10x margin, re-probing buys nothing and only repeats
-IP measurement the host already does; reuse the validated pool instead. This
-keeps judge runs on demand at the threshold instead of on a timer, which also
-avoids piling duplicate measurements on top of the existing ThroneCore/mihomo
-resource consumers.
+The broker never probes exit IPs itself; the judge already did. The refill
+gate is adaptive: run `tools/clean-exit/scan.mjs --if-needed --active-ips <N>`
+when validated clean exits fall below **10x the number of concurrently active
+upstream exchanges** (the active lease demand; the scanner also enforces its
+own `--limit` floor). Above that 10x margin the scanner exits immediately
+without touching the controller or network, so a one-minute timer is cheap;
+below the threshold it judges at most `--limit` candidates. This reuses the
+validated pool instead of piling full re-scans on top of the existing
+ThroneCore/mihomo host consumers (see "Host resource snapshot" below). The
+judge still rewrites the global selector, so schedule refills only with the
+broker idle/stopped or against a dedicated mihomo instance.
 
 The pool file is `0600` local state: it contains exit IPs, node names, verdict
 timestamps, and the probed model — no controller secret or proxy password — but
@@ -164,13 +174,16 @@ records node names and cooldown timestamps, never credentials.
 
 ### Quota exhaustion vs rate limiting
 
-Both arrive as HTTP `429`, but they mean different things and the broker treats
-them differently:
+Both arrive as HTTP `429`. The classifier separates them for observability
+(`quota_exhausted_total` vs `rate_limited_total` logs/metrics), but **both
+currently burn the exit** for the process/persisted state, apply the cooldown,
+and rotate to the next clean node; in this broker version a rate-limited exit
+needs pool/state refresh or a clean-exit refill to be used again.
 
 | Signal | Meaning | Broker behavior |
 | --- | --- | --- |
-| Quota exhausted (free allowance/usage message, no useful retry hint) | The account/daily allowance behind that exit is spent; retrying now cannot help. | Burn the node for the process (and persisted state), rotate to the next clean node, never select it again until the pool/state is refreshed. |
-| Rate limited (`Retry-After`, burst/throttle message) | The exit is temporarily throttled. | Cool the node down for the hinted/bounded interval, rotate to another clean node now, and allow the node back after the cooldown. |
+| Quota exhausted (free allowance/usage message, no useful retry hint) | The account/daily allowance behind that exit is spent; retrying now cannot help. | Burn the node (process + persisted state), rotate to the next clean node, never select it again until the pool/state is refreshed. |
+| Rate limited (`Retry-After`, burst/throttle message) | The exit is temporarily throttled. | Bucket it as rate-limited, apply the hinted/bounded cooldown and burn it the same way as quota (conservative: the exit IP is suspect), then rotate now. |
 
 Each upstream try consumes one of `--max-attempts` (default 3, range 1–20), so
 classification never turns into unbounded retries: when every candidate fails,
@@ -228,9 +241,9 @@ Therefore run **at most one selector-driving process per mihomo instance**:
 | Status seen by client | Meaning and action |
 | --- | --- |
 | `200` | Success. Streaming clients receive SSE; non-streaming clients get a collapsed `chat.completion` when the SSE can be collapsed. |
-| `429` | Two classes, see "Quota exhaustion vs rate limiting": quota-exhausted burns the node, rate-limited cools it down; either way the broker rotates to another clean node up to `--max-attempts`, then passes the last upstream 429 body/status through. Burn/cooldown state is in memory unless `--state-file` persists it. |
-| `401` | Passed through unchanged, with no rotation. The active credential is missing, expired, revoked, or the database row is wrong. Re-login with the official client, confirm the active row, and restart the broker. Do not rotate exits. |
-| `403` | Passed through unchanged, with no rotation. The account/workspace/session is not allowed for this lane, the org id is wrong, the free lane is disabled, or the provider is enforcing terms. Do not rotate exits; fix identity or stop. |
+| `429` | Two classes, see "Quota exhaustion vs rate limiting": both burn the node and apply a cooldown (the rate-limited class is still bucketed separately for observability); either way the broker rotates to another clean node up to `--max-attempts`, then passes the last upstream 429 body/status through. Burn/cooldown state is in memory unless `--state-file` persists it. |
+| `401` | Broker reloads the credential once from the SQLite row and retries the same request on the same exit. If the credential is still rejected or unchanged, the final 401 is passed through unchanged with no exit rotation. Re-login with the official client, confirm the active row, and restart the broker. |
+| `403` | Same one-time credential reload/retry as 401, then passed through unchanged with no exit rotation. The account/workspace/session is not allowed for this lane, the org id is wrong, the free lane is disabled, or the provider is enforcing terms. Do not rotate exits; fix identity or stop. |
 | `503` | No clean exit is available: the pool is empty/expired, names do not match the selector, or every candidate is burned in this process. Refresh the pool; restart clears the in-memory burn map. |
 | `502` | Local transport/pool failure: mihomo controller or proxy unreachable, proxy authentication wrong, pool unreadable/wrong version, or the upstream exchange timed out or was malformed. Check mihomo and the broker log. |
 | `400` / `413` | Client request is invalid JSON, has no messages, or exceeds the 1 MiB `--max-request-bytes` cap. |
@@ -263,6 +276,8 @@ chmod 600 ~/.config/native-free/env
 
 `--secret` and `--proxy` are accepted as flags for compatibility, but flags are
 visible in the process list, so prefer `MIHOMO_SECRET` and `MIHOMO_PROXY`.
+Add `--rate-rpm 500 --rate-burst 20` when running the 500 RPM profile; default
+`--rate-rpm 0` disables local admission pacing.
 
 Smoke checks that do not spend quota:
 
@@ -318,22 +333,41 @@ totals/average. `/healthz` adds `status`, `ready`, `pool_ok`, `clean_nodes`,
 `current_node`, `burned`, and `cooldowns`. During a run watch:
 
 - `successes_total / requests_total` (error budget) and the
-  `upstream_429_total` delta split by quota vs rate behavior (burns vs short
-  cooldowns; see `/healthz` `burned` vs `cooldowns`);
+  `upstream_429_total` delta split into quota vs rate-limited classes for
+  observability; both burn the node and record a cooldown (inspect `/healthz`
+  `burned`/`cooldowns`);
 - `node_rotations_total` — it must move, otherwise one exit is carrying all
   traffic (a single-proxy dependency);
 - `active_leases` against `--max-concurrency` (queueing) and pool
   `clean_nodes` (must stay above the 10x margin for the active demand);
-- latency total/average plus client-side TTFT and p95 from the harness.
+- latency total/average plus client-side TTFT and p95 from the harness;
+- `/healthz` `needs_refill` (clean usable exits below the 10x active-exit
+  target); the clean-exit refill timer example uses the same gate.
+- local admission control: with `--rate-rpm 500 --rate-burst 20` the broker's
+  token bucket caps chat requests at 500/min (~8.34 req/s) before upstream
+  exchange; a request that hits its own timeout while waiting returns a local
+  `429` with `Retry-After: 1`. `--rate-rpm 0` (default) disables the cap.
+
+An on-demand refill is scheduled with
+`tools/clean-exit/clean-exit-refill.service.example` and
+`clean-exit-refill.timer.example`: every minute the scanner runs
+`scan.mjs --if-needed --active-ips <peak>`. It exits without touching the
+controller or network while the pool is at or above `10 × active-ips`, and
+judges at most `--limit` candidates when below it. Set `ACTIVE_IPS` in an
+environment file to the peak number of exits the broker/broker fan-out uses
+(not the request count).
 
 For the reproducible 500 RPM / 10-minute evidence run use the load harness in
-`tools/native-free/bench` (see `go run ./tools/native-free/bench --help`); it
-emits machine-readable latency/error/TTFT/affinity reports and rejects runs
-that only ever touch one proxy or one upstream. 500 RPM is about 8.34 req/s;
-budget concurrency from measured latency (`concurrency ≈ rpm/60 × latency_s`)
-and keep it under `--max-concurrency × clean-node count`. Run a short smoke
-(e.g. 50–100 RPM for 1–2 minutes) first, then the full 10-minute scenario, and
-archive only the aggregate report, never raw logs with request ids.
+`tools/native-free/bench/cmd/benchlive` (see
+`go run ./tools/native-free/bench/cmd/benchlive --help`, config example at
+`tools/native-free/bench/live.example.json`); it emits machine-readable
+latency/error/TTFT/affinity reports and rejects runs that only ever touch one
+proxy or one upstream. 500 RPM is about 8.34 req/s; budget concurrency from
+measured latency (`concurrency ≈ rpm/60 × latency_s`) and keep it under
+`--max-concurrency × clean-node count`. Run a short smoke
+(`--scenario smoke`) first, then the full 10-minute scenario
+(`--scenario 500rpm10m`), and archive only the aggregate report, never raw
+logs with request ids.
 
 ## Refresh runbook
 
@@ -344,6 +378,39 @@ archive only the aggregate report, never raw logs with request ids.
    the pool atomically with mode `0600`.
 5. Start the broker and check `/healthz` and `/v1/models`.
 6. Send one deliberate chat request and confirm success before restoring load.
+
+## Host resource snapshot
+
+Measured read-only on 2026-12-16 with `tools/native-free/resource/measure.sh
+--check` and `--sample 3` on the broker host:
+
+- 9 egress proxy processes were running; 0 IP probers; 35 network interfaces;
+  1 IPv4 default route and 4 IPv6 default routes.
+- ThroneCore held 48 threads at 368.1% lifetime CPU in `--check` and 1032.7%
+  CPU over the 3-second sample (~10.3 of 16 host cores), the top host consumer.
+  Stop it or pin it to idle cores while the keyless broker runs.
+- No reusable-IP-pool API was found on this host: only the curated clean-exit
+  pool and the configured mihomo nodes exist. Do not add another IP prober or
+  egress stack without measured evidence; consolidate existing egress proxies.
+
+## Decision log / blocked decisions
+
+Recorded so future work does not assume a capability that is blocked:
+
+- **Multi-outlet concurrency**: blocked by the single global mihomo `ofm-outlet`
+  selector. Concurrent distinct exits require one mihomo instance per lane.
+- **Provider/broker shared-outlet lease**: no cross-process lease or lock
+  exists; `:8788` and `:8790` must not share one selector. One selector-driving
+  process per mihomo instance, or separate mihomo instances.
+- **Session bootstrap**: freshly minted canonical session ids can time out even
+  with the exact envelope. Use the built-in verified fallback, `--session`, or
+  `--session-template`; automatic minting is not accepted by upstream.
+- **Credential refresh**: only a once-per-request reload from the SQLite active
+  row on `401`/`403` is supported. There is no in-process OAuth refresh; if the
+  row itself is rejected, re-login with the official client.
+- **ToS/account risk**: shared public exits and free-quota rotation may violate
+  provider terms and get the account rate-limited or suspended. This is an
+  operator risk decision, not something code can solve.
 
 ## Secrets and repository hygiene
 

@@ -21,6 +21,10 @@ type Sample struct {
 	EndMs       int64   `json:"end_ms"`
 	Err         string  `json:"err,omitempty"`
 	Body        string  `json:"body,omitempty"`
+	// PromptTokens and CachedTokens are parsed from the successful response
+	// usage block (JSON or the trailing SSE usage event).
+	PromptTokens int `json:"prompt_tokens,omitempty"`
+	CachedTokens int `json:"cached_tokens,omitempty"`
 }
 
 // Stats is a stable percentile summary of one metric.
@@ -65,6 +69,9 @@ type Summary struct {
 	PerSession    map[string]SessionBucket `json:"per_session"`
 	RatePerMinute float64                  `json:"rate_per_minute"`
 	WindowMs      int64                    `json:"window_ms"`
+	PromptTokens  int                      `json:"prompt_tokens"`
+	CachedTokens  int                      `json:"cached_tokens"`
+	CacheHitRate  float64                  `json:"cache_hit_rate"`
 }
 
 // latencyStats summarizes a slice without mutating it.
@@ -153,6 +160,10 @@ func Summarize(samples []Sample, windowMs int64) Summary {
 		sum.Count++
 		sum.ByOutcome[s.Outcome]++
 		sum.ByStatus[s.Status]++
+		if s.PromptTokens > 0 {
+			sum.PromptTokens += s.PromptTokens
+			sum.CachedTokens += s.CachedTokens
+		}
 
 		var latency float64 = -1
 		if s.EndMs >= s.StartMs && s.EndMs > 0 {
@@ -224,6 +235,9 @@ func Summarize(samples []Sample, windowMs int64) Summary {
 
 	if windowMs > 0 {
 		sum.RatePerMinute = float64(sum.Count) / (float64(windowMs) / 60000)
+	}
+	if sum.PromptTokens > 0 {
+		sum.CacheHitRate = float64(sum.CachedTokens) / float64(sum.PromptTokens)
 	}
 	return sum
 }

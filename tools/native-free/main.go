@@ -40,7 +40,10 @@ import (
 	"time"
 
 	"opencode2api/internal/httpx"
+	"opencode2api/tools/native-free/pool"
 )
+
+const cleanPoolFactor = pool.ActiveIPThreshold
 
 const (
 	defaultListen     = "127.0.0.1:8790"
@@ -110,6 +113,8 @@ type config struct {
 	maxRequestBytes int64
 	maxConcurrency  int
 	maxAttempts     int
+	rateRPM         int
+	rateBurst       int
 	timeout         time.Duration
 }
 
@@ -138,6 +143,8 @@ func parseFlags(args []string) (config, error) {
 	fs.Int64Var(&cfg.maxRequestBytes, "max-request-bytes", defaultMaxRequestBytes, "maximum inbound chat request body size in bytes")
 	fs.IntVar(&cfg.maxConcurrency, "max-concurrency", defaultMaxConcurrency, "maximum concurrent upstream exchanges on the selected clean exit")
 	fs.IntVar(&cfg.maxAttempts, "max-attempts", 3, "bounded upstream attempts across clean exits")
+	fs.IntVar(&cfg.rateRPM, "rate-rpm", 0, "local admission cap for chat requests per minute; 0 disables (500 is the 500 RPM profile)")
+	fs.IntVar(&cfg.rateBurst, "rate-burst", 20, "maximum burst tokens when --rate-rpm is set")
 	fs.DurationVar(&cfg.timeout, "timeout", 180*time.Second, "per-request upstream timeout")
 	if err := fs.Parse(args); err != nil {
 		return cfg, err
@@ -226,6 +233,12 @@ func (c config) validate() error {
 	if c.maxRequestBytes < 1 {
 		return errors.New("--max-request-bytes must be positive")
 	}
+	if c.rateRPM < 0 || c.rateRPM > 60000 {
+		return errors.New("--rate-rpm must be between 0 and 60000")
+	}
+	if c.rateBurst < 1 || c.rateBurst > 1000 {
+		return errors.New("--rate-burst must be between 1 and 1000")
+	}
 	if c.apiKey != "" && invalidHeaderValue(c.apiKey) {
 		return errors.New("--api-key contains control characters")
 	}
@@ -250,6 +263,13 @@ func (c config) effectiveMaxConcurrency() int {
 		return c.maxConcurrency
 	}
 	return defaultMaxConcurrency
+}
+
+func (c config) effectiveRateBurst() int {
+	if c.rateBurst > 0 {
+		return c.rateBurst
+	}
+	return 1
 }
 
 func (c config) secretContainsControl() bool {
@@ -900,6 +920,7 @@ func (s *controllerSelector) Select(ctx context.Context, node string) error {
 	}
 
 	deadline := time.Now().Add(3 * time.Second)
+	var lastErr error
 	for {
 		selected, err := s.current(ctx)
 		if err == nil && selected == node {
@@ -910,7 +931,11 @@ func (s *controllerSelector) Select(ctx context.Context, node string) error {
 			}
 			return nil
 		}
+		lastErr = err
 		if time.Now().After(deadline) {
+			if lastErr != nil {
+				return fmt.Errorf("mihomo did not select the requested exit: %w", lastErr)
+			}
 			return errors.New("mihomo did not select the requested exit")
 		}
 		select {
@@ -921,6 +946,10 @@ func (s *controllerSelector) Select(ctx context.Context, node string) error {
 	}
 }
 
+// current reads the selector's now field. Mihomo puts the full all list,
+// which can be several hundred KiB for provider-backed groups, before now;
+// decoding only a fixed prefix of the response truncates it and makes every
+// selection look like it never stuck.
 func (s *controllerSelector) current(ctx context.Context) (string, error) {
 	endpoint := strings.TrimRight(s.base, "/") + "/proxies/" + mihomoGroup
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
@@ -938,13 +967,60 @@ func (s *controllerSelector) current(ctx context.Context) (string, error) {
 	if resp.StatusCode/100 != 2 {
 		return "", fmt.Errorf("mihomo selector check returned HTTP %d", resp.StatusCode)
 	}
-	var group struct {
-		Now string `json:"now"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxErrorBytes)).Decode(&group); err != nil {
+	dec := json.NewDecoder(io.LimitReader(resp.Body, maxSelectorBytes))
+	tok, err := dec.Token()
+	if err != nil {
 		return "", errors.New("mihomo selector returned invalid JSON")
 	}
-	return group.Now, nil
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return "", errors.New("mihomo selector returned invalid JSON")
+	}
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return "", errors.New("mihomo selector returned invalid JSON")
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return "", errors.New("mihomo selector returned invalid JSON")
+		}
+		if key == "now" {
+			var selected string
+			if err := dec.Decode(&selected); err != nil {
+				return "", errors.New("mihomo selector returned invalid JSON")
+			}
+			return selected, nil
+		}
+		if err := skipJSONValue(dec); err != nil {
+			return "", errors.New("mihomo selector returned invalid JSON")
+		}
+	}
+	return "", errors.New("mihomo selector response has no selection")
+}
+
+const maxSelectorBytes int64 = 8 << 20
+
+func skipJSONValue(dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || (delim != '{' && delim != '[') {
+		return nil
+	}
+	for dec.More() {
+		if delim == '{' {
+			if _, err := dec.Token(); err != nil {
+				return err
+			}
+		}
+		if err := skipJSONValue(dec); err != nil {
+			return err
+		}
+	}
+	_, err = dec.Token()
+	return err
 }
 
 // --- broker --------------------------------------------------------------
@@ -970,10 +1046,17 @@ type broker struct {
 	transportOrder []string
 	dial           upstreamDialer
 	credential     string
+	credMu         sync.RWMutex
+	reloadCred     func(context.Context) (string, error)
 	sessions       *sessionAffinity
 	logger         *slog.Logger
 	rnd            io.Reader
 	now            func() time.Time
+
+	rateMu     sync.Mutex
+	rateTokens float64
+	rateLast   time.Time
+	rateSleep  func(context.Context, time.Duration) error
 
 	// selMu serializes only clean-node selection/rotation, lease state, and
 	// the per-session node pins. Upstream exchanges run concurrently up to
@@ -1043,15 +1126,23 @@ func newBroker(cfg config, credential string, logger *slog.Logger) (*broker, err
 		transports: map[string]*httpx.BunTransport{},
 		selector:   &controllerSelector{base: cfg.controller, secret: cfg.secret, client: &http.Client{Timeout: 5 * time.Second}},
 		credential: credential,
-		sessions:   newSessionAffinity(cfg.sessionMinter()),
-		logger:     logger,
-		rnd:        rand.Reader,
-		now:        time.Now,
-		burned:     map[string]bool{},
-		cooldowns:  map[string]time.Time{},
-		pins:       map[string]sessionPin{},
-		sem:        make(chan struct{}, cfg.effectiveMaxConcurrency()),
-		state:      state,
+		reloadCred: func(ctx context.Context) (string, error) {
+			return loadCredential(ctx, cfg.credentialDB, runSQLiteCredential)
+		},
+		sessions:  newSessionAffinity(cfg.sessionMinter()),
+		logger:    logger,
+		rnd:       rand.Reader,
+		now:       time.Now,
+		rateSleep: sleepContext,
+		burned:    map[string]bool{},
+		cooldowns: map[string]time.Time{},
+		pins:      map[string]sessionPin{},
+		sem:       make(chan struct{}, cfg.effectiveMaxConcurrency()),
+		state:     state,
+	}
+	if cfg.rateRPM > 0 {
+		b.rateTokens = float64(cfg.effectiveRateBurst())
+		b.rateLast = now
 	}
 	for node, until := range state.Cooldowns {
 		b.cooldowns[node] = until
@@ -1063,6 +1154,49 @@ func newBroker(cfg config, credential string, logger *slog.Logger) (*broker, err
 		}
 	}
 	return b, nil
+}
+
+func sleepContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// waitRate reserves one request token in the local token bucket. Concurrent
+// callers receive staggered wait durations through their negative token debt,
+// so a burst cannot exceed --rate-burst and sustained traffic stays at
+// --rate-rpm. With --rate-rpm 0 it is a no-op.
+func (b *broker) waitRate(ctx context.Context) error {
+	if b.cfg.rateRPM <= 0 {
+		return nil
+	}
+	burst := float64(b.cfg.effectiveRateBurst())
+	perSec := float64(b.cfg.rateRPM) / 60.0
+	b.rateMu.Lock()
+	now := b.now()
+	if b.rateLast.IsZero() {
+		b.rateLast = now
+	}
+	if elapsed := now.Sub(b.rateLast).Seconds(); elapsed > 0 {
+		b.rateTokens += elapsed * perSec
+		if b.rateTokens > burst {
+			b.rateTokens = burst
+		}
+		b.rateLast = now
+	}
+	b.rateTokens -= 1
+	deficit := -b.rateTokens
+	b.rateMu.Unlock()
+	if deficit <= 0 {
+		return nil
+	}
+	wait := time.Duration(deficit / perSec * float64(time.Second))
+	return b.rateSleep(ctx, wait)
 }
 
 func (b *broker) routes() http.Handler {
@@ -1201,11 +1335,23 @@ func (b *broker) health(w http.ResponseWriter, _ *http.Request) {
 	if !ready {
 		status = "degraded"
 	}
+	activeIPs := int64(0)
+	if b.activeLeases.Load() > 0 {
+		activeIPs = 1
+	}
+	targetIPs := int(activeIPs) * cleanPoolFactor
+	if targetIPs < cleanPoolFactor {
+		targetIPs = cleanPoolFactor
+	}
+	needsRefill := !poolOK || cleanCount < targetIPs
 	payload := struct {
 		Status       string `json:"status"`
 		Ready        bool   `json:"ready"`
 		PoolOK       bool   `json:"pool_ok"`
 		CleanNodes   int    `json:"clean_nodes"`
+		ActiveIPs    int64  `json:"active_ips"`
+		TargetIPs    int    `json:"target_ips"`
+		NeedsRefill  bool   `json:"needs_refill"`
 		CurrentNode  string `json:"current_node"`
 		Burned       int    `json:"burned"`
 		Cooldowns    int    `json:"cooldowns"`
@@ -1215,6 +1361,9 @@ func (b *broker) health(w http.ResponseWriter, _ *http.Request) {
 		Ready:        ready,
 		PoolOK:       poolOK,
 		CleanNodes:   cleanCount,
+		ActiveIPs:    activeIPs,
+		TargetIPs:    targetIPs,
+		NeedsRefill:  needsRefill,
 		CurrentNode:  current,
 		Burned:       len(burned),
 		Cooldowns:    cooldownCount,
@@ -1331,13 +1480,6 @@ func (b *broker) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeJSONErrorRequest(w, http.StatusInternalServerError, "trace id could not be minted", requestID)
 		return
 	}
-	head, err := buildOfficialRequest(b.credential, b.cfg.orgID, project, session, len(compressed), traceID, spanID, parentSpanID)
-	if err != nil {
-		b.logError("official request failed", err, requestID)
-		writeJSONErrorRequest(w, http.StatusInternalServerError, "official request could not be built", requestID)
-		return
-	}
-
 	proxy := strings.TrimSpace(r.Header.Get("X-Native-Proxy"))
 	if proxy != "" {
 		if err := validateNativeProxy(proxy); err != nil {
@@ -1348,12 +1490,42 @@ func (b *broker) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), b.cfg.timeout)
 	defer cancel()
+	if err := b.waitRate(ctx); err != nil {
+		w.Header().Set("Retry-After", "1")
+		writeJSONErrorRequest(w, http.StatusTooManyRequests, "local rate limit wait exceeded request timeout", requestID)
+		b.logger.Info("chat request rate-limited locally", "request_id", requestID, "stream", incoming.Stream, "duration_ms", time.Since(started).Milliseconds())
+		return
+	}
 
 	var upstream *upstreamResponse
-	if proxy != "" {
-		upstream, err = b.roundTripProxy(ctx, requestID, head, compressed, proxy)
-	} else {
-		upstream, err = b.roundTrip(ctx, requestID, session, head, compressed)
+	for attempt := 1; attempt <= 2; attempt++ {
+		credential := b.currentCredential()
+		head, buildErr := buildOfficialRequest(credential, b.cfg.orgID, project, session, len(compressed), traceID, spanID, parentSpanID)
+		if buildErr != nil {
+			b.logError("official request failed", buildErr, requestID)
+			writeJSONErrorRequest(w, http.StatusInternalServerError, "official request could not be built", requestID)
+			return
+		}
+		if proxy != "" {
+			upstream, err = b.roundTripProxy(ctx, requestID, head, compressed, proxy)
+		} else {
+			upstream, err = b.roundTrip(ctx, requestID, session, head, compressed)
+		}
+		if err == nil {
+			break
+		}
+		if attempt == 1 && credentialRejected(err) {
+			fresh, reloadErr := b.refreshCredential(ctx)
+			if reloadErr != nil {
+				b.logError("official credential reload failed", reloadErr, requestID)
+				break
+			}
+			if fresh != credential {
+				b.logger.Info("official credential reloaded after upstream rejection", "request_id", requestID)
+				continue
+			}
+		}
+		break
 	}
 	if err != nil {
 		b.writeUpstreamError(w, err, requestID)
@@ -1376,8 +1548,28 @@ func (b *broker) sessionFor(h http.Header, messages []json.RawMessage) string {
 	return b.sessions.For(key)
 }
 
+func (b *broker) currentCredential() string {
+	b.credMu.RLock()
+	defer b.credMu.RUnlock()
+	return b.credential
+}
+
+func (b *broker) refreshCredential(ctx context.Context) (string, error) {
+	if b.reloadCred == nil {
+		return b.currentCredential(), nil
+	}
+	fresh, err := b.reloadCred(ctx)
+	if err != nil {
+		return "", err
+	}
+	b.credMu.Lock()
+	b.credential = fresh
+	b.credMu.Unlock()
+	return fresh, nil
+}
+
 func (b *broker) redact(text string) string {
-	return redactSecrets(text, b.credential, b.cfg.apiKey, b.cfg.secret, proxyPassword(b.cfg.proxy))
+	return redactSecrets(text, b.currentCredential(), b.cfg.apiKey, b.cfg.secret, proxyPassword(b.cfg.proxy))
 }
 
 func (b *broker) logError(message string, err error, requestIDs ...string) {
@@ -1405,6 +1597,11 @@ func statusForError(err error) int {
 	}
 }
 
+func credentialRejected(err error) bool {
+	var status *upstreamStatusError
+	return errors.As(err, &status) && (status.Status == http.StatusUnauthorized || status.Status == http.StatusForbidden)
+}
+
 func (b *broker) writeUpstreamError(w http.ResponseWriter, err error, requestID string) {
 	var status *upstreamStatusError
 	if errors.As(err, &status) {
@@ -1413,7 +1610,7 @@ func (b *broker) writeUpstreamError(w http.ResponseWriter, err error, requestID 
 			// not burn or rotate the exit.
 			b.logError("upstream rejected the official credential or organization", status, requestID)
 			writeJSONErrorRequest(w, status.Status,
-				"upstream rejected the official credential or organization; re-login and restart the broker", requestID)
+				"upstream rejected the official credential or organization; re-login with the official client and retry", requestID)
 			return
 		}
 		if status.RetryAfter != "" {
@@ -1873,16 +2070,19 @@ func (b *broker) roundTrip(ctx context.Context, requestID, session string, head,
 				RateLimited:    rate,
 			}
 			if quota {
-				// The credential's quota is exhausted for every exit, so
-				// rotating would burn clean nodes without helping: fail fast.
+				// The quota signal is not reliable across exits: free-tier
+				// quota follows the exit as well as the account, so burn this
+				// exit and rotate rather than failing fast on a clean node.
 				b.quotaExhausted.Add(1)
+				lastStatus = statusErr
+				b.burnLease(lease, retryAfter)
 				b.releaseLease(lease)
-				b.logger.Info("upstream quota exhausted; not rotating",
+				b.logger.Info("upstream quota exhausted; burned and rotating",
 					"request_id", requestID,
 					"attempt", attempt,
 					"node", lease.node.Node,
 					"retry_after", retryAfter)
-				return nil, statusErr
+				continue
 			}
 			b.rateLimited.Add(1)
 			lastStatus = statusErr

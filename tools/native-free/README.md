@@ -89,24 +89,28 @@ another request's upstream exchange. For each request the broker:
    on the mihomo controller, waits until the selector reports the node, and
    lets new connections settle;
 3. sends the request over a fresh proxied TLS connection;
-4. on HTTP 429, classifies the response: quota-exhausted burns that node for
-   the process (with persisted state), while rate-limited applies only a
-   short cooldown derived from `Retry-After` (or a conservative default);
-   either way it retires the lease, rotates to the next clean node, and
-   retries up to `--max-attempts`; burned nodes are never selected again in
-   the same process;
+4. on HTTP 429, classifies the response for observability
+   (`quota_exhausted` vs `rate_limited`), applies a cooldown derived from
+   `Retry-After` (or a conservative default), **burns the node** for the
+   process/persisted state in both classes, retires the lease, rotates to the
+   next clean node, and retries up to `--max-attempts`; burned nodes are never
+   selected again in the same process until the pool/state is refreshed;
 5. on HTTP 5xx or a transport/malformed-response failure, retires the lease
    and retries another clean node within `--max-attempts`;
-6. on HTTP 401/403, fails closed with a clear local JSON error and does **not**
-   burn or rotate the exit (the credential/org is the problem);
+6. on HTTP 401/403, reloads the credential once from the SQLite row and retries
+   the same request on the same exit; if still rejected it fails closed with a
+   clear local JSON error and does **not** burn or rotate the exit;
 7. on success, streams SSE to streaming clients. Non-streaming clients get a
    collapsed `chat.completion` JSON when the SSE can be collapsed; otherwise
    the SSE response is forwarded with its headers and status.
 
-Validation is on demand, not on a timer: refresh/run the clean-exit judge when
-the pool is empty/expired or when validated clean exits drop below 10x the
-number of concurrently active upstream exchanges. Above that margin, reuse the
-existing pool; re-probing would only duplicate host IP measurement.
+Validation is adaptive: refresh/run the clean-exit judge when the pool is
+empty/expired or when validated clean exits drop below 10x the number of
+concurrently active upstream exchanges. The refill timer calls
+`scan.mjs --if-needed`, which exits without touching the controller or network
+while the pool is at/above that gate and judges at most `--limit` candidates
+below it. Above the margin, reuse the existing pool; re-probing would only
+duplicate host IP measurement.
 
 Requests beyond `--max-concurrency` wait in-process. Existing upstream
 connections stay pinned to the exit they dialed, so retiring a lease only
@@ -189,6 +193,8 @@ supply a safe one and are included in logs. The completion route accepts only
 | `--max-concurrency` | | `4` (range 1–64) |
 | `--state-file` | | empty (memory-only burns/cooldowns) |
 | `--max-attempts` | | `3` |
+| `--rate-rpm` | | `0` (disabled; set `500` for the 500 RPM profile, range 0–60000) |
+| `--rate-burst` | | `20` (range 1–1000) |
 | `--timeout` | | `180s` |
 
 `--project` must be 40 lowercase hex characters. A downstream
@@ -200,15 +206,23 @@ supply a safe one and are included in logs. The completion route accepts only
 `/metrics` (JSON) carries `requests_total`, `successes_total`,
 `upstream_429_total`, `node_rotations_total`, `active_leases`, and latency
 totals/average; `/healthz` adds `ready`, `pool_ok`, `clean_nodes`,
-`current_node`, `burned`, and `cooldowns`. Watch error ratio, 429 split
-(quota burns vs rate-limit cooldowns), node rotations (a static count means a
-single-exit dependency), and `active_leases` vs `--max-concurrency`.
+`current_node`, `burned`, and `cooldowns`. Watch error ratio, 429 class split
+(both classes burn the exit and record a cooldown; classification stays visible
+for quota vs rate), node rotations (a static count means a single-exit
+dependency), and `active_leases` vs `--max-concurrency`. Set
+`--rate-rpm 500 --rate-burst 20` for the 500 RPM profile; `--rate-rpm 0`
+(default) disables local admission pacing, and a request that expires while
+waiting on the cap returns local `429` with `Retry-After: 1`.
 
 The reproducible 500 RPM / 10-minute evidence run lives in
-`tools/native-free/bench` (`go run ./tools/native-free/bench --help`). It emits
-a machine-readable latency/error/TTFT/affinity report and rejects scenarios
-that only ever use one proxy or one upstream. Smoke at 50–100 RPM first; 500
-RPM is ~8.34 req/s, so size concurrency from measured latency.
+`tools/native-free/bench/cmd/benchlive`:
+`go run ./tools/native-free/bench/cmd/benchlive --help`. The library package
+`tools/native-free/bench` builds deterministic plans/reports; `benchlive` sends
+them to a live broker and emits a machine-readable latency/error/TTFT/affinity
+report, rejecting scenarios that only ever use one proxy or one upstream. See
+`tools/native-free/bench/live.example.json` for a credential-free config using
+`url_env`. Smoke with `--scenario smoke` first; 500 RPM is ~8.34 req/s, so size
+concurrency from measured latency.
 
 ## Tests
 

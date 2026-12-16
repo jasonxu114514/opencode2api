@@ -1,0 +1,11 @@
+[Unit]
+Description=Check the clean-exit refill gate every minute
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+AccuracySec=15s
+Unit=clean-exit-refill.service
+
+[Install]
+WantedBy=timers.target
