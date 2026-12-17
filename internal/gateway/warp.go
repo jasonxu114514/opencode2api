@@ -33,8 +33,13 @@ const warpUnavailableMessage = "no WARP exit could carry this free-model request
 
 // usesWARP reports whether this request's egress must bypass proxies. Only
 // free models on the anonymous lane and the Zen key tier qualify; the Go plan
-// and paid models keep their proxy bindings.
-func (g *Gateway) usesWARP(model string, tier config.Tier, anonymous bool) bool {
+// and paid models keep their proxy bindings. System One decisions are excluded
+// because that endpoint answers 451 through WARP egress while succeeding
+// through the ordinary direct/proxy lane.
+func (g *Gateway) usesWARP(model string, tier config.Tier, anonymous bool, protocol wire.Protocol) bool {
+	if protocol == wire.SystemOne {
+		return false
+	}
 	return g.warp != nil && g.catalog.IsFreeModel(model) && (anonymous || tier == config.TierZen)
 }
 
