@@ -9,6 +9,7 @@
   "warp": {
     "enabled": false,
     "proxy_fallback": false,
+    "exclude_models": [],
     "pool_size": 2,
     "stack": "ipv6",
     "source_ipv6": ""

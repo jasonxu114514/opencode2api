@@ -457,10 +457,21 @@ func (g *Gateway) doAnonymousUpstream(ctx context.Context, route models.Route, b
 		fallback = false
 	}
 	warpResponse, warpErr, warpAttempts := g.doWarpAnonymousUpstream(ctx, route, bodies, ids, attemptOffset, fallback)
-	if !fallback || !shouldFallbackWARP(ctx, warpResponse, warpErr) {
+	warpForbidden := g.bypassWARPOnForbidden(ctx, route.ID, warpResponse)
+	if warpForbidden {
+		fallback = g.anonymous.Len() > 0
+		if _, pinned := relayOverrideFrom(ctx); pinned {
+			fallback = false
+		}
+	}
+	if !fallback || !warpForbidden && !shouldFallbackWARP(ctx, warpResponse, warpErr) {
 		return warpResponse, warpErr, warpAttempts
 	}
-	g.logger.Warn("WARP anonymous egress exhausted; trying explicitly enabled proxy fallback", "component", "upstream", "event", "warp_proxy_fallback", "request_id", ids.Request, "warp_attempts", warpAttempts, "warp_status", upstreamStatus(warpResponse))
+	event := "warp_proxy_fallback"
+	if warpForbidden {
+		event = "warp_403_proxy_fallback"
+	}
+	g.logger.Warn("WARP anonymous egress unavailable; trying configured proxy fallback", "component", "upstream", "event", event, "request_id", ids.Request, "model", route.ID, "warp_attempts", warpAttempts, "warp_status", upstreamStatus(warpResponse))
 	bufferRetryResponse(warpResponse)
 	proxyResponse, proxyErr, proxyAttempts := g.doAnonymousProxyUpstream(ctx, route, bodies, ids, attemptOffset+warpAttempts)
 	if proxyResponse != nil {
@@ -1171,6 +1182,12 @@ func (g *Gateway) doKeyUpstream(ctx context.Context, route models.Route, bodies 
 			g.observeKeyResult(ctx, nodes, node, proxy, resp, err)
 		}
 		g.recordUpstreamAttempt(ctx, route, ids, attemptOffset+attempts, keyID, "key", false, recordProxy, resp, err, attemptDuration)
+		if attemptUseWARP && g.bypassWARPOnForbidden(ctx, route.ID, resp) {
+			useWARP = false
+			// Give the same request one extra attempt through the proxy lane
+			// even when the configured retry budget had already been spent.
+			attemptLimit++
+		}
 		if err == nil && resp.StatusCode/100 == 2 {
 			g.logger.Debug("upstream accepted request", "component", "upstream", "event", "attempt_succeeded", "request_id", ids.Request, "attempt", attempts, "tier", route.Tier, "key_id", keyID, "proxy", proxyLabel, "status", resp.StatusCode, "duration_ms", attemptDuration.Milliseconds())
 			return resp, nil, attempts

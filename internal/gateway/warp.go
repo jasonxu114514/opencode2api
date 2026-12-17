@@ -8,6 +8,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -20,6 +22,17 @@ import (
 	"opencode2api/internal/telemetry"
 	"opencode2api/internal/warp"
 )
+
+const warpProxyOn403Env = "OPENCODE_WARP_PROXY_ON_403"
+
+func warpProxyOn403FromEnv() bool {
+	raw := strings.TrimSpace(os.Getenv(warpProxyOn403Env))
+	if raw == "" {
+		return false
+	}
+	enabled, err := strconv.ParseBool(raw)
+	return err == nil && enabled
+}
 
 // errWARPUnavailable marks a free-lane attempt that could not acquire a WARP
 // exit at all. The client gets a 503 that points at the egress switch instead
@@ -40,7 +53,55 @@ func (g *Gateway) usesWARP(model string, tier config.Tier, anonymous bool, proto
 	if protocol == wire.SystemOne {
 		return false
 	}
+	if g.warpExcludesModel(model) {
+		return false
+	}
 	return g.warp != nil && g.catalog.IsFreeModel(model) && (anonymous || tier == config.TierZen)
+}
+
+// warpExcludesModel reports whether the operator listed the model in
+// warp.exclude_models or a runtime WARP 403 removed it from the WARP lane.
+func (g *Gateway) warpExcludesModel(model string) bool {
+	if g == nil {
+		return false
+	}
+	for _, excluded := range g.cfg.Warp.ExcludeModels {
+		if excluded == model {
+			return true
+		}
+	}
+	g.warpBypassMu.RLock()
+	_, bypassed := g.warpBypass[model]
+	g.warpBypassMu.RUnlock()
+	return bypassed
+}
+
+func (g *Gateway) bypassWARPForModel(model, reason string) {
+	if g == nil || model == "" {
+		return
+	}
+	g.warpBypassMu.Lock()
+	if g.warpBypass == nil {
+		g.warpBypass = make(map[string]struct{})
+	}
+	_, already := g.warpBypass[model]
+	g.warpBypass[model] = struct{}{}
+	g.warpBypassMu.Unlock()
+	if !already && g.logger != nil {
+		g.logger.Warn("WARP returned HTTP 403; excluding model from WARP and switching it to the configured proxy lane", "component", "warp", "event", "warp_model_bypass", "model", model, "reason", reason)
+	}
+}
+
+// bypassWARPOnForbidden implements the opt-in adaptive policy: a 403 carried
+// by WARP removes that model from the WARP lane for the lifetime of this
+// Gateway and asks the caller to retry the same request through the normal
+// proxy/direct path.
+func (g *Gateway) bypassWARPOnForbidden(ctx context.Context, model string, resp *http.Response) bool {
+	if g == nil || !g.warpProxyOn403 || isDiagnosticRequest(ctx) || resp == nil || resp.StatusCode != http.StatusForbidden {
+		return false
+	}
+	g.bypassWARPForModel(model, "HTTP 403 via WARP")
+	return true
 }
 
 // warpUsesBun mirrors inferenceClient for traffic that leaves through WARP:
@@ -417,6 +478,11 @@ func (g *Gateway) observeKeyResultWARP(ctx context.Context, nodes *upstreamNodes
 	// has just retired; holding it against the key would stop a single-key
 	// rotation after the first attempt instead of retrying on a fresh exit.
 	if resp != nil && (resp.StatusCode == http.StatusTooManyRequests || peekNetworkAbuseBlock(resp)) {
+		return
+	}
+	if g.warpProxyOn403 && resp != nil && resp.StatusCode == http.StatusForbidden {
+		// The adaptive 403 policy attributes this rejection to the WARP exit,
+		// not to the key: the next attempt uses the key through the proxy lane.
 		return
 	}
 	nodes.MarkFailure(node, resp, err)

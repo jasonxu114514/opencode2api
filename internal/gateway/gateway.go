@@ -83,10 +83,13 @@ type Gateway struct {
 	// warp, when non-nil, is the shared userspace WARP pool. Free-model
 	// traffic on the anonymous lane and the Zen key tier leaves through it
 	// instead of the configured proxies and transports.
-	warp         *warp.Pool
-	catalog      *models.ModelCatalog
-	monitor      *telemetry.Metrics
-	availability *models.AvailabilityRegistry
+	warp           *warp.Pool
+	warpProxyOn403 bool
+	warpBypassMu   sync.RWMutex
+	warpBypass     map[string]struct{}
+	catalog        *models.ModelCatalog
+	monitor        *telemetry.Metrics
+	availability   *models.AvailabilityRegistry
 	// attemptTimeout bounds a whole upstream attempt (dial + write + headers
 	// and, when the first-event wait is enabled, the first event), not just
 	// the header wait. Zero arms no per-attempt deadline: each attempt is then
@@ -172,6 +175,8 @@ func New(cfg config.Config, logger *slog.Logger, monitor *telemetry.Metrics, war
 		goNodes:        goNodes,
 		anonymous:      anonymousPool(cfg.Anonymous, transports, cooldown, anonymousBackoffFromConfig(cfg.Models.AnonymousBackoff)),
 		warp:           warpPool,
+		warpProxyOn403: warpProxyOn403FromEnv(),
+		warpBypass:     make(map[string]struct{}),
 		catalog:        catalog,
 		monitor:        monitor,
 		attemptTimeout: attemptDeadline(cfg),
