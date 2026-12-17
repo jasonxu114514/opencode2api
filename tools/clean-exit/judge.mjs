@@ -35,6 +35,7 @@ const PROMPT = 'Reply exactly: OK';
 const IP_URL = 'https://api.ipify.org';
 const MAX_CAPTURE_BYTES = 2 * 1024 * 1024;
 const MAX_IP_RESPONSE_BYTES = 8 * 1024;
+const MAX_HEALTH_BYTES = 64 * 1024;
 const CONTROLLER_TIMEOUT_MS = 10_000;
 const NATIVE_PROBE_TIMEOUT_MS = 5_000;
 const SETTLE_MS = 300;
@@ -94,7 +95,9 @@ function redact(value, options) {
     options?.proxy ? proxyUrlForEnv(options.proxy, options.proxyAuth) : '',
   ];
   for (const secret of secrets) {
-    if (typeof secret === 'string' && secret) {
+    // A one- or two-character secret would otherwise rewrite every matching
+    // letter in the message. Real controller/proxy keys are far longer.
+    if (typeof secret === 'string' && secret.length >= 4) {
       text = text.split(secret).join('[redacted]');
     }
   }
@@ -148,13 +151,21 @@ export async function probeNative(options) {
       `native broker ${options.native} /healthz returned HTTP ${response.status}`,
     );
   }
+  if (text.length > MAX_HEALTH_BYTES) {
+    throw new Error(`native broker ${options.native} /healthz response was too large`);
+  }
   let payload;
   try {
     payload = JSON.parse(text);
   } catch {
     payload = null;
   }
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+  if (
+    !payload ||
+    typeof payload !== 'object' ||
+    Array.isArray(payload) ||
+    (payload.status !== 'ok' && payload.status !== 'degraded')
+  ) {
     throw new Error(
       `native broker ${options.native} did not return a native-free health payload`,
     );
@@ -427,26 +438,35 @@ async function resolveExitIp(options) {
 
 function readResponseLimited(response, timeoutMs) {
   return new Promise((resolvePromise) => {
-    const chunks = [];
     let total = 0;
     let settled = false;
+    let reader = null;
     const finish = (value) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      try {
+        reader?.releaseLock();
+      } catch {
+        // the reader is mid-read or already released
+      }
       resolvePromise(value);
     };
-    const timer = setTimeout(
-      () => finish({ timedOut: true, overflow: false, text: '' }),
-      Math.max(1, timeoutMs),
-    );
+    const timer = setTimeout(() => {
+      try {
+        reader?.cancel().catch(() => {});
+      } catch {
+        // ignore
+      }
+      finish({ timedOut: true, overflow: false, text: '' });
+    }, Math.max(1, timeoutMs));
 
     const body = response.body;
     if (!body) {
       finish({ timedOut: false, overflow: false, text: '' });
       return;
     }
-    const reader = body.getReader();
+    reader = body.getReader();
     const decoder = new TextDecoder();
     let text = '';
 
@@ -489,6 +509,9 @@ export async function runNative(options) {
     stream: false,
   });
 
+  const controller = new AbortController();
+  const deadline = Date.now() + options.timeoutMs;
+  const timer = setTimeout(() => controller.abort(), options.timeoutMs);
   let response;
   try {
     response = await fetch(endpoint, {
@@ -496,10 +519,14 @@ export async function runNative(options) {
       headers,
       body: payload,
       redirect: 'error',
-      signal: AbortSignal.timeout(options.timeoutMs),
+      signal: controller.signal,
     });
   } catch (error) {
-    const timedOut = error?.name === 'AbortError' || error?.name === 'TimeoutError';
+    clearTimeout(timer);
+    const timedOut =
+      controller.signal.aborted ||
+      error?.name === 'AbortError' ||
+      error?.name === 'TimeoutError';
     return {
       status: null,
       contentType: '',
@@ -511,7 +538,8 @@ export async function runNative(options) {
   }
 
   const contentType = response.headers.get('content-type') || '';
-  const read = await readResponseLimited(response, options.timeoutMs);
+  const read = await readResponseLimited(response, deadline - Date.now());
+  clearTimeout(timer);
   return {
     status: response.status,
     contentType,

@@ -66,7 +66,7 @@ func TestLoadKeepsOnlyValidatedUnexpiredNodes(t *testing.T) {
 // broker serves 503 instead of guessing exits.
 func TestLoadRejectsBadStores(t *testing.T) {
 	for name, raw := range map[string]string{
-		"bad version": `{"version":2,"nodes":{}}`,
+		"bad version": `{"version":99,"nodes":{}}`,
 		"bad json":    `{"version":`,
 	} {
 		path := filepath.Join(t.TempDir(), "clean-exit.json")
@@ -367,4 +367,44 @@ func newMemPool(t *testing.T, now time.Time, size int) (*Pool, error) {
 		}
 	}
 	return p, nil
+}
+
+func TestPoolV2ModelScopedLoadAndProxy(t *testing.T) {
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	path := filepath.Join(t.TempDir(), "clean-v2.json")
+	doc := Store{
+		Version:   PoolVersionV2,
+		UpdatedAt: now.Format(time.RFC3339),
+		Nodes: map[string]Entry{
+			"10.0.0.1|deepseek-v4.1-flash-free": {
+				IP: "10.0.0.1", Node: "node-ds", Status: StatusClean,
+				VerifiedAt: now.Format(time.RFC3339), TTLMs: int64(6 * time.Hour / time.Millisecond),
+				Model: "deepseek-v4.1-flash-free", Proxy: "socks5h://127.0.0.1:53000",
+			},
+			"10.0.0.1|muse-ember-1.1-free": {
+				IP: "10.0.0.1", Node: "node-muse", Status: StatusClean,
+				VerifiedAt: now.Format(time.RFC3339), TTLMs: int64(6 * time.Hour / time.Millisecond),
+				Model: "muse-ember-1.1-free", Proxy: "socks5h://127.0.0.1:53001",
+			},
+		},
+	}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p, err := Load(path, Options{Now: fixedNow(now)})
+	if err != nil {
+		t.Fatalf("Load v2: %v", err)
+	}
+	ds := p.NodesForModel("deepseek-v4.1-flash-free")
+	muse := p.NodesForModel("opencode/muse-ember-1.1-free")
+	if len(ds) != 1 || ds[0].Node != "node-ds" || ds[0].Proxy != "socks5h://127.0.0.1:53000" {
+		t.Fatalf("ds nodes = %+v", ds)
+	}
+	if len(muse) != 1 || muse[0].Node != "node-muse" || muse[0].Proxy != "socks5h://127.0.0.1:53001" {
+		t.Fatalf("muse nodes = %+v", muse)
+	}
 }

@@ -53,6 +53,7 @@ type scheduleConfig struct {
 	SessionRotation    string   `json:"session_rotation"`
 	Prompts            []string `json:"prompts"`
 	Model              string   `json:"model"`
+	Models             []string `json:"models,omitempty"`
 	Seed               uint64   `json:"seed"`
 	MinDistinctProxies int      `json:"min_distinct_proxies"`
 	MinDistinctNodes   int      `json:"min_distinct_nodes"`
@@ -68,36 +69,38 @@ type scheduleConfig struct {
 // fileConfig is the reproducible input document. No secret belongs here: use
 // url_env for authenticated proxies and api_key_env for a broker bearer key.
 type fileConfig struct {
-	BaseURLs       []string       `json:"base_urls"`
-	UpstreamLabel  string         `json:"upstream_label"`
-	Proxies        []proxyConfig  `json:"proxies"`
-	Scenario       scheduleConfig `json:"scenario"`
-	IPProbe        bool           `json:"ip_probe"`
-	RequestTimeout string         `json:"request_timeout"`
-	ProbeTimeout   string         `json:"probe_timeout"`
-	AbortOnQuota   bool           `json:"abort_on_quota"`
-	CPUPID         int            `json:"cpu_pid,omitempty"`
-	APIKeyEnv      string         `json:"api_key_env"`
+	BaseURLs            []string       `json:"base_urls"`
+	UpstreamLabel       string         `json:"upstream_label"`
+	Proxies             []proxyConfig  `json:"proxies"`
+	Scenario            scheduleConfig `json:"scenario"`
+	IPProbe             bool           `json:"ip_probe"`
+	RequestTimeout      string         `json:"request_timeout"`
+	ProbeTimeout        string         `json:"probe_timeout"`
+	AbortOnQuota        bool           `json:"abort_on_quota"`
+	AllowFailedVerdicts bool           `json:"allow_failed_verdicts,omitempty"`
+	CPUPID              int            `json:"cpu_pid,omitempty"`
+	APIKeyEnv           string         `json:"api_key_env"`
 }
 
 // options is the fully resolved run input.
 type options struct {
-	configPath     string
-	outPath        string
-	rawPath        string
-	planOnly       bool
-	baseURLs       []string
-	proxies        []proxyConfig
-	scenario       bench.Scenario
-	ipProbe        bool
-	requestTimeout time.Duration
-	probeTimeout   time.Duration
-	abortOnQuota   bool
-	cpuPID         int
-	apiKeyEnv      string
-	apiKey         string
-	upstreamLabel  string
-	probes         []probeResult
+	configPath          string
+	outPath             string
+	rawPath             string
+	planOnly            bool
+	baseURLs            []string
+	proxies             []proxyConfig
+	scenario            bench.Scenario
+	ipProbe             bool
+	requestTimeout      time.Duration
+	probeTimeout        time.Duration
+	abortOnQuota        bool
+	allowFailedVerdicts bool
+	cpuPID              int
+	apiKeyEnv           string
+	apiKey              string
+	upstreamLabel       string
+	probes              []probeResult
 }
 
 func defaultConfig() fileConfig {
@@ -174,6 +177,10 @@ func parseOptions(args []string) (options, error) {
 		rawPath     = fs.String("raw", "", "optional JSONL sample output path")
 		planOnly    = fs.Bool("plan-only", false, "build and print the plan, no network")
 		scenario    = fs.String("scenario", "", "scenario base: live500x60, smoke, 500rpm10m")
+		modelFlag   = fs.String("model", "", "single model override (overrides config)")
+		modelsFlag  = fs.String("models", "", "comma-separated models for deterministic per-request round-robin; empty uses the default single model")
+		strictFlag  = fs.Bool("strict", true, "exit 2 when any verdict fails (default true)")
+		allowFailed = fs.Bool("allow-failed-verdicts", false, "exit 0 even when verdicts fail")
 		noIPProbe   = fs.Bool("no-ip-probe", false, "skip the preflight exit-IP probe")
 		noAbort     = fs.Bool("no-abort-on-quota", false, "keep sending after an upstream quota response")
 		cpuPID      = fs.Int("cpu-pid", 0, "optional broker PID to sample process CPU usage via /proc")
@@ -227,6 +234,31 @@ func parseOptions(args []string) (options, error) {
 	if visited["sessions"] {
 		cfg.Scenario.Sessions = sessions
 	}
+	if visited["model"] {
+		m := strings.TrimSpace(*modelFlag)
+		if m == "" {
+			m = bench.DefaultModel
+		}
+		cfg.Scenario.Model = m
+		cfg.Scenario.Models = nil
+	}
+	if visited["models"] {
+		models := parseModelList(*modelsFlag)
+		if len(models) == 0 {
+			cfg.Scenario.Model = bench.DefaultModel
+			cfg.Scenario.Models = nil
+		} else {
+			cfg.Scenario.Models = models
+			cfg.Scenario.Model = models[0]
+		}
+	}
+	allowFailedVerdicts := cfg.AllowFailedVerdicts
+	if visited["strict"] {
+		allowFailedVerdicts = !*strictFlag
+	}
+	if visited["allow-failed-verdicts"] {
+		allowFailedVerdicts = *allowFailed
+	}
 	if visited["base-url"] {
 		cfg.BaseURLs = baseURL
 	}
@@ -277,21 +309,22 @@ func parseOptions(args []string) (options, error) {
 		apiKey = strings.TrimSpace(os.Getenv(cfg.APIKeyEnv))
 	}
 	return options{
-		configPath:     *configPath,
-		outPath:        *outPath,
-		rawPath:        *rawPath,
-		planOnly:       *planOnly,
-		baseURLs:       cfg.BaseURLs,
-		proxies:        cfg.Proxies,
-		scenario:       sc,
-		ipProbe:        cfg.IPProbe,
-		requestTimeout: reqTO,
-		probeTimeout:   probeTimeout,
-		abortOnQuota:   cfg.AbortOnQuota,
-		cpuPID:         cfg.CPUPID,
-		apiKeyEnv:      cfg.APIKeyEnv,
-		apiKey:         apiKey,
-		upstreamLabel:  upstream,
+		configPath:          *configPath,
+		outPath:             *outPath,
+		rawPath:             *rawPath,
+		planOnly:            *planOnly,
+		baseURLs:            cfg.BaseURLs,
+		proxies:             cfg.Proxies,
+		scenario:            sc,
+		ipProbe:             cfg.IPProbe,
+		requestTimeout:      reqTO,
+		probeTimeout:        probeTimeout,
+		abortOnQuota:        cfg.AbortOnQuota,
+		allowFailedVerdicts: allowFailedVerdicts,
+		cpuPID:              cfg.CPUPID,
+		apiKeyEnv:           cfg.APIKeyEnv,
+		apiKey:              apiKey,
+		upstreamLabel:       upstream,
 	}, nil
 }
 
@@ -302,6 +335,51 @@ func (s *stringList) String() string { return strings.Join(*s, ",") }
 func (s *stringList) Set(v string) error {
 	*s = append(*s, v)
 	return nil
+}
+
+// parseModelList splits a comma-separated model list, trimming blanks and
+// removing duplicates while preserving order.
+func parseModelList(raw string) []string {
+	parts := strings.Split(raw, ",")
+	models := make([]string, 0, len(parts))
+	seen := map[string]bool{}
+	for _, part := range parts {
+		name := strings.TrimSpace(part)
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		models = append(models, name)
+	}
+	return models
+}
+
+// normalizeScenarioModels mirrors bench.Scenario model normalization so
+// callers see the same deterministic list before BuildPlan runs.
+func normalizeScenarioModels(model string, models []string) (string, []string) {
+	primary := strings.TrimSpace(model)
+	seen := map[string]bool{}
+	out := make([]string, 0, len(models)+1)
+	add := func(name string) {
+		name = strings.TrimSpace(name)
+		if name == "" || seen[name] {
+			return
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	for _, name := range models {
+		add(name)
+	}
+	if len(out) == 0 {
+		if primary == "" {
+			primary = bench.DefaultModel
+		}
+		out = append(out, primary)
+	} else if primary != "" && !seen[primary] {
+		out = append([]string{primary}, out...)
+	}
+	return out[0], out
 }
 
 // parseProxyFlags accepts either label=url or a bare URL. A bare URL gets a
@@ -392,6 +470,7 @@ func buildScenario(sc scheduleConfig) (bench.Scenario, error) {
 	if mode == "" {
 		mode = bench.RateSteady
 	}
+	model, models := normalizeScenarioModels(sc.Model, sc.Models)
 	scenario := bench.Scenario{
 		Name:               sc.Name,
 		RPM:                sc.RPM,
@@ -404,7 +483,8 @@ func buildScenario(sc scheduleConfig) (bench.Scenario, error) {
 		Concurrency:        sc.Concurrency,
 		SessionRotation:    rotation,
 		Prompts:            sc.Prompts,
-		Model:              sc.Model,
+		Model:              model,
+		Models:             models,
 		Seed:               sc.Seed,
 		MinDistinctProxies: sc.MinDistinctProxies,
 		MinDistinctNodes:   sc.MinDistinctNodes,

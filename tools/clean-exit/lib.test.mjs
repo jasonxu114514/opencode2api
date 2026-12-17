@@ -10,6 +10,8 @@ import {
   DEFAULT_TTLS,
   MAX_SCAN_CONCURRENCY,
   MAX_SCAN_LIMIT,
+  POOL_VERSION,
+  SCAN_MODELS,
   buildPoolEntry,
   classifyNativeResult,
   createPool,
@@ -68,9 +70,9 @@ const entryFor = (now, overrides = {}) =>
   });
 
 const poolFor = (now, entries) => ({
-  version: 1,
+  version: POOL_VERSION,
   updatedAt: new Date(now).toISOString(),
-  nodes: Object.fromEntries(entries.map((entry) => [entry.ip, entry])),
+  nodes: Object.fromEntries(entries.map((entry) => [`${entry.ip}|${entry.model}`, entry])),
 });
 
 const lcg = (seed) => () => {
@@ -263,11 +265,12 @@ test('TTL maths is deterministic and burned TTL is longer than clean TTL', () =>
   assert.throws(() => ttlForStatus('bogus'), /invalid status/);
 });
 
-test('pool merge preserves unexpired entries, replaces by IP, and prunes expired ones', () => {
+test('pool merge preserves unexpired entries, replaces by IP and model, and prunes expired ones', () => {
   const now = Date.UTC(2026, 0, 1);
   const cleanIp = '203.0.113.7';
   const expiredIp = '203.0.113.8';
   const unknownIp = '203.0.113.9';
+  const key = (ip, model = DEFAULT_MODEL) => `${ip}|${model}`;
 
   const clean = buildPoolEntry({
     ip: cleanIp,
@@ -303,30 +306,31 @@ test('pool merge preserves unexpired entries, replaces by IP, and prunes expired
   });
 
   const existing = {
-    version: 1,
+    version: 2,
     updatedAt: new Date(now - 500).toISOString(),
     nodes: {
-      [cleanIp]: { ...clean, secret: 'DO NOT KEEP' },
-      [expiredIp]: expired,
-      [unknownIp]: unknown,
+      [key(cleanIp)]: { ...clean, secret: 'DO NOT KEEP' },
+      [key(expiredIp)]: expired,
+      [key(unknownIp)]: unknown,
     },
   };
 
   const merged = mergePoolEntry(existing, replacement, now);
-  assert.equal(merged.version, 1);
+  assert.equal(merged.version, POOL_VERSION);
   assert.equal(merged.updatedAt, new Date(now).toISOString());
-  assert.equal(merged.nodes[cleanIp].status, 'burned');
-  assert.equal(merged.nodes[cleanIp].node, 'new burned node');
-  assert.equal(merged.nodes[unknownIp].status, 'unknown');
-  assert.equal(merged.nodes[expiredIp], undefined);
+  assert.equal(merged.nodes[key(cleanIp)].status, 'burned');
+  assert.equal(merged.nodes[key(cleanIp)].node, 'new burned node');
+  assert.equal(merged.nodes[key(unknownIp)].status, 'unknown');
+  assert.equal(merged.nodes[key(expiredIp)], undefined);
   assert.equal(JSON.stringify(merged).includes('DO NOT KEEP'), false);
-  assert.deepEqual(Object.keys(merged.nodes), [cleanIp, unknownIp].sort());
+  assert.deepEqual(Object.keys(merged.nodes), [key(cleanIp), key(unknownIp)].sort());
 });
 
 test('pool normalization drops malformed pools, mismatched keys, and bad entries', () => {
   const now = Date.UTC(2026, 0, 1);
   assert.deepEqual(normalizePool(null, now), createPool(now));
-  assert.deepEqual(normalizePool({ version: 2, nodes: {} }, now), createPool(now));
+  assert.deepEqual(normalizePool({ version: 3, nodes: {} }, now), createPool(now));
+  assert.deepEqual(normalizePool({ version: 2, nodes: [] }, now), createPool(now));
   assert.deepEqual(normalizePool({ version: 1, nodes: [] }, now), createPool(now));
 
   const good = buildPoolEntry({
@@ -338,15 +342,245 @@ test('pool normalization drops malformed pools, mismatched keys, and bad entries
     ttlMs: 60_000,
   });
   const mismatched = {
-    version: 1,
+    version: 2,
     updatedAt: new Date(now).toISOString(),
     nodes: {
-      '203.0.113.8': { ...good, ip: '203.0.113.7' },
-      '203.0.113.9': { ...good, ip: '203.0.113.9', status: 'not-a-status' },
-      '203.0.113.10': { ...good, ip: '203.0.113.10', ttlMs: -5 },
+      [`203.0.113.7|${DEFAULT_MODEL}`]: { ...good, ip: '203.0.113.8' },
+      [`203.0.113.9|${DEFAULT_MODEL}`]: { ...good, ip: '203.0.113.9', status: 'not-a-status' },
+      [`203.0.113.10|${DEFAULT_MODEL}`]: { ...good, ip: '203.0.113.10', ttlMs: -5 },
+      [`203.0.113.11|${DEFAULT_MODEL}`]: {
+        ...good,
+        ip: '203.0.113.11',
+        model: 'muse-ember-1.1-free',
+      },
     },
   };
   assert.deepEqual(normalizePool(mismatched, now).nodes, {});
+});
+
+test('pool v2 round trip keeps ip|model keys and canonical entries', () => {
+  const now = Date.UTC(2026, 0, 1);
+  const fresh = createPool(now);
+  assert.equal(fresh.version, POOL_VERSION);
+  assert.equal(fresh.version, 2);
+
+  const deepseek = entryFor(now, {
+    ip: '203.0.113.20',
+    node: 'node A',
+    model: DEFAULT_MODEL,
+  });
+  const muse = entryFor(now, {
+    ip: '203.0.113.20',
+    node: 'node A',
+    model: 'muse-ember-1.1-free',
+  });
+  const merged = mergePoolEntries(fresh, [deepseek, muse], now);
+  assert.equal(merged.version, 2);
+  assert.deepEqual(Object.keys(merged.nodes), [
+    `203.0.113.20|${DEFAULT_MODEL}`,
+    '203.0.113.20|muse-ember-1.1-free',
+  ].sort());
+  assert.deepEqual(merged.nodes[`203.0.113.20|${DEFAULT_MODEL}`], deepseek);
+  assert.deepEqual(merged.nodes['203.0.113.20|muse-ember-1.1-free'], muse);
+
+  const serialized = JSON.parse(JSON.stringify(merged));
+  const normalized = normalizePool(serialized, now);
+  assert.deepEqual(normalized, merged);
+  assert.deepEqual(normalizePool(merged, now), merged);
+});
+
+test('two models for the same exit IP coexist and replace independently', () => {
+  const now = Date.UTC(2026, 0, 1);
+  const ip = '203.0.113.30';
+  const deepseekKey = `${ip}|${DEFAULT_MODEL}`;
+  const museKey = `${ip}|muse-ember-1.1-free`;
+  const deepseek = entryFor(now, {
+    ip,
+    node: 'shared node',
+    model: DEFAULT_MODEL,
+    status: 'clean',
+  });
+  const muse = entryFor(now, {
+    ip,
+    node: 'shared node',
+    model: 'muse-ember-1.1-free',
+    status: 'clean',
+  });
+
+  let pool = mergePoolEntries(createPool(now), [deepseek, muse], now);
+  assert.deepEqual(Object.keys(pool.nodes), [deepseekKey, museKey].sort());
+
+  pool = mergePoolEntry(
+    pool,
+    entryFor(now, {
+      ip,
+      node: 'shared node',
+      model: DEFAULT_MODEL,
+      status: 'burned',
+      ttlMs: ttlForStatus('burned'),
+    }),
+    now,
+  );
+  assert.equal(pool.nodes[deepseekKey].status, 'burned');
+  assert.equal(pool.nodes[museKey].status, 'clean');
+  assert.equal(pool.nodes[museKey].node, 'shared node');
+
+  pool = mergePoolEntry(
+    pool,
+    entryFor(now, {
+      ip,
+      node: 'shared node',
+      model: DEFAULT_MODEL,
+      status: 'clean',
+      verifiedAt: now - 100_000,
+      ttlMs: 1_000,
+    }),
+    now,
+  );
+  assert.equal(pool.nodes[deepseekKey], undefined);
+  assert.equal(pool.nodes[museKey].status, 'clean');
+});
+
+test('selectScanCandidates scopes pool coverage by model', () => {
+  const now = Date.UTC(2026, 0, 1);
+  const group = ['Alpha | 1', 'Beta | 2', 'Gamma | 3'];
+  const pool = poolFor(now, [
+    entryFor(now, {
+      ip: '203.0.113.1',
+      node: group[0],
+      model: DEFAULT_MODEL,
+      status: 'clean',
+    }),
+    entryFor(now, {
+      ip: '203.0.113.2',
+      node: group[1],
+      model: 'muse-ember-1.1-free',
+      status: 'burned',
+      ttlMs: ttlForStatus('burned'),
+    }),
+  ]);
+
+  const deepseek = selectScanCandidates({
+    groupNodes: group,
+    pool,
+    model: DEFAULT_MODEL,
+    now,
+  });
+  assert.deepEqual(deepseek.candidates, [group[1], group[2]]);
+  assert.equal(deepseek.stats.coveredTotal, 1);
+
+  const muse = selectScanCandidates({
+    groupNodes: group,
+    pool,
+    model: 'muse-ember-1.1-free',
+    now,
+  });
+  assert.deepEqual(muse.candidates, [group[0], group[2]]);
+  assert.equal(muse.stats.coveredTotal, 1);
+
+  const unscoped = selectScanCandidates({ groupNodes: group, pool, now });
+  assert.deepEqual(unscoped.candidates, [group[2]]);
+  assert.equal(unscoped.stats.coveredTotal, 2);
+
+  const other = selectScanCandidates({
+    groupNodes: group,
+    pool,
+    model: 'another-model',
+    now,
+  });
+  assert.deepEqual(other.candidates, group);
+
+  const ipPool = poolFor(now, [
+    entryFor(now, {
+      ip: '203.0.113.50',
+      node: 'Node Named Elsewhere',
+      model: DEFAULT_MODEL,
+      status: 'clean',
+    }),
+  ]);
+  assert.deepEqual(
+    selectScanCandidates({
+      groupNodes: ['203.0.113.50', 'Node Named Elsewhere'],
+      pool: ipPool,
+      model: DEFAULT_MODEL,
+      now,
+    }).candidates,
+    [],
+  );
+  assert.deepEqual(
+    selectScanCandidates({
+      groupNodes: ['203.0.113.50'],
+      pool: ipPool,
+      model: 'muse-ember-1.1-free',
+      now,
+    }).candidates,
+    ['203.0.113.50'],
+  );
+
+  const expiredPool = poolFor(now, [
+    entryFor(now, {
+      ip: '203.0.113.60',
+      node: group[0],
+      model: DEFAULT_MODEL,
+      status: 'clean',
+      verifiedAt: now - 100_000,
+      ttlMs: 1_000,
+    }),
+  ]);
+  assert.deepEqual(
+    selectScanCandidates({
+      groupNodes: group,
+      pool: expiredPool,
+      model: DEFAULT_MODEL,
+      now,
+    }).candidates,
+    group,
+  );
+
+  assert.throws(
+    () => selectScanCandidates({ groupNodes: group, pool, model: 'bad model', now }),
+    /model/,
+  );
+});
+
+test('legacy v1 pool keyed by ip is read and upgraded to v2', () => {
+  const now = Date.UTC(2026, 0, 1);
+  const entry = entryFor(now, {
+    ip: '203.0.113.7',
+    node: 'legacy node',
+    model: DEFAULT_MODEL,
+  });
+  const v1 = {
+    version: 1,
+    updatedAt: new Date(now - 500).toISOString(),
+    nodes: {
+      '203.0.113.7': entry,
+      '203.0.113.8': { ...entry, ip: '203.0.113.9' },
+    },
+  };
+
+  const normalized = normalizePool(v1, now);
+  assert.equal(normalized.version, 2);
+  assert.equal(normalized.updatedAt, v1.updatedAt);
+  assert.deepEqual(normalized.nodes, {
+    [`203.0.113.7|${DEFAULT_MODEL}`]: entry,
+  });
+
+  const merged = mergePoolEntry(
+    v1,
+    entryFor(now, {
+      ip: '203.0.113.7',
+      node: 'legacy node',
+      model: 'muse-ember-1.1-free',
+    }),
+    now,
+  );
+  assert.equal(merged.version, 2);
+  assert.deepEqual(Object.keys(merged.nodes), [
+    `203.0.113.7|${DEFAULT_MODEL}`,
+    '203.0.113.7|muse-ember-1.1-free',
+  ].sort());
+  assert.equal(merged.nodes[`203.0.113.7|${DEFAULT_MODEL}`].node, 'legacy node');
 });
 
 test('parseArgs uses safe defaults, requires the native path, and supports --flag=value', () => {
@@ -682,16 +916,17 @@ test('mergePoolEntries applies several verdicts, prunes expired entries, and sor
   });
 
   const merged = mergePoolEntries(base, [replacement, addition, expiredRewrite], now);
-  assert.equal(merged.version, 1);
+  const key = (ip, model = DEFAULT_MODEL) => `${ip}|${model}`;
+  assert.equal(merged.version, POOL_VERSION);
   assert.equal(merged.updatedAt, new Date(now).toISOString());
-  assert.equal(merged.nodes['203.0.113.10'].status, 'burned');
-  assert.equal(merged.nodes['203.0.113.10'].node, 'new burned node');
-  assert.equal(merged.nodes['203.0.113.12'].status, 'unknown');
-  assert.equal(merged.nodes['203.0.113.13'], undefined);
-  assert.equal(merged.nodes['203.0.113.11'], undefined);
-  assert.deepEqual(Object.keys(merged.nodes), ['203.0.113.10', '203.0.113.12']);
+  assert.equal(merged.nodes[key('203.0.113.10')].status, 'burned');
+  assert.equal(merged.nodes[key('203.0.113.10')].node, 'new burned node');
+  assert.equal(merged.nodes[key('203.0.113.12')].status, 'unknown');
+  assert.equal(merged.nodes[key('203.0.113.13')], undefined);
+  assert.equal(merged.nodes[key('203.0.113.11')], undefined);
+  assert.deepEqual(Object.keys(merged.nodes), [key('203.0.113.10'), key('203.0.113.12')]);
 
-  assert.equal(base.nodes['203.0.113.10'].status, 'clean');
+  assert.equal(base.nodes[key('203.0.113.10')].status, 'clean');
   assert.throws(() => mergePoolEntries(base, [replacement, null], now), /invalid pool entry/);
   assert.throws(() => mergePoolEntries(base, 'not-an-array', now), /entries/);
 });
@@ -731,6 +966,8 @@ test('parseScanArgs defaults, repeatable --node, and bounded scan flags', () => 
     CLEAN_EXIT_PROXY_AUTH: 'user:pass',
   });
   assert.deepEqual(parsed.nodes, []);
+  assert.equal(parsed.model, DEFAULT_MODEL);
+  assert.deepEqual(parsed.models, [DEFAULT_MODEL]);
   assert.equal(parsed.secret, 'scan-secret');
   assert.equal(parsed.native, native);
   assert.equal(parsed.proxyAuth, 'user:pass');
@@ -774,6 +1011,19 @@ test('parseScanArgs defaults, repeatable --node, and bounded scan flags', () => 
   assert.equal(custom.timeoutMs, 5_000);
   assert.equal(custom.cleanTtlMs, 1_000);
   assert.equal(custom.burnedTtlMs, 2_000);
+  assert.equal(custom.model, DEFAULT_MODEL);
+  assert.deepEqual(custom.models, [DEFAULT_MODEL]);
+
+  const all = parseScanArgs(['--model', 'all'], env());
+  assert.equal(all.model, 'all');
+  assert.deepEqual(all.models, [...SCAN_MODELS]);
+  assert.deepEqual(all.models, [DEFAULT_MODEL, 'muse-ember-1.1-free']);
+
+  const single = parseScanArgs(['--model', 'muse-ember-1.1-free'], env());
+  assert.equal(single.model, 'muse-ember-1.1-free');
+  assert.deepEqual(single.models, ['muse-ember-1.1-free']);
+
+  assert.throws(() => parseScanArgs(['--model', 'bad model'], env()), /--model/);
 
   assert.throws(() => parseScanArgs([], {}), /--secret/);
   assert.throws(() => parseScanArgs([], { MIHOMO_SECRET: 's' }), /--native is required/);
@@ -817,6 +1067,9 @@ test('scan --help exits 0 without network I/O or secrets', () => {
   assert.match(run.stdout, /--limit/);
   assert.match(run.stdout, /--concurrency/);
   assert.match(run.stdout, /--order/);
+  assert.match(run.stdout, /--model/);
+  assert.match(run.stdout, /"all"/);
+  assert.match(run.stdout, /muse-ember-1\.1-free/);
   assert.match(run.stdout, /--out/);
   assert.match(run.stdout, /ofm-outlet/);
   assert.match(run.stdout, /selector/i);
@@ -849,10 +1102,10 @@ test('validated clean selection rejects unvalidated and expired entries', () => 
   const now = Date.parse('2026-12-15T12:00:00Z');
   const iso = (offsetMs) => new Date(now + offsetMs).toISOString();
   const pool = {
-    version: 1,
+    version: 2,
     updatedAt: iso(0),
     nodes: {
-      '1.1.1.1': {
+      [`1.1.1.1|${DEFAULT_MODEL}`]: {
         ip: '1.1.1.1',
         node: 'clean-valid',
         status: 'clean',
@@ -860,7 +1113,7 @@ test('validated clean selection rejects unvalidated and expired entries', () => 
         ttlMs: 3600_000,
         model: DEFAULT_MODEL,
       },
-      '2.2.2.2': {
+      [`2.2.2.2|${DEFAULT_MODEL}`]: {
         ip: '2.2.2.2',
         node: 'clean-expired',
         status: 'clean',
@@ -868,7 +1121,7 @@ test('validated clean selection rejects unvalidated and expired entries', () => 
         ttlMs: 3600_000,
         model: DEFAULT_MODEL,
       },
-      '3.3.3.3': {
+      [`3.3.3.3|${DEFAULT_MODEL}`]: {
         ip: '3.3.3.3',
         node: 'burned-verdict',
         status: 'burned',
@@ -876,7 +1129,7 @@ test('validated clean selection rejects unvalidated and expired entries', () => 
         ttlMs: 48 * 3600_000,
         model: DEFAULT_MODEL,
       },
-      '4.4.4.4': {
+      [`4.4.4.4|${DEFAULT_MODEL}`]: {
         ip: '4.4.4.4',
         node: 'unknown-verdict',
         status: 'unknown',
@@ -884,7 +1137,7 @@ test('validated clean selection rejects unvalidated and expired entries', () => 
         ttlMs: 900_000,
         model: DEFAULT_MODEL,
       },
-      '5.5.5.5': {
+      [`5.5.5.5|${DEFAULT_MODEL}`]: {
         ip: '5.5.5.5',
         node: 'clean-malformed',
         status: 'clean',

@@ -32,3 +32,5 @@ test/
 clean-exit.json
 .clean-exit.json.*.tmp
 native-free*.log
+
+.worktrees/

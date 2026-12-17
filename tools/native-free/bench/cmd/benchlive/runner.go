@@ -25,12 +25,13 @@ import (
 // proxySpec is one resolved egress path. RawURL may carry a password and never
 // reaches the report; Sanitized is what every artifact uses.
 type proxySpec struct {
-	Label     string
-	RawURL    string
-	Sanitized string
-	Node      string
-	ProbeIP   string
-	ProbeErr  string
+	Label         string
+	RawURL        string
+	Sanitized     string
+	Node          string
+	ObservedNodes []string
+	ProbeIP       string
+	ProbeErr      string
 }
 
 // probeResult is one exit-IP observation used both for validation and for the
@@ -71,32 +72,51 @@ func execute(ctx context.Context, opts options, plan bench.Plan, specs []proxySp
 	for _, spec := range specs {
 		proxyByLabel[spec.Label] = spec
 	}
-	bodies := make(map[string][]byte, len(plan.Scenario.Prompts)+1)
-	for _, prompt := range plan.Scenario.Prompts {
-		body, err := json.Marshal(chatRequest{
-			Model:    plan.Scenario.Model,
-			Messages: []chatMessage{{Role: "user", Content: prompt}},
-			Stream:   plan.Scenario.Stream,
-		})
-		if err != nil {
-			state.Aborted = true
-			state.Reason = "encode request body: " + err.Error()
-			return nil, state
-		}
-		bodies[prompt] = body
+	type bodyKey struct {
+		model  string
+		prompt string
 	}
-	if len(bodies) == 0 {
-		body, err := json.Marshal(chatRequest{
-			Model:    plan.Scenario.Model,
-			Messages: []chatMessage{{Role: "user", Content: bench.DefaultPrompt}},
-			Stream:   plan.Scenario.Stream,
-		})
-		if err != nil {
-			state.Aborted = true
-			state.Reason = "encode request body: " + err.Error()
-			return nil, state
+	prompts := plan.Scenario.Prompts
+	if len(prompts) == 0 {
+		prompts = []string{bench.DefaultPrompt}
+	}
+	models := make([]string, 0, len(plan.Scenario.Models)+1)
+	seenModel := map[string]bool{}
+	addModel := func(name string) {
+		name = strings.TrimSpace(name)
+		if name == "" || seenModel[name] {
+			return
 		}
-		bodies[bench.DefaultPrompt] = body
+		seenModel[name] = true
+		models = append(models, name)
+	}
+	for _, name := range plan.Scenario.Models {
+		addModel(name)
+	}
+	if plan.Scenario.Model != "" {
+		addModel(plan.Scenario.Model)
+	}
+	for _, req := range plan.Requests {
+		addModel(req.Model)
+	}
+	if len(models) == 0 {
+		addModel(bench.DefaultModel)
+	}
+	bodies := make(map[bodyKey][]byte, len(models)*len(prompts))
+	for _, model := range models {
+		for _, prompt := range prompts {
+			body, err := json.Marshal(chatRequest{
+				Model:    model,
+				Messages: []chatMessage{{Role: "user", Content: prompt}},
+				Stream:   plan.Scenario.Stream,
+			})
+			if err != nil {
+				state.Aborted = true
+				state.Reason = "encode request body: " + err.Error()
+				return nil, state
+			}
+			bodies[bodyKey{model: model, prompt: prompt}] = body
+		}
 	}
 
 	samples := make([]bench.Sample, 0, len(plan.Requests))
@@ -143,9 +163,14 @@ dispatch:
 		spec := proxyByLabel[req.Proxy]
 		upstream := opts.upstreamLabel
 		baseURL := opts.baseURLs[req.Index%len(opts.baseURLs)]
-		body := bodies[req.Prompt]
+		model := req.Model
+		if model == "" {
+			model = models[req.Index%len(models)]
+			req.Model = model
+		}
+		body := bodies[bodyKey{model: model, prompt: req.Prompt}]
 		if len(body) == 0 {
-			body = bodies[plan.Scenario.Prompts[0]]
+			body = bodies[bodyKey{model: model, prompt: prompts[0]}]
 		}
 		wg.Add(1)
 		go func(req bench.Request, spec proxySpec, baseURL string, body []byte) {
@@ -219,9 +244,40 @@ func newBrokerClient() *http.Client {
 	}
 }
 
+// responseAttribution extracts broker-reported node/exit attribution from a
+// response. Proxy URLs are sanitized so credentials never reach a sample.
+func responseAttribution(h http.Header) (node, proxy string) {
+	first := func(names ...string) string {
+		for _, name := range names {
+			value := strings.TrimSpace(h.Get(name))
+			if value == "" {
+				continue
+			}
+			if strings.Contains(value, "://") {
+				value = sanitizeProxyURL(value)
+			}
+			return value
+		}
+		return ""
+	}
+	node = first(
+		"X-Native-Node",
+		"X-Native-Exit-Node",
+		"X-Native-Exit-IP",
+		"X-Native-Node-IP",
+		"X-Native-Exit",
+		"X-Exit-IP",
+		"X-Upstream-Node",
+		"X-Node",
+	)
+	proxy = first("X-Native-Proxy", "X-Exit-Proxy", "X-Proxy-Node")
+	return node, proxy
+}
+
 func doRequest(parent context.Context, runStart time.Time, client *http.Client, opts options, req bench.Request, spec proxySpec, baseURL, upstream string, body []byte, secrets []string) bench.Sample {
 	sample := bench.Sample{
 		Index:       req.Index,
+		Model:       req.Model,
 		Session:     req.Session,
 		Proxy:       spec.Label,
 		Node:        spec.Node,
@@ -246,6 +302,10 @@ func doRequest(parent context.Context, runStart time.Time, client *http.Client, 
 	} else {
 		httpReq.Header.Set("Accept", "application/json")
 	}
+	if req.Session != "" {
+		httpReq.Header.Set("X-Native-Session", req.Session)
+		httpReq.Header.Set("X-Opencode-Session", req.Session)
+	}
 	if spec.RawURL != "" {
 		httpReq.Header.Set("X-Native-Proxy", spec.RawURL)
 	}
@@ -261,6 +321,19 @@ func doRequest(parent context.Context, runStart time.Time, client *http.Client, 
 	}
 	defer resp.Body.Close()
 	sample.Status = resp.StatusCode
+	if node, proxyAttr := responseAttribution(resp.Header); node != "" || proxyAttr != "" {
+		if node != "" {
+			sample.Node = node
+		}
+		if proxyAttr != "" {
+			if sample.Node == "" {
+				sample.Node = proxyAttr
+			}
+			if sample.Proxy == "" {
+				sample.Proxy = proxyAttr
+			}
+		}
+	}
 
 	buf := make([]byte, 32*1024)
 	captured := make([]byte, 0, 512)

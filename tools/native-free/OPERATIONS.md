@@ -174,23 +174,20 @@ records node names and cooldown timestamps, never credentials.
 
 ### Quota exhaustion vs rate limiting
 
-Both arrive as HTTP `429`. The classifier separates them for observability
-(`quota_exhausted_total` vs `rate_limited_total` logs/metrics), but **both
-currently burn the exit** for the process/persisted state, apply the cooldown,
-and rotate to the next clean node; in this broker version a rate-limited exit
-needs pool/state refresh or a clean-exit refill to be used again.
+Both arrive as HTTP `429`. The classifier separates them into distinct
+exclusion policies and metrics (`upstream_quota_exhausted_total` vs
+`upstream_rate_limited_total`):
 
 | Signal | Meaning | Broker behavior |
 | --- | --- | --- |
-| Quota exhausted (free allowance/usage message, no useful retry hint) | The account/daily allowance behind that exit is spent; retrying now cannot help. | Burn the node (process + persisted state), rotate to the next clean node, never select it again until the pool/state is refreshed. |
-| Rate limited (`Retry-After`, burst/throttle message) | The exit is temporarily throttled. | Bucket it as rate-limited, apply the hinted/bounded cooldown and burn it the same way as quota (conservative: the exit IP is suspect), then rotate now. |
+| Quota exhausted (free allowance/usage message) | The free allowance behind that exit is spent for the current window. | Records a TTL-bounded quota burn (`quotaUntil` = entry TTL or 24h, persisted in v2 state), drops session pins for that node, rotates to the next clean node, and makes the exit reusable once the TTL lapses. |
+| Rate limited (`Retry-After`, burst/throttle message, or bare 429) | The exit is temporarily throttled. | Records a temporary cooldown (`Retry-After`, default 5m, max 24h, persisted in `cooldowns`) without quota-burning the node, drops session pins, and rotates; the exit becomes reusable once the cooldown expires. |
 
 Each upstream try consumes one of `--max-attempts` (default 3, range 1–20), so
 classification never turns into unbounded retries: when every candidate fails,
 the last upstream `429` (status and body) is passed through unchanged. Tests:
-`go test ./tools/native-free -run 'Quota|Rate'`. If the upstream response is
-ambiguous, the broker prefers the conservative quota-burn behavior so an
-exhausted exit is not hammered.
+`go test ./tools/native-free -run 'Quota|Rate'`. Legacy v1 state files migrate
+their `burned` timestamps into v2 `quotaUntil` (`burnedAt + 24h`) on load.
 
 ## One selector writer, one exchange at a time
 
@@ -397,8 +394,12 @@ Measured read-only on 2026-12-16 with `tools/native-free/resource/measure.sh
 
 Recorded so future work does not assume a capability that is blocked:
 
-- **Multi-outlet concurrency**: blocked by the single global mihomo `ofm-outlet`
-  selector. Concurrent distinct exits require one mihomo instance per lane.
+- **Multi-outlet concurrency**: resolved in two ways — per-request
+  `X-Native-Proxy` (used by `stablepool`'s `native-opencode` lane) and direct
+  multi-proxy pool mode (`--proxy-file` or per-node `proxy` in v2
+  `clean-exit.json`), where each client session pins to its own node for 1 hour
+  without mutating a global `ofm-outlet` selector. Single-selector `ofm-outlet`
+  mode remains available when no per-node proxies are configured.
 - **Provider/broker shared-outlet lease**: no cross-process lease or lock
   exists; `:8788` and `:8790` must not share one selector. One selector-driving
   process per mihomo instance, or separate mihomo instances.

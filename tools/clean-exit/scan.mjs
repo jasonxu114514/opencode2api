@@ -23,6 +23,7 @@ import {
   MAX_SCAN_CONCURRENCY,
   MAX_SCAN_LIMIT,
   POOL_VERSION,
+  SCAN_MODELS,
   SCAN_ORDERS,
   STATUSES,
   UsageError,
@@ -71,7 +72,9 @@ Options:
                            below the 10x active-IP validation target
   --active-ips <n>         exits actively carrying traffic (default: 1)
   --validation-factor <n>  margin over active IPs (default: 10, range 1..100)
-  --model <model>          native model id (default: ${DEFAULT_MODEL})
+  --model <model>          native model id, or "all" for each of
+                           ${SCAN_MODELS.join(', ')}
+                           (default: ${DEFAULT_MODEL})
   --api-key <key>          native broker bearer key (or NATIVE_FREE_API_KEY)
   --out <path>             pool file (default: ./clean-exit.json)
   --timeout-ms <n>         per-judge native request timeout
@@ -88,12 +91,12 @@ Selector safety:
   rotator, the native broker, or another judge.
 
 Pool:
-  Candidates are filtered by node name against unexpired entries in --out:
-  fresh clean entries stay usable and burned/unknown entries count as spent.
-  Each judge sends X-Native-Proxy to the native broker, writes a private
-  temporary pool, and the scanner merges the verified entry into --out with a
-  same-directory atomic rename and mode 0600. Secrets are never printed or
-  stored.
+  Candidates are filtered against unexpired entries in --out for the scanned
+  model (entries are keyed by exit IP and model): fresh clean entries stay
+  usable and burned/unknown entries count as spent. Each judge sends
+  X-Native-Proxy to the native broker, writes a private temporary pool, and the
+  scanner merges the verified entry into --out with a same-directory atomic
+  rename and mode 0600. Secrets are never printed or stored.
 
 Exit status: 0 when every selected candidate produced a verdict (including no
 candidates), 2 for usage errors, 1 when the controller, pool, or any judge could
@@ -208,8 +211,15 @@ async function readPool(path, now) {
   } catch {
     throw new Error(`${path} is not valid JSON; refusing to overwrite the pool`);
   }
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || raw.version !== POOL_VERSION) {
-    throw new Error(`${path} is not a version ${POOL_VERSION} pool; refusing to overwrite it`);
+  if (
+    !raw ||
+    typeof raw !== 'object' ||
+    Array.isArray(raw) ||
+    (raw.version !== 1 && raw.version !== POOL_VERSION)
+  ) {
+    throw new Error(
+      `${path} is not a version 1 or ${POOL_VERSION} pool; refusing to overwrite it`,
+    );
   }
   return normalizePool(raw, now);
 }
@@ -283,13 +293,13 @@ function judgeEnv(options) {
   return env;
 }
 
-function runJudge(options, node, tempOut) {
+function runJudge(options, node, model, tempOut) {
   const args = [
     JUDGE,
     '--node',
     node,
     '--model',
-    options.model,
+    model,
     '--controller',
     options.controller,
     '--proxy',
@@ -378,6 +388,10 @@ function runJudge(options, node, tempOut) {
         resolvePromise({ ok: false, error: 'judge summary node did not match the candidate' });
         return;
       }
+      if (summary.model !== model) {
+        resolvePromise({ ok: false, error: 'judge summary model did not match the candidate' });
+        return;
+      }
       const ip = parseExitIp(summary.ip);
       if (!ip) {
         resolvePromise({ ok: false, error: 'judge summary has an invalid exit IP' });
@@ -386,6 +400,7 @@ function runJudge(options, node, tempOut) {
       resolvePromise({
         ok: true,
         node,
+        model,
         status: summary.status,
         ip,
         reason: typeof summary.reason === 'string' ? summary.reason : '',
@@ -456,7 +471,7 @@ async function readJudgeEntry(tempOut, run, now) {
 
   const pool = normalizePool(raw, now);
   const entry = Object.values(pool.nodes).find(
-    (item) => item.ip === run.ip && item.node === run.node,
+    (item) => item.ip === run.ip && item.node === run.node && item.model === run.model,
   );
   if (!entry) throw new Error('judge pool entry did not match its summary');
   return entry;
@@ -476,20 +491,22 @@ function createPoolWriter(outPath) {
   };
 }
 
-async function judgeCandidate(options, node, writePool) {
+async function judgeCandidate(options, node, model, writePool) {
   const tempOut = tempPoolPath(options.out);
   try {
-    const run = await runJudge(options, node, tempOut);
-    if (!run.ok) return { node, failed: true, error: redact(run.error, options) };
+    const run = await runJudge(options, node, model, tempOut);
+    if (!run.ok) {
+      return { node, model, failed: true, error: redact(run.error, options) };
+    }
 
     const entry = await readJudgeEntry(tempOut, run, Date.now());
     await writePool([entry]);
 
-    const result = { node, status: run.status, ip: run.ip };
+    const result = { node, model, status: run.status, ip: run.ip };
     if (run.reason) result.reason = run.reason;
     return result;
   } catch (error) {
-    return { node, failed: true, error: redact(error, options) };
+    return { node, model, failed: true, error: redact(error, options) };
   } finally {
     await unlink(tempOut).catch(() => { });
   }
@@ -543,17 +560,38 @@ async function scan(options) {
   const existing = await readPool(outPath, startedAt);
   const groupNodes = await readGroup(options);
 
-  const selection = selectScanCandidates({
-    groupNodes,
-    pool: existing,
-    nodes: options.nodes,
-    limit: options.limit,
-    now: startedAt,
-    order: options.order,
-  });
-  if (selection.stats.groupValid === 0) {
-    throw new Error(`mihomo group ${GROUP_NAME} has no valid node names`);
+  const models =
+    Array.isArray(options.models) && options.models.length > 0
+      ? options.models
+      : options.model === 'all'
+        ? [...SCAN_MODELS]
+        : [options.model];
+
+  const selections = {};
+  const pairs = [];
+  const seenPairs = new Set();
+  for (const model of models) {
+    const selection = selectScanCandidates({
+      groupNodes,
+      pool: existing,
+      nodes: options.nodes,
+      model,
+      limit: options.limit,
+      now: startedAt,
+      order: options.order,
+    });
+    if (selection.stats.groupValid === 0) {
+      throw new Error(`mihomo group ${GROUP_NAME} has no valid node names`);
+    }
+    selections[model] = selection.stats;
+    for (const node of selection.candidates) {
+      const pairKey = `${node}\u0000${model}`;
+      if (seenPairs.has(pairKey)) continue;
+      seenPairs.add(pairKey);
+      pairs.push({ node, model });
+    }
   }
+
   if (options.concurrency > 1) {
     console.error(
       'warning: --concurrency > 1 races the global ofm-outlet selector; ' +
@@ -562,8 +600,8 @@ async function scan(options) {
   }
 
   const writePool = createPoolWriter(outPath);
-  const results = await runWorkers(selection.candidates, options.concurrency, (node) =>
-    judgeCandidate(options, node, writePool),
+  const results = await runWorkers(pairs, options.concurrency, ({ node, model }) =>
+    judgeCandidate(options, node, model, writePool),
   );
   const finishedAt = Date.now();
   const summary = summarizeScanResults(results, { startedAt, finishedAt });
@@ -572,7 +610,9 @@ async function scan(options) {
     out: outPath,
     order: options.order,
     concurrency: options.concurrency,
-    selection: selection.stats,
+    models,
+    selection: models.length === 1 ? selections[models[0]] : selections,
+    selections,
     ...summary,
     results,
   };

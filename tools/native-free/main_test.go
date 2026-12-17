@@ -343,7 +343,7 @@ func TestParseFlagsHardening(t *testing.T) {
 
 	for _, args := range [][]string{
 		{"--max-concurrency", "0"},
-		{"--max-concurrency", "65"},
+		{"--max-concurrency", "1025"},
 		{"--max-request-bytes", "0"},
 		{"--rate-rpm", "-1"},
 		{"--rate-rpm", "60001"},
@@ -355,6 +355,11 @@ func TestParseFlagsHardening(t *testing.T) {
 			t.Fatalf("parseFlags(%q) was accepted", args)
 		}
 	}
+	for _, n := range []string{"200", "1024"} {
+		if _, err := parseFlags([]string{"--max-concurrency", n}); err != nil {
+			t.Fatalf("parseFlags(--max-concurrency %s) rejected: %v", n, err)
+		}
+	}
 }
 
 func TestWaitRateTokenBucket(t *testing.T) {
@@ -364,8 +369,9 @@ func TestWaitRateTokenBucket(t *testing.T) {
 	b := newTestBroker(t, cfg, nil, nil)
 	fakeNow := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 	b.now = func() time.Time { return fakeNow }
-	b.rateLast = fakeNow
-	b.rateTokens = 2
+	b.rateBuckets = map[string]*rateBucket{
+		defaultModel: {tokens: 2, last: fakeNow},
+	}
 	var waits []time.Duration
 	b.rateSleep = func(ctx context.Context, d time.Duration) error {
 		if err := ctx.Err(); err != nil {
@@ -376,7 +382,7 @@ func TestWaitRateTokenBucket(t *testing.T) {
 		return nil
 	}
 	for i := 0; i < 5; i++ {
-		if err := b.waitRate(context.Background()); err != nil {
+		if err := b.waitRate(context.Background(), defaultModel); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -385,11 +391,20 @@ func TestWaitRateTokenBucket(t *testing.T) {
 		t.Fatalf("waits = %v, want %v", waits, want)
 	}
 
+	// Second model has its own independent bucket and gets full burst immediately.
+	waits = nil
+	if err := b.waitRate(context.Background(), museModel); err != nil {
+		t.Fatal(err)
+	}
+	if len(waits) != 0 {
+		t.Fatalf("independent model bucket waited unexpectedly: %v", waits)
+	}
+
 	// Long idle refills only up to the burst cap.
 	waits = nil
 	fakeNow = fakeNow.Add(10 * time.Second)
 	for i := 0; i < 3; i++ {
-		if err := b.waitRate(context.Background()); err != nil {
+		if err := b.waitRate(context.Background(), defaultModel); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -401,18 +416,19 @@ func TestWaitRateTokenBucket(t *testing.T) {
 	b.rateSleep = func(context.Context, time.Duration) error {
 		return errors.New("rate sleep called while disabled")
 	}
-	if err := b.waitRate(context.Background()); err != nil {
+	if err := b.waitRate(context.Background(), defaultModel); err != nil {
 		t.Fatalf("disabled waitRate error = %v", err)
 	}
 
 	b.cfg.rateRPM = 60
 	b.cfg.rateBurst = 1
-	b.rateTokens = 0
-	b.rateLast = fakeNow
+	b.rateBuckets = map[string]*rateBucket{
+		defaultModel: {tokens: 0, last: fakeNow},
+	}
 	b.rateSleep = sleepContext
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := b.waitRate(ctx); !errors.Is(err, context.Canceled) {
+	if err := b.waitRate(ctx, defaultModel); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled waitRate error = %v, want context.Canceled", err)
 	}
 }
@@ -426,8 +442,9 @@ func TestChatCompletionsLocalRateLimitTimeout(t *testing.T) {
 	selector := &fakeSelector{}
 	dial := &fakeDialer{selector: selector}
 	b := newTestBroker(t, cfg, selector, dial.dial)
-	b.rateLast = time.Now()
-	b.rateTokens = 0
+	b.rateBuckets = map[string]*rateBucket{
+		defaultModel: {tokens: 0, last: time.Now()},
+	}
 
 	rec := perform(b.routes(), http.MethodPost, "/v1/chat/completions", chatBody("hi"), nil)
 	if rec.Code != http.StatusTooManyRequests {
@@ -784,9 +801,9 @@ func TestChatCompletions429BurnsNodeAndPersistsCooldown(t *testing.T) {
 		t.Fatalf("completion = %+v", completion)
 	}
 
-	burned, cooldowns, current := b.nodeSnapshot()
-	if !burned["node-a"] || len(burned) != 1 {
-		t.Fatalf("burned = %+v", burned)
+	burned, quotaUntil, cooldowns, current, _ := b.nodeSnapshot(now)
+	if len(burned) != 0 || len(quotaUntil) != 0 {
+		t.Fatalf("rate-limit 429 must not quota-burn node: burned=%+v quotaUntil=%+v", burned, quotaUntil)
 	}
 	until, ok := cooldowns["node-a"]
 	if !ok || until.Before(now.Add(110*time.Second)) || until.After(now.Add(130*time.Second)) {
@@ -816,13 +833,10 @@ func TestChatCompletions429BurnsNodeAndPersistsCooldown(t *testing.T) {
 	if state.Version != stateFileVersion {
 		t.Fatalf("state version = %d", state.Version)
 	}
-	if at := state.Burned["node-a"]; at.IsZero() || at.After(time.Now().Add(time.Second)) {
-		t.Fatalf("persisted burn = %v", at)
-	}
 	if persisted := state.Cooldowns["node-a"]; persisted.Before(now.Add(110 * time.Second)) {
 		t.Fatalf("persisted cooldown = %v", persisted)
 	}
-	if len(state.Burned) != 1 || len(state.Cooldowns) != 1 {
+	if len(state.QuotaUntil) != 0 || len(state.Cooldowns) != 1 {
 		t.Fatalf("persisted state = %+v", state)
 	}
 
@@ -860,9 +874,9 @@ func TestChatCompletions429ExhaustionKeepsRetryAfter(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), "rate limited") {
 		t.Fatalf("upstream body = %s", rec.Body.String())
 	}
-	burned, _, _ := b.nodeSnapshot()
-	if len(burned) != 2 {
-		t.Fatalf("burned = %+v", burned)
+	_, _, cooldowns, _, _ := b.nodeSnapshot(time.Now())
+	if len(cooldowns) != 2 {
+		t.Fatalf("cooldowns = %+v", cooldowns)
 	}
 	if got := b.upstream429s.Load(); got != 2 {
 		t.Fatalf("429 counter = %d", got)
@@ -898,9 +912,9 @@ func TestChatCompletions401And403DoNotBurn(t *testing.T) {
 					t.Fatalf("request id = %q", payload.Error.RequestID)
 				}
 			}
-			burned, cooldowns, _ := b.nodeSnapshot()
-			if len(burned) != 0 || len(cooldowns) != 0 {
-				t.Fatalf("burned=%+v cooldowns=%+v", burned, cooldowns)
+			burned, quotaUntil, cooldowns, _, _ := b.nodeSnapshot(time.Now())
+			if len(burned) != 0 || len(quotaUntil) != 0 || len(cooldowns) != 0 {
+				t.Fatalf("burned=%+v quotaUntil=%+v cooldowns=%+v", burned, quotaUntil, cooldowns)
 			}
 			if calls := selector.callCount(); calls != 1 {
 				t.Fatalf("selector calls = %d, want the node reused without rotation", calls)
@@ -938,9 +952,9 @@ func TestChatCompletions5xxRetriesNextNode(t *testing.T) {
 	if len(completion.Choices) != 1 || completion.Choices[0].Message.Content != "next node" {
 		t.Fatalf("completion = %+v", completion)
 	}
-	burned, _, _ := b.nodeSnapshot()
-	if len(burned) != 0 {
-		t.Fatalf("5xx burned a node: %+v", burned)
+	burned, quotaUntil, _, _, _ := b.nodeSnapshot(time.Now())
+	if len(burned) != 0 || len(quotaUntil) != 0 {
+		t.Fatalf("5xx burned a node: burned=%+v quotaUntil=%+v", burned, quotaUntil)
 	}
 	if _, calls := selector.snapshot(); !reflect.DeepEqual(calls, []string{"node-a", "node-b"}) {
 		t.Fatalf("selector calls = %q", calls)
@@ -1015,7 +1029,7 @@ func TestStateFileLoadSavePrune(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "state.json")
 	seeded := brokerState{
-		Version: stateFileVersion,
+		Version: 1,
 		Burned: map[string]time.Time{
 			"node-keep":    now.Add(-time.Hour),
 			"node-stale":   now.Add(-time.Hour),
@@ -1047,8 +1061,8 @@ func TestStateFileLoadSavePrune(t *testing.T) {
 	if state.Version != stateFileVersion {
 		t.Fatalf("version = %d", state.Version)
 	}
-	if len(state.Burned) != 1 || state.Burned["node-keep"].IsZero() {
-		t.Fatalf("pruned burns = %+v", state.Burned)
+	if len(state.QuotaUntil) != 1 || !state.QuotaUntil["node-keep"].Equal(now.Add(23*time.Hour)) {
+		t.Fatalf("migrated quotaUntil = %+v", state.QuotaUntil)
 	}
 	if len(state.Cooldowns) != 1 || state.Cooldowns["node-keep"].Before(now) {
 		t.Fatalf("pruned cooldowns = %+v", state.Cooldowns)
@@ -1059,8 +1073,8 @@ func TestStateFileLoadSavePrune(t *testing.T) {
 
 	if _, changed, err := loadBrokerState(path, now, nil); err != nil || !changed {
 		t.Fatalf("unknown-node load = changed %v, %v", changed, err)
-	} else if len(state.Burned) != 1 {
-		t.Fatalf("burned map mutated: %+v", state.Burned)
+	} else if len(state.QuotaUntil) != 1 {
+		t.Fatalf("quotaUntil map mutated: %+v", state.QuotaUntil)
 	}
 	kept, _, err := loadBrokerState(path, now, nil)
 	if err != nil {
@@ -1176,7 +1190,7 @@ func TestStateCooldownHonoredAtStartup(t *testing.T) {
 	if _, calls := selector.snapshot(); !reflect.DeepEqual(calls, []string{"node-b"}) {
 		t.Fatalf("selector calls = %q", calls)
 	}
-	burned, cooldowns, _ := b.nodeSnapshot()
+	burned, _, cooldowns, _, _ := b.nodeSnapshot(now)
 	if len(burned) != 0 || len(cooldowns) != 1 {
 		t.Fatalf("loaded state: burned=%+v cooldowns=%+v", burned, cooldowns)
 	}
@@ -1231,7 +1245,7 @@ func TestHealthAndMetrics(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &health); err != nil {
 		t.Fatal(err)
 	}
-	if !health.Ready || health.CleanNodes != 1 || health.Burned != 1 || health.Cooldowns != 1 || health.CurrentNode != "" || health.ActiveLeases != 0 {
+	if !health.Ready || health.CleanNodes != 1 || health.Burned != 1 || health.Cooldowns != 0 || health.CurrentNode != "" || health.ActiveLeases != 0 {
 		t.Fatalf("health after burn = %+v", health)
 	}
 	if health.ActiveIPs != 0 || health.TargetIPs != 10 || !health.NeedsRefill {
@@ -1620,7 +1634,7 @@ func TestCleanPoolSelectionExpiryAndBurn(t *testing.T) {
 	if err != nil || loaded.Version != 1 {
 		t.Fatalf("load = %+v, %v", loaded, err)
 	}
-	if err := os.WriteFile(path, []byte(`{"version":2,"nodes":{}}`), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(`{"version":99,"nodes":{}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := loadCleanPool(path); err == nil {
@@ -1795,7 +1809,7 @@ func TestSessionPinAffinityExpiryAndCleanup(t *testing.T) {
 	if _, calls := selector.snapshot(); !reflect.DeepEqual(calls, []string{"node-a"}) {
 		t.Fatalf("selector calls = %q, want one pinned selection", calls)
 	}
-	if pin := b.pins["session-a"]; pin.node != "node-a" || pin.expiresAt != base.Add(sessionPinTTL) {
+	if pin := b.pins[pinMapKey("session-a", defaultModel)]; pin.node != "node-a" || pin.expiresAt != base.Add(sessionPinTTL) {
 		t.Fatalf("pin = %+v", pin)
 	}
 
@@ -1805,7 +1819,7 @@ func TestSessionPinAffinityExpiryAndCleanup(t *testing.T) {
 		t.Fatalf("second session node = %q, want node-a", other.node.Node)
 	}
 	b.releaseLease(other)
-	if pin := b.pins["session-b"]; pin.node != "node-a" {
+	if pin := b.pins[pinMapKey("session-b", defaultModel)]; pin.node != "node-a" {
 		t.Fatalf("second session pin = %+v", pin)
 	}
 
@@ -1850,7 +1864,7 @@ func TestSessionPinAffinityExpiryAndCleanup(t *testing.T) {
 		t.Fatalf("expired session node = %q, want the active node-b", expired.node.Node)
 	}
 	b.releaseLease(expired)
-	if pin := b.pins["session-a"]; pin.node != "node-b" || pin.expiresAt != clock.Add(sessionPinTTL) {
+	if pin := b.pins[pinMapKey("session-a", defaultModel)]; pin.node != "node-b" || pin.expiresAt != clock.Add(sessionPinTTL) {
 		t.Fatalf("refreshed pin = %+v", pin)
 	}
 
@@ -1861,7 +1875,7 @@ func TestSessionPinAffinityExpiryAndCleanup(t *testing.T) {
 	}
 	b.burnLease(failure, "60")
 	b.releaseLease(failure)
-	if _, ok := b.pins["session-a"]; ok {
+	if _, ok := b.pins[pinMapKey("session-a", defaultModel)]; ok {
 		t.Fatal("burned node kept a session pin")
 	}
 	rotated := acquire("session-a")
@@ -1931,9 +1945,9 @@ func TestChatCompletionsQuotaExhaustedRotatesToNextCleanNode(t *testing.T) {
 	if _, calls := selector.snapshot(); !reflect.DeepEqual(calls, []string{"node-a", "node-b"}) {
 		t.Fatalf("selector calls = %q", calls)
 	}
-	burned, cooldowns, _ := b.nodeSnapshot()
-	if !burned["node-a"] || len(burned) != 1 || len(cooldowns) != 1 {
-		t.Fatalf("burned=%+v cooldowns=%+v", burned, cooldowns)
+	_, quotaUntil, cooldowns, _, _ := b.nodeSnapshot(time.Now())
+	if _, ok := quotaUntil["node-a"]; !ok || len(quotaUntil) != 1 || len(cooldowns) != 0 {
+		t.Fatalf("quotaUntil=%+v cooldowns=%+v", quotaUntil, cooldowns)
 	}
 	if got := b.quotaExhausted.Load(); got != 1 {
 		t.Fatalf("quota counter = %d", got)
@@ -2004,9 +2018,9 @@ func TestChatCompletions401ReloadsCredentialOnce(t *testing.T) {
 			if _, calls := selector.snapshot(); len(calls) != 1 {
 				t.Fatalf("selector calls = %q, want the node reused", calls)
 			}
-			burned, cooldowns, _ := b.nodeSnapshot()
-			if len(burned) != 0 || len(cooldowns) != 0 {
-				t.Fatalf("burned=%+v cooldowns=%+v", burned, cooldowns)
+			burned, quotaUntil, cooldowns, _, _ := b.nodeSnapshot(time.Now())
+			if len(burned) != 0 || len(quotaUntil) != 0 || len(cooldowns) != 0 {
+				t.Fatalf("burned=%+v quotaUntil=%+v cooldowns=%+v", burned, quotaUntil, cooldowns)
 			}
 		})
 	}
@@ -2033,9 +2047,9 @@ func TestChatCompletionsRateLimitedBoundedRotation(t *testing.T) {
 	if calls := dial.callCount(); calls != cfg.maxAttempts {
 		t.Fatalf("dial attempts = %d, want bounded %d", calls, cfg.maxAttempts)
 	}
-	burned, cooldowns, _ := b.nodeSnapshot()
-	if len(burned) != cfg.maxAttempts || len(cooldowns) != cfg.maxAttempts {
-		t.Fatalf("burned=%+v cooldowns=%+v", burned, cooldowns)
+	_, quotaUntil, cooldowns, _, _ := b.nodeSnapshot(time.Now())
+	if len(quotaUntil) != 0 || len(cooldowns) != cfg.maxAttempts {
+		t.Fatalf("quotaUntil=%+v cooldowns=%+v", quotaUntil, cooldowns)
 	}
 	if got := b.rateLimited.Load(); got != int64(cfg.maxAttempts) {
 		t.Fatalf("rate counter = %d", got)
@@ -2162,5 +2176,270 @@ func TestOfficialWireFingerprint(t *testing.T) {
 		if strings.Contains(lower, forbidden) {
 			t.Fatalf("wire head carries %q: %q", forbidden, calls[0].head)
 		}
+	}
+}
+
+func TestTransportForPerRequestIsolation(t *testing.T) {
+	b := &broker{}
+
+	first, err := b.transportFor("socks5://127.0.0.1:1080")
+	if err != nil {
+		t.Fatalf("transportFor(first): %v", err)
+	}
+	same, err := b.transportFor("socks5://127.0.0.1:1080")
+	if err != nil {
+		t.Fatalf("transportFor(same): %v", err)
+	}
+	if first != same {
+		t.Fatalf("same exit must reuse one transport")
+	}
+
+	other, err := b.transportFor("socks5://127.0.0.1:1081")
+	if err != nil {
+		t.Fatalf("transportFor(other): %v", err)
+	}
+	if first == other {
+		t.Fatalf("distinct exits must not share a transport")
+	}
+
+	if _, err := b.transportFor("ftp://127.0.0.1:21"); err == nil {
+		t.Fatalf("invalid proxy scheme must be rejected before transport creation")
+	}
+
+	b.transport = first
+	fallback, err := b.transportFor("")
+	if err != nil {
+		t.Fatalf("transportFor(empty): %v", err)
+	}
+	if fallback != first {
+		t.Fatalf("empty X-Native-Proxy must use the default transport")
+	}
+
+	b.transportMu.Lock()
+	defer b.transportMu.Unlock()
+	if len(b.transports) != 2 {
+		t.Fatalf("transport cache size = %d, want 2 (invalid proxy must not be cached)", len(b.transports))
+	}
+}
+
+func TestTransportForConcurrentDistinctExits(t *testing.T) {
+	b := &broker{}
+	const n = 24
+	ptrs := make([]uintptr, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			transport, err := b.transportFor(fmt.Sprintf("socks5://127.0.0.1:%d", 3000+i))
+			if err != nil {
+				t.Errorf("transportFor(%d): %v", i, err)
+				return
+			}
+			ptrs[i] = reflect.ValueOf(transport).Pointer()
+		}(i)
+	}
+	wg.Wait()
+
+	seen := map[uintptr]bool{}
+	for _, ptr := range ptrs {
+		if ptr == 0 {
+			t.Fatalf("a concurrent transportFor call failed")
+		}
+		if seen[ptr] {
+			t.Fatalf("two distinct exits shared transport %x", ptr)
+		}
+		seen[ptr] = true
+	}
+	b.transportMu.Lock()
+	defer b.transportMu.Unlock()
+	if len(b.transports) != n || len(b.transportOrder) != n {
+		t.Fatalf("cache size = %d/%d, want %d", len(b.transports), len(b.transportOrder), n)
+	}
+}
+
+func TestDualModelRoutingAndUnknownModelRejected(t *testing.T) {
+	now := time.Now()
+	poolPath := filepath.Join(t.TempDir(), "clean-v2.json")
+	poolDoc := cleanPool{
+		Version:   2,
+		UpdatedAt: now.UTC().Format(time.RFC3339),
+		Nodes: map[string]poolNode{
+			"10.0.0.1|" + defaultModel: {IP: "10.0.0.1", Node: "node-ds", Status: "clean", VerifiedAt: now.UTC().Format(time.RFC3339), TTLMs: 3600000, Model: defaultModel},
+			"10.0.0.2|" + museModel:    {IP: "10.0.0.2", Node: "node-muse", Status: "clean", VerifiedAt: now.UTC().Format(time.RFC3339), TTLMs: 3600000, Model: museModel},
+		},
+	}
+	raw, _ := json.Marshal(poolDoc)
+	if err := os.WriteFile(poolPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	selector := &fakeSelector{}
+	var seenModels []string
+	dial := &fakeDialer{selector: selector, handler: func(node string, _ int, _ []byte, body []byte) (*http.Response, net.Conn, func() bool, error) {
+		plain, _, err := decodeBody(body, "gzip")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sent officialBody
+		if err := json.Unmarshal(plain, &sent); err != nil {
+			t.Fatal(err)
+		}
+		seenModels = append(seenModels, sent.Model)
+		return sseHTTPResponse("ok-" + sent.Model), nil, nil, nil
+	}}
+	b := newTestBroker(t, testConfig(poolPath, ""), selector, dial.dial)
+
+	// /v1/models lists defaultModel first, then museModel.
+	mrec := perform(b.routes(), http.MethodGet, "/v1/models", "", nil)
+	if mrec.Code != http.StatusOK {
+		t.Fatalf("/v1/models status = %d", mrec.Code)
+	}
+	var mlist struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(mrec.Body.Bytes(), &mlist); err != nil {
+		t.Fatal(err)
+	}
+	if len(mlist.Data) != 2 || mlist.Data[0].ID != defaultModel || mlist.Data[1].ID != museModel {
+		t.Fatalf("/v1/models = %+v", mlist.Data)
+	}
+
+	// Unknown model returns 400 with zero upstream calls.
+	bad := perform(b.routes(), http.MethodPost, "/v1/chat/completions", `{"model":"does-not-exist","messages":[{"role":"user","content":"hi"}]}`, nil)
+	if bad.Code != http.StatusBadRequest {
+		t.Fatalf("unknown model status = %d, want 400", bad.Code)
+	}
+	if len(seenModels) != 0 {
+		t.Fatalf("unknown model must not dial upstream; got %v", seenModels)
+	}
+
+	// Route deepseek and muse independently.
+	rec1 := perform(b.routes(), http.MethodPost, "/v1/chat/completions", `{"model":"`+defaultModel+`","messages":[{"role":"user","content":"hi"}]}`, nil)
+	if rec1.Code != http.StatusOK || rec1.Header().Get("X-Native-Node") != "node-ds" {
+		t.Fatalf("deepseek status=%d node=%q", rec1.Code, rec1.Header().Get("X-Native-Node"))
+	}
+	rec2 := perform(b.routes(), http.MethodPost, "/v1/chat/completions", `{"model":"`+museModel+`","messages":[{"role":"user","content":"hi"}]}`, nil)
+	if rec2.Code != http.StatusOK || rec2.Header().Get("X-Native-Node") != "node-muse" {
+		t.Fatalf("muse status=%d node=%q", rec2.Code, rec2.Header().Get("X-Native-Node"))
+	}
+	if !reflect.DeepEqual(seenModels, []string{defaultModel, museModel}) {
+		t.Fatalf("seenModels = %v", seenModels)
+	}
+}
+
+func TestRateLimitCooldownRecoversWhileQuotaBurnPersists(t *testing.T) {
+	fakeNow := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	poolPath := cleanPoolFile(t, fakeNow, "node-a", "node-b")
+	cfg := testConfig(poolPath, "")
+	cfg.maxAttempts = 2
+	selector := &fakeSelector{}
+	attempts := 0
+	dial := &fakeDialer{selector: selector, handler: func(node string, _ int, _ []byte, _ []byte) (*http.Response, net.Conn, func() bool, error) {
+		attempts++
+		if attempts == 1 && node == "node-a" {
+			resp := jsonHTTPResponse(http.StatusTooManyRequests, `{"error":{"message":"Rate limit reached for requests"}}`)
+			resp.Header.Set("Retry-After", "60")
+			return resp, nil, nil, nil
+		}
+		return sseHTTPResponse("ok-" + node), nil, nil, nil
+	}}
+	b := newTestBroker(t, cfg, selector, dial.dial)
+	b.now = func() time.Time { return fakeNow }
+
+	// First request rate-limits node-a (60s cooldown) and rotates to node-b.
+	rec := perform(b.routes(), http.MethodPost, "/v1/chat/completions", chatBody("hi"), nil)
+	if rec.Code != http.StatusOK || rec.Header().Get("X-Native-Node") != "node-b" {
+		t.Fatalf("first status=%d node=%q", rec.Code, rec.Header().Get("X-Native-Node"))
+	}
+
+	// Advance clock past 60s cooldown: node-a is reusable again (not permanently burned).
+	fakeNow = fakeNow.Add(65 * time.Second)
+	b.selMu.Lock()
+	b.retireLocked(b.active)
+	b.lastNode = "node-b"
+	b.selMu.Unlock()
+	rec2 := perform(b.routes(), http.MethodPost, "/v1/chat/completions", chatBody("hi2"), nil)
+	if rec2.Code != http.StatusOK || rec2.Header().Get("X-Native-Node") != "node-a" {
+		t.Fatalf("after cooldown expiry expected node-a, got status=%d node=%q", rec2.Code, rec2.Header().Get("X-Native-Node"))
+	}
+
+	// Now quota-exhaust node-a: advancing 65s must NOT restore it.
+	lease, err := b.acquireLease(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.burnQuotaLease(lease, defaultModel, "60")
+	b.releaseLease(lease)
+
+	fakeNow = fakeNow.Add(65 * time.Second)
+	b.selMu.Lock()
+	cands, err := b.candidateNodesLocked(defaultModel, fakeNow)
+	b.selMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range cands {
+		if c.Node == "node-a" {
+			t.Fatalf("quota-burned node-a must not recover after 65s")
+		}
+	}
+}
+
+func TestMultiProxyDirectParallelSessionsAndHealthActiveIPs(t *testing.T) {
+	now := time.Now()
+	proxyFile := filepath.Join(t.TempDir(), "proxies.txt")
+	if err := os.WriteFile(proxyFile, []byte("127.0.0.1:53000\n127.0.0.1:53001\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := testConfig(cleanPoolFile(t, now, "unused"), "")
+	cfg.proxyFile = proxyFile
+	cfg.maxConcurrency = 8
+
+	b := newTestBroker(t, cfg, &fakeSelector{}, nil)
+	l1, err := b.acquireLeaseForModel(context.Background(), defaultModel, "header\x00client-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	l2, err := b.acquireLeaseForModel(context.Background(), defaultModel, "header\x00client-b")
+	if err != nil {
+		b.releaseLease(l1)
+		t.Fatal(err)
+	}
+	defer b.releaseLease(l1)
+	defer b.releaseLease(l2)
+
+	if l1.node.Node == l2.node.Node {
+		t.Fatalf("distinct concurrent sessions collided on %q", l1.node.Node)
+	}
+	hrec := perform(b.routes(), http.MethodGet, "/healthz", "", nil)
+	if hrec.Code != http.StatusOK {
+		t.Fatalf("/healthz status = %d", hrec.Code)
+	}
+	var health struct {
+		ActiveIPs         int64          `json:"active_ips"`
+		TargetIPs         int            `json:"target_ips"`
+		CleanNodesByModel map[string]int `json:"clean_nodes_by_model"`
+	}
+	if err := json.Unmarshal(hrec.Body.Bytes(), &health); err != nil {
+		t.Fatal(err)
+	}
+	if health.ActiveIPs != 2 || health.TargetIPs != 20 {
+		t.Fatalf("health active_ips=%d target_ips=%d, want 2 and 20", health.ActiveIPs, health.TargetIPs)
+	}
+	if health.CleanNodesByModel[defaultModel] != 2 || health.CleanNodesByModel[museModel] != 2 {
+		t.Fatalf("clean_nodes_by_model = %+v", health.CleanNodesByModel)
+	}
+
+	// Repeat acquisition for client-a stays pinned to l1's node.
+	l1Again, err := b.acquireLeaseForModel(context.Background(), defaultModel, "header\x00client-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.releaseLease(l1Again)
+	if l1Again.node.Node != l1.node.Node {
+		t.Fatalf("client-a moved from %q to %q", l1.node.Node, l1Again.node.Node)
 	}
 }

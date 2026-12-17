@@ -89,12 +89,9 @@ another request's upstream exchange. For each request the broker:
    on the mihomo controller, waits until the selector reports the node, and
    lets new connections settle;
 3. sends the request over a fresh proxied TLS connection;
-4. on HTTP 429, classifies the response for observability
-   (`quota_exhausted` vs `rate_limited`), applies a cooldown derived from
-   `Retry-After` (or a conservative default), **burns the node** for the
-   process/persisted state in both classes, retires the lease, rotates to the
-   next clean node, and retries up to `--max-attempts`; burned nodes are never
-   selected again in the same process until the pool/state is refreshed;
+4. on HTTP 429, separates **quota exhaustion** from **rate limiting**:
+   - quota-exhausted 429 burns the exit for its verification TTL (default 24h, persisted in v2 `quotaUntil`) and rotates;
+   - rate-limited 429 applies a temporary cooldown (`Retry-After`, default 5m, max 24h, persisted in `cooldowns`) and rotates; the exit becomes reusable once the cooldown expires;
 5. on HTTP 5xx or a transport/malformed-response failure, retires the lease
    and retries another clean node within `--max-attempts`;
 6. on HTTP 401/403, reloads the credential once from the SQLite row and retries
@@ -186,12 +183,14 @@ supply a safe one and are included in logs. The completion route accepts only
 | `--project` | | `c9e1ef862a769cb4d2ee3dcdac80dcaa214897d9` |
 | `--body-template` | | `tools/native-free/official-body.json` |
 | `--model` | | `deepseek-v4.1-flash-free` |
+| `--model-spec` | `NATIVE_FREE_MODEL_SPECS` | built-in `deepseek-v4.1-flash-free` + `muse-ember-1.1-free` (`<id>=<templatePath>`) |
+| `--proxy-file` | `NATIVE_FREE_PROXY_FILE` | empty (optional newline-delimited proxy deck for direct parallel exits) |
 | `--session` | `NATIVE_FREE_SESSION` | verified 2.5.1 session |
 | `--session-template` | | empty |
 | `--api-key` | `NATIVE_FREE_API_KEY` | empty (local auth disabled) |
 | `--max-request-bytes` | | `1048576` (1 MiB) |
-| `--max-concurrency` | | `4` (range 1–64) |
-| `--state-file` | | empty (memory-only burns/cooldowns) |
+| `--max-concurrency` | | `4` (range 1–1024) |
+| `--state-file` | | empty (memory-only quota burns/cooldowns, v2 JSON with v1 migration) |
 | `--max-attempts` | | `3` |
 | `--rate-rpm` | | `0` (disabled; set `500` for the 500 RPM profile, range 0–60000) |
 | `--rate-burst` | | `20` (range 1–1000) |

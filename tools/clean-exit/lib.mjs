@@ -8,9 +8,10 @@
 
 import { isIP } from 'node:net';
 
-export const POOL_VERSION = 1;
+export const POOL_VERSION = 2;
 export const GROUP_NAME = 'ofm-outlet';
 export const DEFAULT_MODEL = 'deepseek-v4.1-flash-free';
+export const SCAN_MODELS = Object.freeze([DEFAULT_MODEL, 'muse-ember-1.1-free']);
 export const DEFAULT_CONTROLLER = 'http://127.0.0.1:17893';
 export const DEFAULT_PROXY = 'http://127.0.0.1:17892';
 export const NATIVE_FREE_URL_ENV = 'NATIVE_FREE_URL';
@@ -506,13 +507,19 @@ export function parseScanArgs(argv, env = {}) {
     nodes.push(node);
   }
 
-  const model = validateModel(options.model);
-  if (!model) throw new UsageError('--model is not a valid provider/model name');
+  let model;
+  if (options.model === 'all') {
+    model = 'all';
+  } else {
+    model = validateModel(options.model);
+    if (!model) throw new UsageError('--model is not a valid provider/model name');
+  }
   const secret = validateSecret(options.secret);
   if (!secret) throw new UsageError('--secret is required (or set MIHOMO_SECRET)');
 
   options.nodes = nodes;
   options.model = model;
+  options.models = model === 'all' ? [...SCAN_MODELS] : [model];
   options.secret = secret;
   options.native = validateNativeUrl(options.native);
   options.apiKey = validateApiKey(options.apiKey);
@@ -571,6 +578,10 @@ function canonicalEntry(entry) {
   return { ip, node, status: entry.status, verifiedAt, ttlMs, model };
 }
 
+function poolKey(entry) {
+  return `${entry.ip}|${entry.model}`;
+}
+
 /**
  * Build one canonical pool entry. Throws on invalid input so a bad judgement
  * can never overwrite the pool with unvalidated data.
@@ -612,7 +623,9 @@ function sortNodes(nodes) {
 
 /**
  * Accept a parsed pool file, drop unknown fields, malformed entries, and
- * expired entries. Anything with the wrong shape becomes an empty pool.
+ * expired entries. Version 2 keys entries by `<ip>|<model>`; legacy version 1
+ * files keyed by `<ip>` are read and upgraded to version 2. Anything with the
+ * wrong shape becomes an empty pool.
  * @param {unknown} raw
  * @param {number|string|Date} [now]
  * @returns {{version: number, updatedAt: string, nodes: Record<string, object>}}
@@ -621,27 +634,29 @@ export function normalizePool(raw, now = Date.now()) {
   const at = timestampMs(now);
   if (!Number.isFinite(at)) throw new TypeError('now must be a valid timestamp');
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return createPool(at);
-  if (raw.version !== POOL_VERSION) return createPool(at);
+  if (raw.version !== 1 && raw.version !== POOL_VERSION) return createPool(at);
   if (!raw.nodes || typeof raw.nodes !== 'object' || Array.isArray(raw.nodes)) {
     return createPool(at);
   }
 
   const updatedAt = isoOrNull(raw.updatedAt) || new Date(at).toISOString();
+  const legacy = raw.version === 1;
   const nodes = {};
-  for (const key of Object.keys(raw.nodes).sort()) {
+  for (const key of Object.keys(raw.nodes)) {
     const entry = canonicalEntry(raw.nodes[key]);
     if (!entry) continue;
-    if (entry.ip !== key) continue;
+    if (legacy ? entry.ip !== key : poolKey(entry) !== key) continue;
     if (isEntryExpired(entry, at)) continue;
-    nodes[entry.ip] = entry;
+    nodes[poolKey(entry)] = entry;
   }
-  return { version: POOL_VERSION, updatedAt, nodes };
+  return { version: POOL_VERSION, updatedAt, nodes: sortNodes(nodes) };
 }
 
 /**
  * Pure read-modify-write for several entries at once: keep every unexpired
- * entry and add/replace each supplied entry by IP. An expired supplied entry
- * removes that IP. The caller is responsible for the atomic file rename.
+ * entry and add/replace each supplied entry by exit IP and model. An expired
+ * supplied entry removes that `(ip, model)` entry. The caller is responsible
+ * for the atomic file rename.
  * @param {unknown} pool
  * @param {unknown[]} entries
  * @param {number|string|Date} [now]
@@ -657,10 +672,11 @@ export function mergePoolEntries(pool, entries, now = Date.now()) {
   for (const input of entries) {
     const canonical = canonicalEntry(input);
     if (!canonical) throw new TypeError('invalid pool entry');
+    const key = poolKey(canonical);
     if (isEntryExpired(canonical, at)) {
-      delete nodes[canonical.ip];
+      delete nodes[key];
     } else {
-      nodes[canonical.ip] = canonical;
+      nodes[key] = canonical;
     }
   }
 
@@ -685,13 +701,15 @@ export function mergePoolEntry(pool, entry, now = Date.now()) {
 
 /**
  * Pick at most `limit` nodes that still need a judgement. A node is excluded
- * when the pool already has an unexpired entry for it, regardless of status:
- * a fresh clean entry is still usable and a burned/unknown entry is spent.
- * Group and explicit node lists are deduplicated; malformed group entries are
- * counted and dropped, while malformed or unknown explicit `nodes` fail closed.
+ * when the pool already has an unexpired entry for it (matched by node name or
+ * exit IP), regardless of status: a fresh clean entry is still usable and a
+ * burned/unknown entry is spent. When `model` is given only entries for that
+ * model count; otherwise entries for any model cover the candidate. Group and
+ * explicit node lists are deduplicated; malformed group entries are counted
+ * and dropped, while malformed or unknown explicit `nodes` fail closed.
  * @param {{groupNodes?: unknown[], pool?: unknown, nodes?: unknown[],
- *          limit?: number, now?: number|string|Date, order?: 'first'|'random',
- *          rng?: () => number}} [options]
+ *          model?: string, limit?: number, now?: number|string|Date,
+ *          order?: 'first'|'random', rng?: () => number}} [options]
  * @returns {{candidates: string[], stats: Record<string, number|boolean|string>}}
  */
 export function selectScanCandidates(options = {}) {
@@ -699,6 +717,7 @@ export function selectScanCandidates(options = {}) {
     groupNodes,
     pool = null,
     nodes = [],
+    model,
     limit = DEFAULT_SCAN_LIMIT,
     now = Date.now(),
     order = 'first',
@@ -716,6 +735,12 @@ export function selectScanCandidates(options = {}) {
   if (typeof rng !== 'function') throw new TypeError('rng must be a function');
   const at = timestampMs(now);
   if (!Number.isFinite(at)) throw new TypeError('now must be a valid timestamp');
+
+  let scopedModel = '';
+  if (model !== undefined && model !== null && model !== 'all') {
+    scopedModel = validateModel(model);
+    if (!scopedModel) throw new TypeError('model must be a valid model id');
+  }
 
   const group = [];
   const groupSet = new Set();
@@ -737,8 +762,11 @@ export function selectScanCandidates(options = {}) {
 
   const normalized = normalizePool(pool, at);
   const coveredByStatus = { clean: new Set(), burned: new Set(), unknown: new Set() };
+  const coveredIps = new Set();
   for (const entry of Object.values(normalized.nodes)) {
+    if (scopedModel && entry.model !== scopedModel) continue;
     coveredByStatus[entry.status].add(entry.node);
+    coveredIps.add(entry.ip);
   }
   const covered = new Set([
     ...coveredByStatus.clean,
@@ -769,7 +797,7 @@ export function selectScanCandidates(options = {}) {
 
   const explicit = nodes.length > 0;
   const base = explicit ? requested : group;
-  const eligible = base.filter((name) => !covered.has(name));
+  const eligible = base.filter((name) => !covered.has(name) && !coveredIps.has(name));
 
   let ordered = eligible.slice();
   if (order === 'random') {
@@ -855,6 +883,7 @@ export function selectCleanEntries(pool, now = Date.now()) {
     .sort((a, b) => {
       if (a.ip !== b.ip) return a.ip < b.ip ? -1 : 1;
       if (a.node !== b.node) return a.node < b.node ? -1 : 1;
+      if (a.model !== b.model) return a.model < b.model ? -1 : 1;
       return 0;
     });
 }

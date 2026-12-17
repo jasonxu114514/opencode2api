@@ -15,6 +15,8 @@ type Dependency struct {
 	DistinctNodes   int     `json:"distinct_nodes"`
 	MaxProxyShare   float64 `json:"max_proxy_share"`
 	MaxNodeShare    float64 `json:"max_node_share"`
+	ProxyAttributed bool    `json:"proxy_attributed"`
+	NodeAttributed  bool    `json:"node_attributed"`
 	SingleProxy     bool    `json:"single_proxy"`
 	SingleNode      bool    `json:"single_node"`
 	Detail          string  `json:"detail"`
@@ -53,6 +55,8 @@ func AnalyzeDependency(sum Summary, s Scenario) Dependency {
 	if minNodes < 1 {
 		minNodes = 2
 	}
+	dep.ProxyAttributed = totalProxies > 0
+	dep.NodeAttributed = totalNodes > 0
 	if dep.DistinctProxies > 0 {
 		dep.SingleProxy = dep.DistinctProxies < minProxies || (s.MaxProxyShare < 1 && dep.MaxProxyShare > s.MaxProxyShare)
 	}
@@ -201,7 +205,7 @@ func BuildReport(plan Plan, sum Summary) Report {
 // verdict report. Resource gates are only emitted when the scenario configures
 // a threshold; a configured gate fails when its measurement is missing.
 func BuildReportWithResources(plan Plan, sum Summary, resources Resources) Report {
-	s := plan.Scenario
+	s := plan.Scenario.normalize()
 	dep := AnalyzeDependency(sum, s)
 	aff := affinityFromSummary(sum)
 	var measured *Resources
@@ -273,18 +277,28 @@ func BuildReportWithResources(plan Plan, sum Summary, resources Resources) Repor
 		})
 	}
 
-	// no_single_proxy / no_single_node
+	// no_single_proxy / no_single_node. Missing attribution is not a pass: the
+	// verdict is unknown and therefore fails so a clean-path run cannot claim
+	// multi-exit coverage without evidence.
+	proxyObserved := fmt.Sprintf("%d proxies, max share %.4f", dep.DistinctProxies, dep.MaxProxyShare)
+	if !dep.ProxyAttributed {
+		proxyObserved = "unknown: no proxy attribution observed; " + proxyObserved
+	}
 	report.Verdicts = append(report.Verdicts, Verdict{
 		ID:       "no_single_proxy",
-		Pass:     !dep.SingleProxy,
+		Pass:     dep.ProxyAttributed && !dep.SingleProxy,
 		Expected: fmt.Sprintf("at least %d distinct proxies observed", s.MinDistinctProxies),
-		Observed: fmt.Sprintf("%d proxies, max share %.4f", dep.DistinctProxies, dep.MaxProxyShare),
+		Observed: proxyObserved,
 	})
+	nodeObserved := fmt.Sprintf("%d nodes, max share %.4f", dep.DistinctNodes, dep.MaxNodeShare)
+	if !dep.NodeAttributed {
+		nodeObserved = "unknown: no node attribution observed; " + nodeObserved
+	}
 	report.Verdicts = append(report.Verdicts, Verdict{
 		ID:       "no_single_node",
-		Pass:     !dep.SingleNode,
+		Pass:     dep.NodeAttributed && !dep.SingleNode,
 		Expected: fmt.Sprintf("at least %d distinct nodes observed", s.MinDistinctNodes),
-		Observed: fmt.Sprintf("%d nodes, max share %.4f", dep.DistinctNodes, dep.MaxNodeShare),
+		Observed: nodeObserved,
 	})
 
 	// session_affinity
@@ -308,6 +322,89 @@ func BuildReportWithResources(plan Plan, sum Summary, resources Resources) Repor
 		Expected: "no upstream rate-limit responses",
 		Observed: fmt.Sprintf("%d rate-limited responses of %d samples", sum.ByOutcome[OutcomeRateLimited], sum.Count),
 	})
+
+	// Per-model verdicts and coverage guard. A configured model with fewer
+	// than its planned sample count cannot pass any per-model verdict.
+	plannedPerModel := map[string]int{}
+	for _, req := range plan.Requests {
+		model := req.Model
+		if model == "" {
+			model = s.Model
+		}
+		plannedPerModel[model]++
+	}
+	requiredSamples := func(model string) int {
+		required := plannedPerModel[model]
+		if required < 1 {
+			required = 1
+		}
+		return required
+	}
+	coverageParts := make([]string, 0, len(s.Models))
+	missingModels := make([]string, 0)
+	coveragePass := len(s.Models) > 0
+	for _, model := range s.Models {
+		required := requiredSamples(model)
+		count := sum.PerModel[model].Count
+		if count < required {
+			coveragePass = false
+			missingModels = append(missingModels, model)
+		}
+		coverageParts = append(coverageParts, fmt.Sprintf("%s=%d/%d", model, count, required))
+	}
+	coverageObserved := strings.Join(coverageParts, ", ")
+	if len(missingModels) > 0 {
+		coverageObserved = fmt.Sprintf("insufficient samples for %s (%s)", strings.Join(missingModels, ", "), coverageObserved)
+	}
+	report.Verdicts = append(report.Verdicts, Verdict{
+		ID:       "no_single_model",
+		Pass:     coveragePass,
+		Expected: fmt.Sprintf("all %d configured model(s) observed with at least their planned sample count", len(s.Models)),
+		Observed: coverageObserved,
+	})
+	modelCount := len(s.Models)
+	if modelCount < 1 {
+		modelCount = 1
+	}
+	perModelRPM := float64(s.RPM) / float64(modelCount)
+	perModelThreshold := perModelRPM * 0.9
+	for _, model := range s.Models {
+		required := requiredSamples(model)
+		mb := sum.PerModel[model]
+		covered := mb.Count >= required
+		coverageNote := ""
+		if !covered {
+			coverageNote = fmt.Sprintf("; insufficient samples: %d < %d required", mb.Count, required)
+		}
+		rate := 0.0
+		if sum.WindowMs > 0 {
+			rate = float64(mb.Count) / (float64(sum.WindowMs) / 60000)
+		}
+		report.Verdicts = append(report.Verdicts, Verdict{
+			ID:       "model:" + model + ":throughput",
+			Pass:     covered && mb.Count > 0 && rate >= perModelThreshold,
+			Expected: fmt.Sprintf(">= %.0f of %.0f rpm for model %s over the load window", perModelThreshold, perModelRPM, model),
+			Observed: fmt.Sprintf("%.2f rpm (%d samples)%s", rate, mb.Count, coverageNote),
+		})
+		report.Verdicts = append(report.Verdicts, Verdict{
+			ID:       "model:" + model + ":error_rate",
+			Pass:     covered && mb.Count > 0 && mb.ErrorRate <= s.MaxErrorRate,
+			Expected: fmt.Sprintf("error rate <= %.2f%% for model %s", s.MaxErrorRate*100, model),
+			Observed: fmt.Sprintf("%.2f%% (%d of %d)%s", mb.ErrorRate*100, mb.Errors, mb.Count, coverageNote),
+		})
+		report.Verdicts = append(report.Verdicts, Verdict{
+			ID:       "model:" + model + ":quota_exhausted",
+			Pass:     covered && mb.ByOutcome[OutcomeQuotaExhausted] == 0,
+			Expected: fmt.Sprintf("no upstream quota-exhaustion responses for model %s", model),
+			Observed: fmt.Sprintf("%d quota responses of %d samples%s", mb.ByOutcome[OutcomeQuotaExhausted], mb.Count, coverageNote),
+		})
+		report.Verdicts = append(report.Verdicts, Verdict{
+			ID:       "model:" + model + ":rate_limited",
+			Pass:     covered && mb.ByOutcome[OutcomeRateLimited] == 0,
+			Expected: fmt.Sprintf("no upstream rate-limit responses for model %s", model),
+			Observed: fmt.Sprintf("%d rate-limited responses of %d samples%s", mb.ByOutcome[OutcomeRateLimited], mb.Count, coverageNote),
+		})
+	}
 	if s.MinCacheHitRate > 0 {
 		observed := "no usage reported"
 		pass := false

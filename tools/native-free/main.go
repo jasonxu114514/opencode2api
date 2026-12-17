@@ -52,8 +52,12 @@ const (
 	defaultCredDB     = "~/.local/share/opencode/opencode.db"
 	defaultBody       = "tools/native-free/official-body.json"
 	defaultModel      = "deepseek-v4.1-flash-free"
-	defaultOrgID      = "wrk_01KSKGAD4B6YPCRFKSRCRZJ7G0"
-	defaultProjectID  = "c9e1ef862a769cb4d2ee3dcdac80dcaa214897d9"
+	// museModel is the second free model the broker routes. Both built-in
+	// specs share the official 2.5.1 envelope and differ only in body model.
+	museModel        = "muse-ember-1.1-free"
+	defaultMuseBody  = "tools/native-free/official-body-muse.json"
+	defaultOrgID     = "wrk_01KSKGAD4B6YPCRFKSRCRZJ7G0"
+	defaultProjectID = "c9e1ef862a769cb4d2ee3dcdac80dcaa214897d9"
 
 	// verifiedSession is the session captured from the official OpenCode
 	// 2.5.1 request that returned HTTP 200 with HTTP/1.1 and the Bun
@@ -75,10 +79,14 @@ const (
 
 	defaultMaxRequestBytes int64 = 1 << 20
 	defaultMaxConcurrency        = 4
-	stateFileVersion             = 1
+	maxMaxConcurrency            = 1024
+	stateFileVersion             = 2
 	defaultRetryCooldown         = 5 * time.Minute
 	maxRetryCooldown             = 24 * time.Hour
+	defaultQuotaBurn             = 24 * time.Hour
 	stateBurnRetention           = 7 * 24 * time.Hour
+
+	maxSessionPins = 65536
 
 	// sessionPinTTL bounds how long a client session stays pinned to the
 	// clean exit it first reached, so one conversation keeps its upstream
@@ -90,6 +98,7 @@ const (
 var (
 	officialSessionPattern = regexp.MustCompile(`^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$`)
 	projectPattern         = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	modelPattern           = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/#-]{0,159}$`)
 	credentialQuery        = "SELECT value FROM credential WHERE integration_id='opencode' AND active=1 LIMIT 1;"
 )
 
@@ -100,6 +109,7 @@ type config struct {
 	controller      string
 	secret          string
 	proxy           string
+	proxyFile       string
 	cleanPool       string
 	credentialDB    string
 	orgID           string
@@ -116,6 +126,141 @@ type config struct {
 	rateRPM         int
 	rateBurst       int
 	timeout         time.Duration
+	modelSpecs      []string
+}
+
+type modelSpecFlag []string
+
+func (m *modelSpecFlag) String() string { return strings.Join(*m, ",") }
+
+func (m *modelSpecFlag) Set(value string) error {
+	*m = append(*m, value)
+	return nil
+}
+
+// modelSpecs parses the repeatable --model-spec entries. Each entry is
+// "<id>=<templatePath>"; a bare path (no "=") binds the model id to its own
+// template path, so a custom template for the default model can be supplied
+// with --model-spec official-body.json.
+func splitModelSpecs(specs []string) []modelSpec {
+	out := make([]modelSpec, 0, len(specs))
+	for _, raw := range specs {
+		for _, entry := range strings.Split(raw, ",") {
+			entry = strings.TrimSpace(entry)
+			if entry == "" {
+				continue
+			}
+			if id, path, ok := strings.Cut(entry, "="); ok {
+				out = append(out, modelSpec{ID: strings.TrimSpace(id), Template: strings.TrimSpace(path)})
+				continue
+			}
+			out = append(out, modelSpec{ID: "", Template: entry})
+		}
+	}
+	return out
+}
+
+type modelSpec struct {
+	ID       string
+	Template string
+}
+
+type configuredModel struct {
+	ID       string
+	Template string
+	Body     []byte
+}
+
+// resolveModels builds the model registry: the default model (--model with
+// --body-template) first, then the built-in muse model (when defaultModel is
+// active), then every --model-spec. A spec with a known id replaces that
+// model's template; a spec without an id names the default model's template.
+func (c config) resolveModels() ([]configuredModel, map[string]configuredModel, error) {
+	order := []string{}
+	byID := map[string]configuredModel{}
+	explicit := map[string]bool{}
+	add := func(id, template string) {
+		if _, ok := byID[id]; !ok {
+			order = append(order, id)
+		}
+		byID[id] = configuredModel{ID: id, Template: template}
+	}
+	add(c.model, c.bodyTemplate)
+	explicit[c.model] = true
+	if normalizeModelID(c.model) == normalizeModelID(defaultModel) {
+		musePath := defaultMuseBody
+		if _, err := os.Stat(musePath); err != nil {
+			sibling := filepath.Join(filepath.Dir(c.bodyTemplate), "official-body-muse.json")
+			if _, serr := os.Stat(sibling); serr == nil {
+				musePath = sibling
+			} else {
+				musePath = ""
+			}
+		}
+		add(museModel, musePath)
+	}
+	for _, spec := range splitModelSpecs(c.modelSpecs) {
+		id := spec.ID
+		if id == "" {
+			id = c.model
+		}
+		explicit[id] = true
+		if _, ok := byID[id]; ok {
+			byID[id] = configuredModel{ID: id, Template: spec.Template}
+		} else {
+			add(id, spec.Template)
+		}
+	}
+	var defaultTmpl []byte
+	models := make([]configuredModel, 0, len(order))
+	for _, id := range order {
+		entry := byID[id]
+		var tmpl []byte
+		if entry.Template == "" && !explicit[id] && len(defaultTmpl) > 0 {
+			rewritten, err := rewriteTemplateModel(defaultTmpl, id)
+			if err != nil {
+				return nil, nil, fmt.Errorf("synthesize body template for %s: %w", id, err)
+			}
+			tmpl = rewritten
+		} else {
+			raw, err := os.ReadFile(entry.Template)
+			if err != nil {
+				return nil, nil, fmt.Errorf("read body template for %s: %w", id, err)
+			}
+			tmpl = raw
+		}
+		if _, err := buildOfficialBodyFor(tmpl, nil, id); err != nil {
+			return nil, nil, fmt.Errorf("model %s: %w", id, err)
+		}
+		if id == c.model {
+			defaultTmpl = tmpl
+		}
+		byID[id] = configuredModel{ID: id, Template: entry.Template, Body: tmpl}
+		models = append(models, byID[id])
+	}
+	// Advertisement order: default model first, then the remaining ids sorted.
+	if len(models) > 1 {
+		sort.Slice(models[1:], func(i, j int) bool { return models[1+i].ID < models[1+j].ID })
+	}
+	return models, byID, nil
+}
+
+func rewriteTemplateModel(template []byte, modelID string) ([]byte, error) {
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(template, &doc); err != nil {
+		return nil, err
+	}
+	encoded, err := json.Marshal(modelID)
+	if err != nil {
+		return nil, err
+	}
+	doc["model"] = encoded
+	return marshalBody(doc)
+}
+
+func normalizeModelID(model string) string {
+	model = strings.TrimSpace(model)
+	return strings.TrimPrefix(model, "opencode/")
 }
 
 func parseFlags(args []string) (config, error) {
@@ -130,12 +275,14 @@ func parseFlags(args []string) (config, error) {
 	fs.StringVar(&cfg.controller, "controller", defaultController, "mihomo controller base URL")
 	fs.StringVar(&cfg.secret, "secret", "", "mihomo controller secret (prefer MIHOMO_SECRET)")
 	fs.StringVar(&cfg.proxy, "proxy", "", "mihomo mixed proxy URL (prefer MIHOMO_PROXY)")
+	fs.StringVar(&cfg.proxyFile, "proxy-file", "", "optional newline-delimited multi-proxy deck for direct parallel exits (or NATIVE_FREE_PROXY_FILE)")
 	fs.StringVar(&cfg.cleanPool, "clean-pool", defaultCleanPool, "clean-exit pool JSON written by tools/clean-exit")
 	fs.StringVar(&cfg.credentialDB, "credential-db", defaultCredDB, "OpenCode sqlite database holding the active credential")
 	fs.StringVar(&cfg.orgID, "org-id", orgDefault, "x-opencode-org-id value (default: verified workspace)")
 	fs.StringVar(&cfg.projectID, "project", defaultProjectID, "fallback x-opencode-project value (40 lowercase hex)")
 	fs.StringVar(&cfg.bodyTemplate, "body-template", defaultBody, "official 2.5.1 JSON body template")
 	fs.StringVar(&cfg.model, "model", defaultModel, "advertised /v1/models id and body-template model fallback")
+	fs.Var((*modelSpecFlag)(&cfg.modelSpecs), "model-spec", "additional model as <id>=<templatePath> (repeatable; also NATIVE_FREE_MODEL_SPECS, comma-separated)")
 	fs.StringVar(&cfg.session, "session", "", "official session id fallback (default: the verified 2.5.1 session; prefer NATIVE_FREE_SESSION)")
 	fs.StringVar(&cfg.sessionTemplate, "session-template", "", "official-shaped session template; {{conversation}} or %s becomes a stable per-conversation suffix")
 	fs.StringVar(&cfg.apiKey, "api-key", "", "local API bearer key for /v1/*; empty disables local auth (prefer NATIVE_FREE_API_KEY)")
@@ -157,15 +304,22 @@ func parseFlags(args []string) (config, error) {
 	if cfg.proxy == "" {
 		cfg.proxy = os.Getenv("MIHOMO_PROXY")
 	}
+	if cfg.proxyFile == "" {
+		cfg.proxyFile = strings.TrimSpace(os.Getenv("NATIVE_FREE_PROXY_FILE"))
+	}
 	if cfg.session == "" {
 		cfg.session = strings.TrimSpace(os.Getenv("NATIVE_FREE_SESSION"))
 	}
 	if cfg.apiKey == "" {
 		cfg.apiKey = os.Getenv("NATIVE_FREE_API_KEY")
 	}
+	if env := strings.TrimSpace(os.Getenv("NATIVE_FREE_MODEL_SPECS")); env != "" {
+		cfg.modelSpecs = append(strings.Split(env, ","), cfg.modelSpecs...)
+	}
 	cfg.apiKey = strings.TrimSpace(cfg.apiKey)
 	cfg.credentialDB = expandHome(cfg.credentialDB)
 	cfg.stateFile = expandHome(cfg.stateFile)
+	cfg.proxyFile = expandHome(cfg.proxyFile)
 	if err := cfg.validate(); err != nil {
 		return cfg, err
 	}
@@ -209,6 +363,21 @@ func (c config) validate() error {
 	if strings.TrimSpace(c.model) == "" {
 		return errors.New("--model must not be empty")
 	}
+	for _, spec := range splitModelSpecs(c.modelSpecs) {
+		id := spec.ID
+		if id == "" {
+			id = c.model
+		}
+		if !modelPattern.MatchString(id) {
+			return fmt.Errorf("invalid model id %q in --model-spec", id)
+		}
+		if spec.Template == "" {
+			return fmt.Errorf("model spec %s has no template path", id)
+		}
+		if strings.ContainsAny(spec.Template, "\x00\r\n") {
+			return fmt.Errorf("model spec %s template path contains control characters", id)
+		}
+	}
 	if strings.TrimSpace(c.orgID) == "" || invalidHeaderValue(c.orgID) {
 		return errors.New("--org-id must be a non-empty header-safe value")
 	}
@@ -227,8 +396,8 @@ func (c config) validate() error {
 	if c.maxAttempts < 1 || c.maxAttempts > 20 {
 		return errors.New("--max-attempts must be between 1 and 20")
 	}
-	if c.maxConcurrency < 1 || c.maxConcurrency > 64 {
-		return errors.New("--max-concurrency must be between 1 and 64")
+	if c.maxConcurrency < 1 || c.maxConcurrency > maxMaxConcurrency {
+		return fmt.Errorf("--max-concurrency must be between 1 and %d", maxMaxConcurrency)
 	}
 	if c.maxRequestBytes < 1 {
 		return errors.New("--max-request-bytes must be positive")
@@ -380,8 +549,46 @@ type poolNode struct {
 	VerifiedAt string `json:"verifiedAt"`
 	TTLMs      int64  `json:"ttlMs"`
 	Model      string `json:"model"`
+	Proxy      string `json:"proxy,omitempty"`
 
 	verified time.Time
+}
+
+func loadProxyFile(path string, now time.Time) ([]poolNode, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	var nodes []poolNode
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		proxyURL := line
+		if !strings.Contains(proxyURL, "://") {
+			proxyURL = "socks5h://" + proxyURL
+		}
+		if err := validateNativeProxy(proxyURL); err != nil {
+			continue
+		}
+		label := safeEndpoint(proxyURL)
+		if seen[proxyURL] {
+			continue
+		}
+		seen[proxyURL] = true
+		nodes = append(nodes, poolNode{
+			IP:       label,
+			Node:     label,
+			Status:   "clean",
+			TTLMs:    maxCleanTTLms,
+			Proxy:    proxyURL,
+			verified: now,
+		})
+	}
+	sort.Slice(nodes, func(i, j int) bool { return nodes[i].Node < nodes[j].Node })
+	return nodes, nil
 }
 
 func loadCleanPool(path string) (*cleanPool, error) {
@@ -393,8 +600,32 @@ func loadCleanPool(path string) (*cleanPool, error) {
 	if err := json.Unmarshal(raw, &pool); err != nil {
 		return nil, errors.New("clean-exit pool is not valid JSON")
 	}
-	if pool.Version != 1 {
+	if pool.Version != 1 && pool.Version != 2 {
 		return nil, fmt.Errorf("unsupported clean-exit pool version %d", pool.Version)
+	}
+	for key, node := range pool.Nodes {
+		ip, model, _ := strings.Cut(key, "|")
+		if ip == "" {
+			ip = key
+		}
+		if node.IP == "" {
+			node.IP = ip
+		}
+		if node.Model == "" {
+			node.Model = model
+		}
+		if node.Model == "" {
+			node.Model = defaultModel
+		}
+		if key != node.IP && key != node.IP+"|"+node.Model {
+			return nil, fmt.Errorf("clean-exit pool node key %q does not match ip/model", key)
+		}
+		if node.Proxy != "" {
+			if err := validateNativeProxy(node.Proxy); err != nil {
+				return nil, fmt.Errorf("clean-exit pool node %q has invalid proxy: %w", key, err)
+			}
+		}
+		pool.Nodes[key] = node
 	}
 	return &pool, nil
 }
@@ -403,15 +634,24 @@ func loadCleanPool(path string) (*cleanPool, error) {
 // minus anything burned in this run. The result is sorted by exit IP so
 // rotation and tests are deterministic.
 func cleanNodes(pool *cleanPool, now time.Time, burned map[string]bool) []poolNode {
+	return cleanNodesForModel(pool, "", now, burned, nil, nil)
+}
+
+func cleanNodesForModel(pool *cleanPool, model string, now time.Time, burned map[string]bool, quotaUntil, cooldowns map[string]time.Time) []poolNode {
 	if pool == nil {
 		return nil
 	}
+	wantModel := normalizeModelID(model)
 	byNode := make(map[string]poolNode)
 	for key, node := range pool.Nodes {
 		if node.IP == "" {
-			node.IP = key
+			ip, _, _ := strings.Cut(key, "|")
+			node.IP = ip
 		}
 		if node.Status != "clean" || strings.TrimSpace(node.Node) == "" {
+			continue
+		}
+		if wantModel != "" && node.Model != "" && normalizeModelID(node.Model) != wantModel {
 			continue
 		}
 		if node.TTLMs <= 0 || node.TTLMs > maxCleanTTLms {
@@ -425,6 +665,12 @@ func cleanNodes(pool *cleanPool, now time.Time, burned map[string]bool) []poolNo
 			continue
 		}
 		if burned != nil && burned[node.Node] {
+			continue
+		}
+		if isExcludedByTime(quotaUntil, node.Node, wantModel, now) {
+			continue
+		}
+		if isExcludedByTime(cooldowns, node.Node, wantModel, now) {
 			continue
 		}
 		node.verified = verified
@@ -443,6 +689,21 @@ func cleanNodes(pool *cleanPool, now time.Time, burned map[string]bool) []poolNo
 		return nodes[i].Node < nodes[j].Node
 	})
 	return nodes
+}
+
+func isExcludedByTime(table map[string]time.Time, node, model string, now time.Time) bool {
+	if len(table) == 0 {
+		return false
+	}
+	if model != "" {
+		if until, ok := table[node+"|"+model]; ok && now.Before(until) {
+			return true
+		}
+	}
+	if until, ok := table[node]; ok && now.Before(until) {
+		return true
+	}
+	return false
 }
 
 func rotateNodes(nodes []poolNode, start int) []poolNode {
@@ -479,28 +740,28 @@ func nextCleanNodes(nodes []poolNode, last string) []poolNode {
 
 // brokerState is the 0600 JSON state file. It contains only node names and
 // timestamps: no credential, controller secret, proxy password, or session id.
-// Burned records the last 429 per node; Cooldowns is the effective exclusion
-// time that a restarted broker honors until it expires.
+// QuotaUntil records TTL-bounded quota exhaustion exclusions; Cooldowns records
+// temporary rate-limit exclusions. Burned is kept only to migrate v1 state files.
 type brokerState struct {
-	Version   int                  `json:"version"`
-	UpdatedAt string               `json:"updatedAt,omitempty"`
-	Burned    map[string]time.Time `json:"burned,omitempty"`
-	Cooldowns map[string]time.Time `json:"cooldowns,omitempty"`
+	Version    int                  `json:"version"`
+	UpdatedAt  string               `json:"updatedAt,omitempty"`
+	QuotaUntil map[string]time.Time `json:"quotaUntil,omitempty"`
+	Cooldowns  map[string]time.Time `json:"cooldowns,omitempty"`
+	Burned     map[string]time.Time `json:"burned,omitempty"`
 }
 
 func newBrokerState() brokerState {
 	return brokerState{
-		Version:   stateFileVersion,
-		Burned:    map[string]time.Time{},
-		Cooldowns: map[string]time.Time{},
+		Version:    stateFileVersion,
+		QuotaUntil: map[string]time.Time{},
+		Cooldowns:  map[string]time.Time{},
 	}
 }
 
 // loadBrokerState reads and prunes the state file. known is the set of node
 // names currently present in the clean pool; when non-nil, entries for nodes
-// that left the pool are dropped. Expired cooldowns and burns older than
-// stateBurnRetention are dropped as well. The changed result reports that the
-// pruned state differs from the file and should be persisted.
+// that left the pool are dropped. Expired cooldowns and quota burns are dropped
+// as well. Version 1 files migrate Burned entries into QuotaUntil (burnedAt + 24h).
 func loadBrokerState(path string, now time.Time, known map[string]bool) (brokerState, bool, error) {
 	state := newBrokerState()
 	if path == "" {
@@ -520,31 +781,55 @@ func loadBrokerState(path string, now time.Time, known map[string]bool) (brokerS
 	if err := json.Unmarshal(raw, &loaded); err != nil {
 		return state, false, errors.New("state file is not valid JSON")
 	}
-	if loaded.Version != 0 && loaded.Version != stateFileVersion {
+	if loaded.Version != 0 && loaded.Version != 1 && loaded.Version != stateFileVersion {
 		return state, false, fmt.Errorf("unsupported state file version %d", loaded.Version)
 	}
-	changed := loaded.Version == 0
+	changed := loaded.Version != stateFileVersion
+	isKnown := func(key string) bool {
+		if known == nil {
+			return true
+		}
+		if known[key] {
+			return true
+		}
+		node, _, ok := strings.Cut(key, "|")
+		return ok && known[node]
+	}
 	for node, at := range loaded.Burned {
+		changed = true
 		if strings.TrimSpace(node) == "" || at.IsZero() {
-			changed = true
 			continue
 		}
 		if now.Sub(at) < -time.Minute || now.Sub(at) > stateBurnRetention {
+			continue
+		}
+		until := at.Add(defaultQuotaBurn)
+		if !until.After(now) || !isKnown(node) {
+			continue
+		}
+		if prev, ok := state.QuotaUntil[node]; !ok || until.After(prev) {
+			state.QuotaUntil[node] = until
+		}
+	}
+	for node, until := range loaded.QuotaUntil {
+		if strings.TrimSpace(node) == "" || !until.After(now) {
 			changed = true
 			continue
 		}
-		if known != nil && !known[node] {
+		if !isKnown(node) {
 			changed = true
 			continue
 		}
-		state.Burned[node] = at
+		if prev, ok := state.QuotaUntil[node]; !ok || until.After(prev) {
+			state.QuotaUntil[node] = until
+		}
 	}
 	for node, until := range loaded.Cooldowns {
 		if strings.TrimSpace(node) == "" || !until.After(now) {
 			changed = true
 			continue
 		}
-		if known != nil && !known[node] {
+		if !isKnown(node) {
 			changed = true
 			continue
 		}
@@ -678,7 +963,7 @@ func (s *sessionAffinity) Remember(key, session string) string {
 }
 
 func headerSession(h http.Header) string {
-	for _, name := range []string{"x-opencode-session", "x-opencode-session-id", "x-session-affinity", "x-session-id"} {
+	for _, name := range []string{"x-opencode-session", "x-opencode-session-id", "x-session-affinity", "x-session-id", "x-native-session"} {
 		if value := strings.TrimSpace(h.Get(name)); value != "" {
 			return value
 		}
@@ -819,6 +1104,13 @@ type officialBody struct {
 // flag, stream options, and max_completion_tokens, and replaces every
 // non-system template message with the incoming OpenAI messages.
 func buildOfficialBody(template []byte, incoming []json.RawMessage, fallbackModel string) ([]byte, error) {
+	return buildOfficialBodyFor(template, incoming, fallbackModel)
+}
+
+// buildOfficialBodyFor renders the official body with the template's model
+// when set, or fallbackModel (the routed model id) when the template leaves
+// it empty.
+func buildOfficialBodyFor(template []byte, incoming []json.RawMessage, fallbackModel string) ([]byte, error) {
 	var tpl officialBody
 	if err := json.Unmarshal(template, &tpl); err != nil {
 		return nil, errors.New("body template is not valid JSON")
@@ -1034,11 +1326,18 @@ type nodeLease struct {
 	drained chan struct{}
 }
 
+type rateBucket struct {
+	tokens float64
+	last   time.Time
+}
+
 type broker struct {
-	cfg       config
-	template  []byte
-	transport *httpx.BunTransport
-	selector  exitSelector
+	cfg        config
+	template   []byte
+	models     []configuredModel
+	modelsByID map[string]configuredModel
+	transport  *httpx.BunTransport
+	selector   exitSelector
 
 	// Per-request exits supplied by the stablepool via X-Native-Proxy.
 	transportMu    sync.Mutex
@@ -1053,34 +1352,37 @@ type broker struct {
 	rnd            io.Reader
 	now            func() time.Time
 
-	rateMu     sync.Mutex
-	rateTokens float64
-	rateLast   time.Time
-	rateSleep  func(context.Context, time.Duration) error
+	rateMu      sync.Mutex
+	rateBuckets map[string]*rateBucket
+	rateSleep   func(context.Context, time.Duration) error
 
-	// selMu serializes only clean-node selection/rotation, lease state, and
-	// the per-session node pins. Upstream exchanges run concurrently up to
+	// selMu serializes clean-node selection/rotation, lease state, and
+	// per-session node pins. Upstream exchanges run concurrently up to
 	// --max-concurrency.
-	selMu     sync.Mutex
-	active    *nodeLease
-	lastNode  string
-	burned    map[string]bool
-	cooldowns map[string]time.Time
-	pins      map[string]sessionPin
-	sem       chan struct{}
+	selMu            sync.Mutex
+	active           *nodeLease
+	leases           map[string]*nodeLease
+	activeProxyExits map[string]int
+	lastNode         string
+	burned           map[string]bool
+	quotaUntil       map[string]time.Time
+	cooldowns        map[string]time.Time
+	pins             map[string]sessionPin
+	sem              chan struct{}
 
 	stateMu sync.Mutex
 	state   brokerState
 
-	requests       atomic.Int64
-	successes      atomic.Int64
-	upstream429s   atomic.Int64
-	quotaExhausted atomic.Int64
-	rateLimited    atomic.Int64
-	rotations      atomic.Int64
-	activeLeases   atomic.Int64
-	latencyMs      atomic.Int64
-	latencySamples atomic.Int64
+	requests         atomic.Int64
+	successes        atomic.Int64
+	upstream429s     atomic.Int64
+	quotaExhausted   atomic.Int64
+	rateLimited      atomic.Int64
+	localRateLimited atomic.Int64
+	rotations        atomic.Int64
+	activeLeases     atomic.Int64
+	latencyMs        atomic.Int64
+	latencySamples   atomic.Int64
 }
 
 func newBroker(cfg config, credential string, logger *slog.Logger) (*broker, error) {
@@ -1088,13 +1390,11 @@ func newBroker(cfg config, credential string, logger *slog.Logger) (*broker, err
 	if logger == nil {
 		logger = slog.Default()
 	}
-	template, err := os.ReadFile(cfg.bodyTemplate)
+	resolvedModels, modelsByID, err := cfg.resolveModels()
 	if err != nil {
-		return nil, fmt.Errorf("read body template: %w", err)
-	}
-	if _, err := buildOfficialBody(template, nil, cfg.model); err != nil {
 		return nil, err
 	}
+	template := modelsByID[cfg.model].Body
 	var proxyURL *url.URL
 	if cfg.proxy != "" {
 		proxyURL, err = url.Parse(cfg.proxy)
@@ -1115,6 +1415,16 @@ func newBroker(cfg config, credential string, logger *slog.Logger) (*broker, err
 
 	now := time.Now()
 	known := poolNodeSet(cfg.cleanPool)
+	if cfg.proxyFile != "" {
+		if pnodes, perr := loadProxyFile(cfg.proxyFile, now); perr == nil {
+			if known == nil {
+				known = map[string]bool{}
+			}
+			for _, pn := range pnodes {
+				known[pn.Node] = true
+			}
+		}
+	}
 	state, stateChanged, err := loadBrokerState(cfg.stateFile, now, known)
 	if err != nil {
 		return nil, err
@@ -1122,6 +1432,8 @@ func newBroker(cfg config, credential string, logger *slog.Logger) (*broker, err
 	b := &broker{
 		cfg:        cfg,
 		template:   template,
+		models:     resolvedModels,
+		modelsByID: modelsByID,
 		transport:  transport,
 		transports: map[string]*httpx.BunTransport{},
 		selector:   &controllerSelector{base: cfg.controller, secret: cfg.secret, client: &http.Client{Timeout: 5 * time.Second}},
@@ -1129,25 +1441,27 @@ func newBroker(cfg config, credential string, logger *slog.Logger) (*broker, err
 		reloadCred: func(ctx context.Context) (string, error) {
 			return loadCredential(ctx, cfg.credentialDB, runSQLiteCredential)
 		},
-		sessions:  newSessionAffinity(cfg.sessionMinter()),
-		logger:    logger,
-		rnd:       rand.Reader,
-		now:       time.Now,
-		rateSleep: sleepContext,
-		burned:    map[string]bool{},
-		cooldowns: map[string]time.Time{},
-		pins:      map[string]sessionPin{},
-		sem:       make(chan struct{}, cfg.effectiveMaxConcurrency()),
-		state:     state,
+		sessions:         newSessionAffinity(cfg.sessionMinter()),
+		logger:           logger,
+		rnd:              rand.Reader,
+		now:              time.Now,
+		rateBuckets:      map[string]*rateBucket{},
+		rateSleep:        sleepContext,
+		leases:           map[string]*nodeLease{},
+		activeProxyExits: map[string]int{},
+		burned:           map[string]bool{},
+		quotaUntil:       map[string]time.Time{},
+		cooldowns:        map[string]time.Time{},
+		pins:             map[string]sessionPin{},
+		sem:              make(chan struct{}, cfg.effectiveMaxConcurrency()),
+		state:            state,
 	}
-	if cfg.rateRPM > 0 {
-		b.rateTokens = float64(cfg.effectiveRateBurst())
-		b.rateLast = now
+	for node, until := range state.QuotaUntil {
+		b.quotaUntil[node] = until
 	}
 	for node, until := range state.Cooldowns {
 		b.cooldowns[node] = until
 	}
-	b.dial = b.doUpstreamRequest
 	if stateChanged && cfg.stateFile != "" {
 		if err := saveBrokerState(cfg.stateFile, state); err != nil {
 			b.logError("state file could not be pruned", err)
@@ -1167,30 +1481,42 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// waitRate reserves one request token in the local token bucket. Concurrent
-// callers receive staggered wait durations through their negative token debt,
-// so a burst cannot exceed --rate-burst and sustained traffic stays at
-// --rate-rpm. With --rate-rpm 0 it is a no-op.
-func (b *broker) waitRate(ctx context.Context) error {
+// waitRate reserves one request token in the per-model local token bucket.
+// Concurrent callers receive staggered wait durations through their negative
+// token debt, so a burst cannot exceed --rate-burst and sustained traffic
+// stays at --rate-rpm per model. With --rate-rpm 0 it is a no-op.
+func (b *broker) waitRate(ctx context.Context, modelID string) error {
 	if b.cfg.rateRPM <= 0 {
 		return nil
+	}
+	key := normalizeModelID(modelID)
+	if key == "" {
+		key = normalizeModelID(b.cfg.model)
 	}
 	burst := float64(b.cfg.effectiveRateBurst())
 	perSec := float64(b.cfg.rateRPM) / 60.0
 	b.rateMu.Lock()
+	if b.rateBuckets == nil {
+		b.rateBuckets = map[string]*rateBucket{}
+	}
 	now := b.now()
-	if b.rateLast.IsZero() {
-		b.rateLast = now
+	bucket := b.rateBuckets[key]
+	if bucket == nil {
+		bucket = &rateBucket{tokens: burst, last: now}
+		b.rateBuckets[key] = bucket
 	}
-	if elapsed := now.Sub(b.rateLast).Seconds(); elapsed > 0 {
-		b.rateTokens += elapsed * perSec
-		if b.rateTokens > burst {
-			b.rateTokens = burst
+	if bucket.last.IsZero() {
+		bucket.last = now
+	}
+	if elapsed := now.Sub(bucket.last).Seconds(); elapsed > 0 {
+		bucket.tokens += elapsed * perSec
+		if bucket.tokens > burst {
+			bucket.tokens = burst
 		}
-		b.rateLast = now
+		bucket.last = now
 	}
-	b.rateTokens -= 1
-	deficit := -b.rateTokens
+	bucket.tokens -= 1
+	deficit := -bucket.tokens
 	b.rateMu.Unlock()
 	if deficit <= 0 {
 		return nil
@@ -1214,7 +1540,7 @@ func (b *broker) api(w http.ResponseWriter, r *http.Request) {
 			methodNotAllowed(w, r, http.MethodGet)
 			return
 		}
-		b.models(w, r)
+		b.modelsHandler(w, r)
 	case "/v1/chat/completions":
 		if r.Method != http.MethodPost {
 			methodNotAllowed(w, r, http.MethodPost)
@@ -1310,24 +1636,48 @@ func secureEqual(a, b string) bool {
 
 func (b *broker) health(w http.ResponseWriter, _ *http.Request) {
 	now := b.now()
-	burned, cooldowns, current := b.nodeSnapshot()
+	burned, quotaUntil, cooldowns, current, activeIPs := b.nodeSnapshot(now)
 	cooldownCount := 0
 	for _, until := range cooldowns {
 		if now.Before(until) {
 			cooldownCount++
 		}
 	}
+	quotaBurnCount := len(burned)
+	for _, until := range quotaUntil {
+		if now.Before(until) {
+			quotaBurnCount++
+		}
+	}
 	cleanCount := 0
+	cleanByModel := map[string]int{}
 	poolOK := true
-	pool, err := loadCleanPool(b.cfg.cleanPool)
-	if err != nil {
-		poolOK = false
-	} else {
-		for _, node := range cleanNodes(pool, now, burned) {
-			if until, ok := cooldowns[node.Node]; ok && now.Before(until) {
-				continue
+	if b.cfg.proxyFile != "" {
+		pnodes, err := loadProxyFile(b.cfg.proxyFile, now)
+		if err != nil {
+			poolOK = false
+		} else {
+			for _, m := range b.models {
+				mid := normalizeModelID(m.ID)
+				n := 0
+				for _, pn := range pnodes {
+					if !burned[pn.Node] && !isExcludedByTime(quotaUntil, pn.Node, mid, now) && !isExcludedByTime(cooldowns, pn.Node, mid, now) {
+						n++
+					}
+				}
+				cleanByModel[m.ID] = n
 			}
-			cleanCount++
+			cleanCount = cleanByModel[b.cfg.model]
+		}
+	} else {
+		pool, err := loadCleanPool(b.cfg.cleanPool)
+		if err != nil {
+			poolOK = false
+		} else {
+			for _, m := range b.models {
+				cleanByModel[m.ID] = len(cleanNodesForModel(pool, m.ID, now, burned, quotaUntil, cooldowns))
+			}
+			cleanCount = len(cleanNodesForModel(pool, "", now, burned, quotaUntil, cooldowns))
 		}
 	}
 	ready := poolOK && cleanCount > 0
@@ -1335,39 +1685,37 @@ func (b *broker) health(w http.ResponseWriter, _ *http.Request) {
 	if !ready {
 		status = "degraded"
 	}
-	activeIPs := int64(0)
-	if b.activeLeases.Load() > 0 {
-		activeIPs = 1
-	}
 	targetIPs := int(activeIPs) * cleanPoolFactor
 	if targetIPs < cleanPoolFactor {
 		targetIPs = cleanPoolFactor
 	}
 	needsRefill := !poolOK || cleanCount < targetIPs
 	payload := struct {
-		Status       string `json:"status"`
-		Ready        bool   `json:"ready"`
-		PoolOK       bool   `json:"pool_ok"`
-		CleanNodes   int    `json:"clean_nodes"`
-		ActiveIPs    int64  `json:"active_ips"`
-		TargetIPs    int    `json:"target_ips"`
-		NeedsRefill  bool   `json:"needs_refill"`
-		CurrentNode  string `json:"current_node"`
-		Burned       int    `json:"burned"`
-		Cooldowns    int    `json:"cooldowns"`
-		ActiveLeases int64  `json:"active_leases"`
+		Status            string         `json:"status"`
+		Ready             bool           `json:"ready"`
+		PoolOK            bool           `json:"pool_ok"`
+		CleanNodes        int            `json:"clean_nodes"`
+		CleanNodesByModel map[string]int `json:"clean_nodes_by_model,omitempty"`
+		ActiveIPs         int64          `json:"active_ips"`
+		TargetIPs         int            `json:"target_ips"`
+		NeedsRefill       bool           `json:"needs_refill"`
+		CurrentNode       string         `json:"current_node"`
+		Burned            int            `json:"burned"`
+		Cooldowns         int            `json:"cooldowns"`
+		ActiveLeases      int64          `json:"active_leases"`
 	}{
-		Status:       status,
-		Ready:        ready,
-		PoolOK:       poolOK,
-		CleanNodes:   cleanCount,
-		ActiveIPs:    activeIPs,
-		TargetIPs:    targetIPs,
-		NeedsRefill:  needsRefill,
-		CurrentNode:  current,
-		Burned:       len(burned),
-		Cooldowns:    cooldownCount,
-		ActiveLeases: b.activeLeases.Load(),
+		Status:            status,
+		Ready:             ready,
+		PoolOK:            poolOK,
+		CleanNodes:        cleanCount,
+		CleanNodesByModel: cleanByModel,
+		ActiveIPs:         activeIPs,
+		TargetIPs:         targetIPs,
+		NeedsRefill:       needsRefill,
+		CurrentNode:       current,
+		Burned:            quotaBurnCount,
+		Cooldowns:         cooldownCount,
+		ActiveLeases:      b.activeLeases.Load(),
 	}
 	body, _ := json.Marshal(payload)
 	writeJSONBody(w, http.StatusOK, body)
@@ -1386,6 +1734,7 @@ func (b *broker) metrics(w http.ResponseWriter, _ *http.Request) {
 		Upstream429Total            int64 `json:"upstream_429_total"`
 		QuotaExhaustedTotal         int64 `json:"upstream_quota_exhausted_total"`
 		RateLimitedTotal            int64 `json:"upstream_rate_limited_total"`
+		LocalRateLimitedTotal       int64 `json:"local_rate_limited_total"`
 		NodeRotationsTotal          int64 `json:"node_rotations_total"`
 		ActiveLeases                int64 `json:"active_leases"`
 		UpstreamLatencyMsTotal      int64 `json:"upstream_latency_ms_total"`
@@ -1397,6 +1746,7 @@ func (b *broker) metrics(w http.ResponseWriter, _ *http.Request) {
 		Upstream429Total:            b.upstream429s.Load(),
 		QuotaExhaustedTotal:         b.quotaExhausted.Load(),
 		RateLimitedTotal:            b.rateLimited.Load(),
+		LocalRateLimitedTotal:       b.localRateLimited.Load(),
 		NodeRotationsTotal:          b.rotations.Load(),
 		ActiveLeases:                b.activeLeases.Load(),
 		UpstreamLatencyMsTotal:      totalMs,
@@ -1407,22 +1757,23 @@ func (b *broker) metrics(w http.ResponseWriter, _ *http.Request) {
 	writeJSONBody(w, http.StatusOK, body)
 }
 
-func (b *broker) models(w http.ResponseWriter, _ *http.Request) {
-	payload := struct {
-		Object string `json:"object"`
-		Data   []struct {
-			ID      string `json:"id"`
-			Object  string `json:"object"`
-			Created int64  `json:"created"`
-			OwnedBy string `json:"owned_by"`
-		} `json:"data"`
-	}{Object: "list"}
-	payload.Data = append(payload.Data, struct {
+func (b *broker) modelsHandler(w http.ResponseWriter, _ *http.Request) {
+	type modelRow struct {
 		ID      string `json:"id"`
 		Object  string `json:"object"`
 		Created int64  `json:"created"`
 		OwnedBy string `json:"owned_by"`
-	}{ID: b.cfg.model, Object: "model", Created: 0, OwnedBy: "opencode"})
+	}
+	payload := struct {
+		Object string     `json:"object"`
+		Data   []modelRow `json:"data"`
+	}{Object: "list"}
+	for _, m := range b.models {
+		payload.Data = append(payload.Data, modelRow{ID: m.ID, Object: "model", Created: 0, OwnedBy: "opencode"})
+	}
+	if len(payload.Data) == 0 && b.cfg.model != "" {
+		payload.Data = append(payload.Data, modelRow{ID: b.cfg.model, Object: "model", Created: 0, OwnedBy: "opencode"})
+	}
 	body, _ := json.Marshal(payload)
 	writeJSONBody(w, http.StatusOK, body)
 }
@@ -1461,10 +1812,20 @@ func (b *broker) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeJSONErrorRequest(w, http.StatusBadRequest, "messages must not be empty", requestID)
 		return
 	}
+	selectedModel := strings.TrimSpace(incoming.Model)
+	if selectedModel == "" {
+		selectedModel = b.cfg.model
+	}
+	spec, ok := b.modelsByID[selectedModel]
+	if !ok {
+		writeJSONErrorRequest(w, http.StatusBadRequest, "unknown model", requestID)
+		return
+	}
 
-	session := b.sessionFor(r.Header, incoming.Messages)
+	pinKey := sessionKey(r.Header, incoming.Messages)
+	upstreamSession := b.sessionFor(r.Header, incoming.Messages)
 	project := projectID(r.Header, b.cfg.projectID)
-	body, err := buildOfficialBody(b.template, incoming.Messages, b.cfg.model)
+	body, err := buildOfficialBodyFor(spec.Body, incoming.Messages, spec.ID)
 	if err != nil {
 		b.logError("body template failed", err, requestID)
 		writeJSONErrorRequest(w, http.StatusInternalServerError, "official body template failed", requestID)
@@ -1490,17 +1851,18 @@ func (b *broker) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), b.cfg.timeout)
 	defer cancel()
-	if err := b.waitRate(ctx); err != nil {
+	if err := b.waitRate(ctx, spec.ID); err != nil {
+		b.localRateLimited.Add(1)
 		w.Header().Set("Retry-After", "1")
 		writeJSONErrorRequest(w, http.StatusTooManyRequests, "local rate limit wait exceeded request timeout", requestID)
-		b.logger.Info("chat request rate-limited locally", "request_id", requestID, "stream", incoming.Stream, "duration_ms", time.Since(started).Milliseconds())
+		b.logger.Info("chat request rate-limited locally", "request_id", requestID, "model", spec.ID, "stream", incoming.Stream, "duration_ms", time.Since(started).Milliseconds())
 		return
 	}
 
 	var upstream *upstreamResponse
 	for attempt := 1; attempt <= 2; attempt++ {
 		credential := b.currentCredential()
-		head, buildErr := buildOfficialRequest(credential, b.cfg.orgID, project, session, len(compressed), traceID, spanID, parentSpanID)
+		head, buildErr := buildOfficialRequest(credential, b.cfg.orgID, project, upstreamSession, len(compressed), traceID, spanID, parentSpanID)
 		if buildErr != nil {
 			b.logError("official request failed", buildErr, requestID)
 			writeJSONErrorRequest(w, http.StatusInternalServerError, "official request could not be built", requestID)
@@ -1509,7 +1871,7 @@ func (b *broker) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if proxy != "" {
 			upstream, err = b.roundTripProxy(ctx, requestID, head, compressed, proxy)
 		} else {
-			upstream, err = b.roundTrip(ctx, requestID, session, head, compressed)
+			upstream, err = b.roundTrip(ctx, requestID, spec.ID, pinKey, head, compressed)
 		}
 		if err == nil {
 			break
@@ -1643,20 +2005,25 @@ func (b *broker) writeUpstreamError(w http.ResponseWriter, err error, requestID 
 // --- node leases ---------------------------------------------------------
 
 func (b *broker) acquireLease(ctx context.Context) (*nodeLease, error) {
-	return b.acquireLeaseFor(ctx, "")
+	return b.acquireLeaseForModel(ctx, b.cfg.model, "")
 }
 
-// acquireLeaseFor acquires a lease for one client session (empty when the
-// request carries no session affinity). A session with a live pin returns to
-// its recorded clean exit while that node is still a candidate; otherwise the
-// selected node is pinned to the session for sessionPinTTL.
+// acquireLeaseFor acquires a lease for one client session on the default model.
 func (b *broker) acquireLeaseFor(ctx context.Context, session string) (*nodeLease, error) {
+	return b.acquireLeaseForModel(ctx, b.cfg.model, session)
+}
+
+// acquireLeaseForModel acquires a lease for one client session and model.
+// When candidate nodes carry their own Proxy URLs (from --proxy-file or
+// clean-exit.json proxy fields), concurrent sessions run in parallel across
+// distinct nodes without mutating the global mihomo ofm-outlet selector.
+func (b *broker) acquireLeaseForModel(ctx context.Context, modelID, session string) (*nodeLease, error) {
 	select {
 	case b.sem <- struct{}{}:
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	lease, err := b.acquireLeaseForLocked(ctx, session)
+	lease, err := b.acquireLeaseForLocked(ctx, modelID, session)
 	if err != nil {
 		<-b.sem
 		return nil, err
@@ -1665,28 +2032,103 @@ func (b *broker) acquireLeaseFor(ctx context.Context, session string) (*nodeLeas
 	return lease, nil
 }
 
-func (b *broker) acquireLeaseForLocked(ctx context.Context, session string) (*nodeLease, error) {
+func pinMapKey(session, modelID string) string {
+	if session == "" {
+		return ""
+	}
+	return session + "\x00" + normalizeModelID(modelID)
+}
+
+func (b *broker) nodeStateKey(node, modelID string) string {
+	norm := normalizeModelID(modelID)
+	if norm == "" || norm == normalizeModelID(b.cfg.model) {
+		return node
+	}
+	return node + "|" + norm
+}
+
+func (b *broker) acquireLeaseForLocked(ctx context.Context, modelID, session string) (*nodeLease, error) {
 	b.selMu.Lock()
 	defer b.selMu.Unlock()
 
 	now := b.now()
 	b.prunePinsLocked(now)
 	maxConcurrency := b.cfg.effectiveMaxConcurrency()
+	pk := pinMapKey(session, modelID)
 	pinned := ""
-	if session != "" {
-		if pin, ok := b.pins[session]; ok {
+	if pk != "" {
+		if pin, ok := b.pins[pk]; ok {
 			pinned = pin.node
 		}
 	}
-	if b.active != nil && b.leaseReusableLocked(b.active, now, maxConcurrency) {
+
+	nodes, err := b.candidateNodesLocked(modelID, now)
+	if err != nil {
+		return nil, err
+	}
+	if len(nodes) == 0 {
+		return nil, errNoCleanExit
+	}
+
+	// Parallel multi-proxy mode: when candidate nodes carry direct Proxy URLs,
+	// each session pins to its own node without any global selector lock.
+	if nodes[0].Proxy != "" {
+		if b.leases == nil {
+			b.leases = map[string]*nodeLease{}
+		}
+		var chosen *poolNode
+		if pinned != "" {
+			for i := range nodes {
+				if nodes[i].Node == pinned {
+					chosen = &nodes[i]
+					break
+				}
+			}
+			if chosen == nil {
+				delete(b.pins, pk)
+			}
+		}
+		if chosen == nil {
+			bestIdx := 0
+			bestRefs := int(^uint(0) >> 1)
+			for i, n := range nodes {
+				refs := 0
+				if l, ok := b.leases[n.Node]; ok && !l.retired {
+					refs = l.refs
+				}
+				if refs < bestRefs {
+					bestRefs = refs
+					bestIdx = i
+					if refs == 0 {
+						break
+					}
+				}
+			}
+			chosen = &nodes[bestIdx]
+		}
+		lease := b.leases[chosen.Node]
+		if lease == nil || lease.retired {
+			lease = &nodeLease{node: *chosen, refs: 0, drained: make(chan struct{})}
+			b.leases[chosen.Node] = lease
+		} else {
+			lease.node = *chosen
+		}
+		lease.refs++
+		if b.lastNode != "" && b.lastNode != chosen.Node {
+			b.rotations.Add(1)
+		}
+		b.lastNode = chosen.Node
+		b.pinSessionLocked(pk, chosen.Node, now)
+		return lease, nil
+	}
+
+	// Legacy single-selector (ofm-outlet) mode.
+	if b.active != nil && b.leaseReusableLocked(b.active, modelID, now, maxConcurrency) {
 		activeNode := b.active.node.Node
-		// Stay on the active exit when the session has no pin, the pin names
-		// it, or another request is still using it; switching mid-flight
-		// would move the shared selector under an open exchange.
 		if pinned == "" || pinned == activeNode || b.active.refs > 0 {
 			b.active.refs++
 			if pinned != activeNode {
-				b.pinSessionLocked(session, activeNode, now)
+				b.pinSessionLocked(pk, activeNode, now)
 			}
 			return b.active, nil
 		}
@@ -1695,10 +2137,6 @@ func (b *broker) acquireLeaseForLocked(ctx context.Context, session string) (*no
 		b.retireLocked(b.active)
 	}
 
-	nodes, err := b.candidateNodesLocked(now)
-	if err != nil {
-		return nil, err
-	}
 	if pinned != "" {
 		index := -1
 		for i, node := range nodes {
@@ -1708,14 +2146,11 @@ func (b *broker) acquireLeaseForLocked(ctx context.Context, session string) (*no
 			}
 		}
 		if index < 0 {
-			delete(b.pins, session)
+			delete(b.pins, pk)
 			pinned = ""
 		} else if index > 0 {
 			nodes[0], nodes[index] = nodes[index], nodes[0]
 		}
-	}
-	if len(nodes) == 0 {
-		return nil, errNoCleanExit
 	}
 	var lastErr error
 	for _, node := range nodes {
@@ -1724,7 +2159,7 @@ func (b *broker) acquireLeaseForLocked(ctx context.Context, session string) (*no
 		}
 		if err := b.selector.Select(ctx, node.Node); err != nil {
 			if node.Node == pinned {
-				delete(b.pins, session)
+				delete(b.pins, pk)
 			}
 			lastErr = err
 			continue
@@ -1735,7 +2170,7 @@ func (b *broker) acquireLeaseForLocked(ctx context.Context, session string) (*no
 			b.rotations.Add(1)
 		}
 		b.lastNode = node.Node
-		b.pinSessionLocked(session, node.Node, now)
+		b.pinSessionLocked(pk, node.Node, now)
 		return lease, nil
 	}
 	if lastErr != nil {
@@ -1747,14 +2182,30 @@ func (b *broker) acquireLeaseForLocked(ctx context.Context, session string) (*no
 
 // pinSessionLocked records that session reached node until sessionPinTTL has
 // elapsed. The caller must hold selMu.
-func (b *broker) pinSessionLocked(session, node string, now time.Time) {
-	if session == "" {
+func (b *broker) pinSessionLocked(pk, node string, now time.Time) {
+	if pk == "" {
 		return
 	}
 	if b.pins == nil {
 		b.pins = map[string]sessionPin{}
 	}
-	b.pins[session] = sessionPin{node: node, expiresAt: now.Add(sessionPinTTL)}
+	if _, exists := b.pins[pk]; !exists && len(b.pins) >= maxSessionPins {
+		b.prunePinsLocked(now)
+		if len(b.pins) >= maxSessionPins {
+			var oldestKey string
+			var oldestTime time.Time
+			for k, p := range b.pins {
+				if oldestKey == "" || p.expiresAt.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = p.expiresAt
+				}
+			}
+			if oldestKey != "" {
+				delete(b.pins, oldestKey)
+			}
+		}
+	}
+	b.pins[pk] = sessionPin{node: node, expiresAt: now.Add(sessionPinTTL)}
 }
 
 // prunePinsLocked drops every pin whose affinity window has elapsed. The
@@ -1780,14 +2231,21 @@ func (b *broker) dropPinsForNodeLocked(node string) {
 	}
 }
 
-func (b *broker) leaseReusableLocked(lease *nodeLease, now time.Time, maxConcurrency int) bool {
+func (b *broker) leaseReusableLocked(lease *nodeLease, modelID string, now time.Time, maxConcurrency int) bool {
 	if lease == nil || lease.retired || lease.refs >= maxConcurrency {
 		return false
 	}
+	norm := normalizeModelID(modelID)
 	if b.burned[lease.node.Node] {
 		return false
 	}
-	if until, ok := b.cooldowns[lease.node.Node]; ok && now.Before(until) {
+	if isExcludedByTime(b.quotaUntil, lease.node.Node, norm, now) {
+		return false
+	}
+	if isExcludedByTime(b.cooldowns, lease.node.Node, norm, now) {
+		return false
+	}
+	if norm != "" && lease.node.Model != "" && normalizeModelID(lease.node.Model) != norm {
 		return false
 	}
 	if lease.node.verified.IsZero() || !now.Before(lease.node.verified.Add(time.Duration(lease.node.TTLMs)*time.Millisecond)) {
@@ -1796,20 +2254,34 @@ func (b *broker) leaseReusableLocked(lease *nodeLease, now time.Time, maxConcurr
 	return true
 }
 
-func (b *broker) candidateNodesLocked(now time.Time) ([]poolNode, error) {
+func (b *broker) candidateNodesLocked(modelID string, now time.Time) ([]poolNode, error) {
+	norm := normalizeModelID(modelID)
+	if b.cfg.proxyFile != "" {
+		pnodes, err := loadProxyFile(b.cfg.proxyFile, now)
+		if err != nil {
+			return nil, fmt.Errorf("load proxy file: %w", err)
+		}
+		filtered := make([]poolNode, 0, len(pnodes))
+		for _, node := range pnodes {
+			if b.burned[node.Node] {
+				continue
+			}
+			if isExcludedByTime(b.quotaUntil, node.Node, norm, now) {
+				continue
+			}
+			if isExcludedByTime(b.cooldowns, node.Node, norm, now) {
+				continue
+			}
+			filtered = append(filtered, node)
+		}
+		return nextCleanNodes(filtered, b.lastNode), nil
+	}
 	pool, err := loadCleanPool(b.cfg.cleanPool)
 	if err != nil {
 		return nil, fmt.Errorf("load clean-exit pool: %w", err)
 	}
-	nodes := cleanNodes(pool, now, b.burned)
-	filtered := make([]poolNode, 0, len(nodes))
-	for _, node := range nodes {
-		if until, ok := b.cooldowns[node.Node]; ok && now.Before(until) {
-			continue
-		}
-		filtered = append(filtered, node)
-	}
-	return nextCleanNodes(filtered, b.lastNode), nil
+	nodes := cleanNodesForModel(pool, modelID, now, b.burned, b.quotaUntil, b.cooldowns)
+	return nextCleanNodes(nodes, b.lastNode), nil
 }
 
 func (b *broker) retireLocked(lease *nodeLease) {
@@ -1819,6 +2291,9 @@ func (b *broker) retireLocked(lease *nodeLease) {
 	lease.retired = true
 	if b.active == lease {
 		b.active = nil
+	}
+	if b.leases != nil && b.leases[lease.node.Node] == lease {
+		delete(b.leases, lease.node.Node)
 	}
 	if lease.refs == 0 && lease.drained != nil {
 		close(lease.drained)
@@ -1860,38 +2335,76 @@ func (b *broker) releaseLease(lease *nodeLease) {
 }
 
 func (b *broker) burnLease(lease *nodeLease, retryAfter string) {
+	b.burnQuotaLease(lease, b.cfg.model, retryAfter)
+}
+
+func (b *broker) burnQuotaLease(lease *nodeLease, modelID, retryAfter string) {
 	now := b.now()
-	until := now.Add(retryAfterCooldown(retryAfter, now))
+	dur := defaultQuotaBurn
+	if lease != nil && lease.node.TTLMs > 0 {
+		ttlDur := time.Duration(lease.node.TTLMs) * time.Millisecond
+		if ttlDur > 0 && ttlDur <= time.Duration(maxCleanTTLms)*time.Millisecond {
+			dur = ttlDur
+		}
+	}
+	if ra := retryAfterCooldown(retryAfter, now); ra > dur {
+		dur = ra
+	}
+	until := now.Add(dur)
 	node := ""
+	stateKey := ""
 	b.selMu.Lock()
 	if lease != nil {
 		node = lease.node.Node
 	}
 	if node != "" {
-		b.burned[node] = true
-		b.cooldowns[node] = until
+		stateKey = b.nodeStateKey(node, modelID)
+		if b.quotaUntil == nil {
+			b.quotaUntil = map[string]time.Time{}
+		}
+		b.quotaUntil[stateKey] = until
 		b.dropPinsForNodeLocked(node)
 	}
 	b.retireLocked(lease)
 	b.selMu.Unlock()
-	if node != "" {
-		b.recordBurn(node, now.UTC(), until.UTC())
+	if stateKey != "" {
+		b.recordQuotaBurn(stateKey, now.UTC(), until.UTC())
 	}
 }
 
-func (b *broker) recordBurn(node string, burnedAt, until time.Time) {
+func (b *broker) cooldownLease(lease *nodeLease, modelID, retryAfter string) {
+	now := b.now()
+	until := now.Add(retryAfterCooldown(retryAfter, now))
+	node := ""
+	stateKey := ""
+	b.selMu.Lock()
+	if lease != nil {
+		node = lease.node.Node
+	}
+	if node != "" {
+		stateKey = b.nodeStateKey(node, modelID)
+		if b.cooldowns == nil {
+			b.cooldowns = map[string]time.Time{}
+		}
+		b.cooldowns[stateKey] = until
+		b.dropPinsForNodeLocked(node)
+	}
+	b.retireLocked(lease)
+	b.selMu.Unlock()
+	if stateKey != "" {
+		b.recordCooldown(stateKey, now.UTC(), until.UTC())
+	}
+}
+
+func (b *broker) recordQuotaBurn(stateKey string, at, until time.Time) {
 	b.stateMu.Lock()
 	defer b.stateMu.Unlock()
-	if b.state.Burned == nil {
-		b.state.Burned = map[string]time.Time{}
-	}
-	if b.state.Cooldowns == nil {
-		b.state.Cooldowns = map[string]time.Time{}
+	if b.state.QuotaUntil == nil {
+		b.state.QuotaUntil = map[string]time.Time{}
 	}
 	b.state.Version = stateFileVersion
-	b.state.Burned[node] = burnedAt
-	b.state.Cooldowns[node] = until
-	b.state.UpdatedAt = burnedAt.UTC().Format(time.RFC3339)
+	b.state.QuotaUntil[stateKey] = until
+	b.state.UpdatedAt = at.UTC().Format(time.RFC3339)
 	if b.cfg.stateFile == "" {
 		return
 	}
@@ -1900,22 +2413,64 @@ func (b *broker) recordBurn(node string, burnedAt, until time.Time) {
 	}
 }
 
-func (b *broker) nodeSnapshot() (map[string]bool, map[string]time.Time, string) {
+func (b *broker) recordCooldown(stateKey string, at, until time.Time) {
+	b.stateMu.Lock()
+	defer b.stateMu.Unlock()
+	if b.state.Cooldowns == nil {
+		b.state.Cooldowns = map[string]time.Time{}
+	}
+	b.state.Version = stateFileVersion
+	b.state.Cooldowns[stateKey] = until
+	b.state.UpdatedAt = at.UTC().Format(time.RFC3339)
+	if b.cfg.stateFile == "" {
+		return
+	}
+	if err := saveBrokerState(b.cfg.stateFile, b.state); err != nil {
+		b.logError("state file could not be saved", err)
+	}
+}
+
+func (b *broker) nodeSnapshot(now time.Time) (map[string]bool, map[string]time.Time, map[string]time.Time, string, int64) {
 	b.selMu.Lock()
 	defer b.selMu.Unlock()
 	burned := make(map[string]bool, len(b.burned))
 	for node := range b.burned {
 		burned[node] = true
 	}
+	quotaUntil := make(map[string]time.Time, len(b.quotaUntil))
+	for node, until := range b.quotaUntil {
+		if now.Before(until) {
+			quotaUntil[node] = until
+		}
+	}
 	cooldowns := make(map[string]time.Time, len(b.cooldowns))
 	for node, until := range b.cooldowns {
-		cooldowns[node] = until
+		if now.Before(until) {
+			cooldowns[node] = until
+		}
 	}
+	distinct := map[string]bool{}
 	current := ""
 	if b.active != nil && !b.active.retired {
 		current = b.active.node.Node
+		if b.active.refs > 0 {
+			distinct[b.active.node.Node] = true
+		}
 	}
-	return burned, cooldowns, current
+	for name, lease := range b.leases {
+		if lease != nil && lease.refs > 0 {
+			distinct[name] = true
+			if current == "" {
+				current = name
+			}
+		}
+	}
+	for exit, refs := range b.activeProxyExits {
+		if refs > 0 {
+			distinct[exit] = true
+		}
+	}
+	return burned, quotaUntil, cooldowns, current, int64(len(distinct))
 }
 
 func (b *broker) observeUpstreamLatency(d time.Duration) {
@@ -2016,19 +2571,16 @@ func closeUpstreamAttempt(resp *http.Response, conn net.Conn, stop func() bool) 
 	}
 }
 
-func (b *broker) roundTrip(ctx context.Context, requestID, session string, head, body []byte) (*upstreamResponse, error) {
+func (b *broker) roundTrip(ctx context.Context, requestID, modelID, session string, head, body []byte) (*upstreamResponse, error) {
 	limit := b.cfg.maxAttempts
 	if limit < 1 {
 		limit = 1
 	}
 	dial := b.dial
-	if dial == nil {
-		dial = b.doUpstreamRequest
-	}
 	var lastStatus *upstreamStatusError
 	var lastErr error
 	for attempt := 1; attempt <= limit; attempt++ {
-		lease, err := b.acquireLeaseFor(ctx, session)
+		lease, err := b.acquireLeaseForModel(ctx, modelID, session)
 		if err != nil {
 			if lastStatus != nil {
 				return nil, lastStatus
@@ -2036,7 +2588,23 @@ func (b *broker) roundTrip(ctx context.Context, requestID, session string, head,
 			return nil, err
 		}
 		started := time.Now()
-		resp, conn, stop, err := dial(ctx, head, body)
+		var (
+			resp *http.Response
+			conn net.Conn
+			stop func() bool
+		)
+		if dial != nil {
+			resp, conn, stop, err = dial(ctx, head, body)
+		} else if lease.node.Proxy != "" {
+			transport, terr := b.transportFor(lease.node.Proxy)
+			if terr != nil {
+				err = terr
+			} else {
+				resp, conn, stop, err = b.doUpstreamRequestWithTransport(ctx, head, body, transport)
+			}
+		} else {
+			resp, conn, stop, err = b.doUpstreamRequest(ctx, head, body)
+		}
 		b.observeUpstreamLatency(time.Since(started))
 		if err != nil {
 			b.retireLease(lease)
@@ -2070,15 +2638,13 @@ func (b *broker) roundTrip(ctx context.Context, requestID, session string, head,
 				RateLimited:    rate,
 			}
 			if quota {
-				// The quota signal is not reliable across exits: free-tier
-				// quota follows the exit as well as the account, so burn this
-				// exit and rotate rather than failing fast on a clean node.
 				b.quotaExhausted.Add(1)
 				lastStatus = statusErr
-				b.burnLease(lease, retryAfter)
+				b.burnQuotaLease(lease, modelID, retryAfter)
 				b.releaseLease(lease)
-				b.logger.Info("upstream quota exhausted; burned and rotating",
+				b.logger.Info("upstream quota exhausted; burned for TTL and rotating",
 					"request_id", requestID,
+					"model", modelID,
 					"attempt", attempt,
 					"node", lease.node.Node,
 					"retry_after", retryAfter)
@@ -2086,10 +2652,11 @@ func (b *broker) roundTrip(ctx context.Context, requestID, session string, head,
 			}
 			b.rateLimited.Add(1)
 			lastStatus = statusErr
-			b.burnLease(lease, retryAfter)
+			b.cooldownLease(lease, modelID, retryAfter)
 			b.releaseLease(lease)
-			b.logger.Info("exit rate limited; burned and rotating",
+			b.logger.Info("exit rate limited; cooling down and rotating",
 				"request_id", requestID,
+				"model", modelID,
 				"attempt", attempt,
 				"node", lease.node.Node,
 				"retry_after", retryAfter)
@@ -2303,7 +2870,12 @@ func (b *broker) roundTripProxy(ctx context.Context, requestID string, head, bod
 			RetryAfter:  retryAfter,
 		}
 	default:
-		return &upstreamResponse{resp: resp, conn: conn, stop: stop}, nil
+		return &upstreamResponse{
+			resp: resp,
+			conn: conn,
+			stop: stop,
+			node: poolNode{Node: safeEndpoint(proxy)},
+		}, nil
 	}
 }
 
@@ -2347,10 +2919,12 @@ func (b *broker) writeUpstream(w http.ResponseWriter, wantStream bool, up *upstr
 			writeJSONErrorRequest(w, http.StatusBadGateway, "upstream response was malformed", requestID)
 			return
 		}
+		setAttributionHeaders(w.Header(), up.node)
 		writeJSONBody(w, http.StatusOK, collapsed)
 		return
 	}
 	copyResponseHeaders(w.Header(), resp.Header)
+	setAttributionHeaders(w.Header(), up.node)
 	w.Header().Set("X-Request-Id", requestID)
 	if wasEncoded {
 		w.Header().Del("Content-Encoding")
@@ -2375,6 +2949,7 @@ func (b *broker) streamSSE(w http.ResponseWriter, up *upstreamResponse, requestI
 		reader = zr
 	}
 	copyResponseHeaders(w.Header(), resp.Header)
+	setAttributionHeaders(w.Header(), up.node)
 	w.Header().Set("X-Request-Id", requestID)
 	w.Header().Del("Content-Length")
 	w.Header().Del("Transfer-Encoding")
@@ -2444,6 +3019,15 @@ var hopByHopHeaders = map[string]bool{
 	"transfer-encoding":   true,
 	"upgrade":             true,
 	"content-length":      true,
+}
+
+func setAttributionHeaders(h http.Header, node poolNode) {
+	if node.Node != "" {
+		h.Set("X-Native-Node", node.Node)
+	}
+	if node.IP != "" && node.IP != node.Node {
+		h.Set("X-Native-Exit-IP", node.IP)
+	}
 }
 
 func copyResponseHeaders(dst, src http.Header) {

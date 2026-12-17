@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -37,6 +38,7 @@ type Scenario struct {
 	Nodes              []string      `json:"nodes"`
 	Prompts            []string      `json:"prompts"`
 	Model              string        `json:"model"`
+	Models             []string      `json:"models,omitempty"`
 	Seed               uint64        `json:"seed"`
 	MinDistinctProxies int           `json:"min_distinct_proxies"`
 	MinDistinctNodes   int           `json:"min_distinct_nodes"`
@@ -116,8 +118,31 @@ func (s Scenario) normalize() Scenario {
 	if s.Concurrency < 1 {
 		s.Concurrency = 1
 	}
-	if s.Model == "" {
+	if len(s.Models) > 0 || strings.TrimSpace(s.Model) != "" {
+		primary := strings.TrimSpace(s.Model)
+		seenModels := map[string]bool{}
+		models := make([]string, 0, len(s.Models)+1)
+		addModel := func(name string) {
+			name = strings.TrimSpace(name)
+			if name == "" || seenModels[name] {
+				return
+			}
+			seenModels[name] = true
+			models = append(models, name)
+		}
+		for _, name := range s.Models {
+			addModel(name)
+		}
+		if len(models) == 0 {
+			models = append(models, primary)
+		} else if primary != "" && !seenModels[primary] {
+			models = append([]string{primary}, models...)
+		}
+		s.Model = models[0]
+		s.Models = models
+	} else {
 		s.Model = DefaultModel
+		s.Models = []string{DefaultModel}
 	}
 	if len(s.Prompts) == 0 {
 		s.Prompts = []string{DefaultPrompt}
@@ -196,11 +221,12 @@ type Plan struct {
 
 // PlanStats describes the generated schedule without wall-clock values.
 type PlanStats struct {
-	RequestCount     int     `json:"request_count"`
-	IntervalMs       float64 `json:"interval_ms"`
-	WindowMs         int64   `json:"window_ms"`
-	DistinctSessions int     `json:"distinct_sessions"`
-	ProxiesPlanned   int     `json:"proxies_planned"`
+	RequestCount     int            `json:"request_count"`
+	IntervalMs       float64        `json:"interval_ms"`
+	WindowMs         int64          `json:"window_ms"`
+	DistinctSessions int            `json:"distinct_sessions"`
+	ProxiesPlanned   int            `json:"proxies_planned"`
+	RequestsPerModel map[string]int `json:"requests_per_model,omitempty"`
 }
 
 // Request is one scheduled client call.
@@ -211,6 +237,7 @@ type Request struct {
 	Conversation string `json:"conversation"`
 	Proxy        string `json:"proxy"`
 	Prompt       string `json:"prompt"`
+	Model        string `json:"model"`
 	Stream       bool   `json:"stream"`
 	Affinity     bool   `json:"affinity"`
 }
@@ -280,25 +307,36 @@ func BuildPlan(s Scenario) (Plan, error) {
 	rng := NewDeterministic(s.Seed ^ 0x5deece66d)
 	rng.Shuffle(len(deck), func(i, j int) { deck[i], deck[j] = deck[j], deck[i] })
 	prompts := s.Prompts
+	models := s.Models
+	if len(models) == 0 {
+		models = []string{s.Model}
+	}
 
 	requests := make([]Request, 0, count)
 	proxySeen := make(map[string]bool, len(deck))
+	perModel := make(map[string]int, len(models))
 	for i := 0; i < count; i++ {
-		session := sessions[i%len(sessions)]
+		slot := i % len(sessions)
+		session := sessions[slot]
+		model := models[i%len(models)]
 		req := Request{
 			Index:        i,
 			SendAtMs:     offsets[i],
 			Session:      session,
 			Conversation: "conv-" + session,
 			Prompt:       prompts[i%len(prompts)],
+			Model:        model,
 			Stream:       s.Stream,
 			Affinity:     seen[session],
 		}
 		if len(deck) > 0 {
-			req.Proxy = deck[i%len(deck)]
+			// A session slot stays on one proxy for its whole lifetime while
+			// consecutive session slots rotate across the deck.
+			req.Proxy = deck[slot%len(deck)]
 			proxySeen[req.Proxy] = true
 		}
 		seen[session] = true
+		perModel[model]++
 		requests = append(requests, req)
 	}
 
@@ -318,6 +356,7 @@ func BuildPlan(s Scenario) (Plan, error) {
 			WindowMs:         s.Duration.Milliseconds(),
 			DistinctSessions: len(seen),
 			ProxiesPlanned:   len(proxySeen),
+			RequestsPerModel: perModel,
 		},
 	}
 	return plan, nil

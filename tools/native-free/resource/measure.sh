@@ -81,12 +81,23 @@ UPTIME_S=$(awk '{print int($1)}' /proc/uptime 2>/dev/null || echo 0)
 # reduced to [A-Za-z0-9._-] so the output is always valid JSON without an
 # escaping pass.
 consumer_lines() {
-    local d pid cmd comm base sanitized cpu
+    local d pid comm cmd base sanitized cpu rss_threads
     for d in /proc/[0-9]*; do
         pid=${d#/proc/}
-        [ -r "/proc/$pid/stat" ] || continue
-        comm=$(cat "/proc/$pid/comm" 2>/dev/null || true)
-        cmd=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null || true)
+        [ -r "/proc/$pid/comm" ] || continue
+        read -r comm <"/proc/$pid/comm" 2>/dev/null || continue
+        cmd=""
+        case "$comm" in
+        *ThroneCore* | *[Tt]hrone* | *mihomo* | *clash* | *sing-box* | *xray* | *v2ray* | *hysteria* | *opencode2api* | *native-free* | *ipify* | *ipinfo* | *checkip*)
+            cmd="$comm"
+            ;;
+        *python* | *node* | *bun* | *curl* | *sh* | *bash*)
+            cmd=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null || true)
+            ;;
+        *)
+            continue
+            ;;
+        esac
         base=${cmd%% *}
         base=${base##*/}
         case "$comm $base $cmd" in

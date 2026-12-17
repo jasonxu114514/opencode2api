@@ -9,6 +9,7 @@ import (
 // the start of the run; no wall-clock values leak into reports.
 type Sample struct {
 	Index       int     `json:"index"`
+	Model       string  `json:"model,omitempty"`
 	Session     string  `json:"session"`
 	Proxy       string  `json:"proxy"`
 	Node        string  `json:"node"`
@@ -41,10 +42,25 @@ type Stats struct {
 
 // Bucket is the per-dimension accounting row (one proxy, node or upstream).
 type Bucket struct {
-	Count   int     `json:"count"`
-	Errors  int     `json:"errors"`
-	Share   float64 `json:"share"`
-	Latency Stats   `json:"latency"`
+	Count         int      `json:"count"`
+	Errors        int      `json:"errors"`
+	Share         float64  `json:"share"`
+	Latency       Stats    `json:"latency"`
+	Nodes         []string `json:"nodes,omitempty"`
+	DistinctNodes int      `json:"distinct_nodes,omitempty"`
+}
+
+// ModelBucket is the per-model accounting row for configured model coverage.
+type ModelBucket struct {
+	Count        int             `json:"count"`
+	Errors       int             `json:"errors"`
+	ErrorRate    float64         `json:"error_rate"`
+	Share        float64         `json:"share"`
+	ByOutcome    map[Outcome]int `json:"by_outcome"`
+	Latency      Stats           `json:"latency"`
+	TTFT         Stats           `json:"ttft"`
+	PromptTokens int             `json:"prompt_tokens,omitempty"`
+	CachedTokens int             `json:"cached_tokens,omitempty"`
 }
 
 // SessionBucket tracks one client session across the run.
@@ -66,6 +82,7 @@ type Summary struct {
 	PerProxy      map[string]Bucket        `json:"per_proxy"`
 	PerNode       map[string]Bucket        `json:"per_node"`
 	PerUpstream   map[string]Bucket        `json:"per_upstream"`
+	PerModel      map[string]ModelBucket   `json:"per_model"`
 	PerSession    map[string]SessionBucket `json:"per_session"`
 	RatePerMinute float64                  `json:"rate_per_minute"`
 	WindowMs      int64                    `json:"window_ms"`
@@ -121,10 +138,23 @@ func Summarize(samples []Sample, windowMs int64) Summary {
 		PerProxy:    map[string]Bucket{},
 		PerNode:     map[string]Bucket{},
 		PerUpstream: map[string]Bucket{},
+		PerModel:    map[string]ModelBucket{},
 		PerSession:  map[string]SessionBucket{},
 		WindowMs:    windowMs,
 	}
 	var latencies, ttfts []float64
+
+	type modelAcc struct {
+		count    int
+		errors   int
+		outcomes map[Outcome]int
+		lat      []float64
+		ttft     []float64
+		prompt   int
+		cached   int
+	}
+	modelAccs := map[string]*modelAcc{}
+	proxyNodes := map[string]map[string]bool{}
 
 	type dim struct {
 		count  int
@@ -173,6 +203,34 @@ func Summarize(samples []Sample, windowMs int64) Summary {
 		if s.Outcome == OutcomeOK && s.FirstByteMs > 0 && s.FirstByteMs >= s.StartMs {
 			ttfts = append(ttfts, float64(s.FirstByteMs-s.StartMs))
 		}
+		if s.Model != "" {
+			acc := modelAccs[s.Model]
+			if acc == nil {
+				acc = &modelAcc{outcomes: map[Outcome]int{}}
+				modelAccs[s.Model] = acc
+			}
+			acc.count++
+			acc.outcomes[s.Outcome]++
+			if s.Outcome.IsError() {
+				acc.errors++
+			}
+			if latency >= 0 {
+				acc.lat = append(acc.lat, latency)
+			}
+			if s.Outcome == OutcomeOK && s.FirstByteMs > 0 && s.FirstByteMs >= s.StartMs {
+				acc.ttft = append(acc.ttft, float64(s.FirstByteMs-s.StartMs))
+			}
+			if s.PromptTokens > 0 {
+				acc.prompt += s.PromptTokens
+				acc.cached += s.CachedTokens
+			}
+		}
+		if s.Proxy != "" && s.Node != "" {
+			if proxyNodes[s.Proxy] == nil {
+				proxyNodes[s.Proxy] = map[string]bool{}
+			}
+			proxyNodes[s.Proxy][s.Node] = true
+		}
 
 		note("proxy", s.Proxy, s, latency)
 		note("node", s.Node, s, latency)
@@ -200,6 +258,34 @@ func Summarize(samples []Sample, windowMs int64) Summary {
 
 	sum.Latency = latencyStats(latencies)
 	sum.TTFT = latencyStats(ttfts)
+	for model, acc := range modelAccs {
+		mb := ModelBucket{
+			Count:        acc.count,
+			Errors:       acc.errors,
+			ByOutcome:    acc.outcomes,
+			Latency:      latencyStats(acc.lat),
+			TTFT:         latencyStats(acc.ttft),
+			PromptTokens: acc.prompt,
+			CachedTokens: acc.cached,
+		}
+		if acc.count > 0 {
+			mb.ErrorRate = float64(acc.errors) / float64(acc.count)
+		}
+		if sum.Count > 0 {
+			mb.Share = float64(acc.count) / float64(sum.Count)
+		}
+		sum.PerModel[model] = mb
+	}
+	for key, bucket := range sum.PerProxy {
+		nodes := make([]string, 0, len(proxyNodes[key]))
+		for node := range proxyNodes[key] {
+			nodes = append(nodes, node)
+		}
+		sort.Strings(nodes)
+		bucket.Nodes = nodes
+		bucket.DistinctNodes = len(nodes)
+		sum.PerProxy[key] = bucket
+	}
 
 	for kind, keyed := range dims {
 		total := 0

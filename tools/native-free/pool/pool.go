@@ -19,9 +19,12 @@ import (
 	"time"
 )
 
-// PoolVersion is the on-disk schema of clean-exit.json. tools/clean-exit and
-// this package reject any other version instead of reinterpreting it.
-const PoolVersion = 1
+// PoolVersion is the v1 on-disk schema of clean-exit.json; PoolVersionV2 is
+// the model-scoped v2 schema keyed by "<ip>|<model>".
+const (
+	PoolVersion   = 1
+	PoolVersionV2 = 2
+)
 
 // MaxCleanTTLMs is the longest clean verification TTL the broker honors. It
 // matches the clean-exit TTL ceiling so a hand-edited pool cannot keep a stale
@@ -80,9 +83,11 @@ type Entry struct {
 	VerifiedAt string `json:"verifiedAt"`
 	TTLMs      int64  `json:"ttlMs"`
 	Model      string `json:"model"`
+	Proxy      string `json:"proxy,omitempty"`
 }
 
-// Store is the parsed clean-exit.json document. Nodes is keyed by exit IP.
+// Store is the parsed clean-exit.json document. Nodes is keyed by exit IP (v1)
+// or "<ip>|<model>" (v2).
 type Store struct {
 	Version   int              `json:"version"`
 	UpdatedAt string           `json:"updatedAt"`
@@ -94,6 +99,7 @@ type Node struct {
 	IP        string
 	Node      string
 	Model     string
+	Proxy     string
 	Status    Status
 	Verified  time.Time
 	TTLMs     int64
@@ -232,6 +238,23 @@ func (p *Pool) Nodes() []Node {
 	}
 	nodes = rotate(nodes, p.lastNode)
 	return nodes
+}
+
+// NodesForModel returns every usable exit matching model (ignoring an optional
+// "opencode/" prefix). An empty model matches every usable exit.
+func (p *Pool) NodesForModel(model string) []Node {
+	want := strings.TrimPrefix(strings.TrimSpace(model), "opencode/")
+	all := p.Nodes()
+	if want == "" {
+		return all
+	}
+	out := make([]Node, 0, len(all))
+	for _, n := range all {
+		if n.Model == "" || strings.TrimPrefix(strings.TrimSpace(n.Model), "opencode/") == want {
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 // Stats summarizes the pool for health endpoints and the load harness.
@@ -463,12 +486,12 @@ func decodeStore(raw []byte) (map[string]*Node, error) {
 	if err := json.Unmarshal(raw, &store); err != nil {
 		return nil, errors.New("not valid JSON")
 	}
-	if store.Version != PoolVersion {
+	if store.Version != PoolVersion && store.Version != PoolVersionV2 {
 		return nil, fmt.Errorf("unsupported version %d", store.Version)
 	}
 	next := make(map[string]*Node, len(store.Nodes))
 	for key, entry := range store.Nodes {
-		if entry.IP != key {
+		if entry.IP != key && (entry.Model == "" || key != entry.IP+"|"+entry.Model) {
 			continue
 		}
 		node, ok := canonicalEntry(entry)
@@ -503,6 +526,7 @@ func canonicalEntry(entry Entry) (*Node, bool) {
 		IP:       entry.IP,
 		Node:     entry.Node,
 		Model:    entry.Model,
+		Proxy:    strings.TrimSpace(entry.Proxy),
 		Status:   entry.Status,
 		Verified: verified,
 		TTLMs:    entry.TTLMs,
