@@ -245,6 +245,9 @@ func (g *Gateway) handleModels(w http.ResponseWriter, _ *http.Request) {
 		// Tier-scoped metadata: the advertised context window must match
 		// the tier that will serve the request (anonymous ⇒ Zen).
 		md := g.catalog.MetadataForTier(route.ID, route.Tier)
+		if cw, ok := g.cfg.Models.ContextWindows[route.ID]; ok && cw > 0 {
+			md.ContextWindow = cw
+		}
 		entry := map[string]any{
 			"id": model, "object": "model", "created": now, "owned_by": "opencode",
 			"metadata":        md,

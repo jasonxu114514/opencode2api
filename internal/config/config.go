@@ -198,8 +198,11 @@ type RetryConfig struct {
 // catalog refresh interval, and Protocols maps a model ID to the wire protocol
 // used upstream, overriding the one the catalog reports.
 type ModelsConfig struct {
-	RefreshSeconds  int               `json:"refresh_seconds"`
-	Protocols       map[string]string `json:"protocols"`
+	RefreshSeconds int               `json:"refresh_seconds"`
+	Protocols      map[string]string `json:"protocols"`
+	// ContextWindows overrides the context window a model advertises through
+	// /v1/models when the upstream catalog understates it.
+	ContextWindows  map[string]int    `json:"context_windows,omitempty"`
 	Aliases         map[string]string `json:"aliases,omitempty"`
 	StripFreeSuffix bool              `json:"strip_free_suffix,omitempty"`
 	// FreeOnly limits discovery and routing to free models, even when Zen or
