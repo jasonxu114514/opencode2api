@@ -123,7 +123,7 @@ func (g *Gateway) probeFreeModel(ctx context.Context, model string) probeResult 
 	if g.cfg.Anonymous {
 		if g.anonymous.AllowAttempt() {
 			defer g.anonymous.ReleaseProbe()
-			if g.warp != nil {
+			if g.warp != nil && g.usesWARP(model, config.TierZen, true, protocol) {
 				// WARP replaces the anonymous proxy: try the anonymous
 				// upstreams in preference order without consulting the proxy
 				// cursor or a proxy binding.
@@ -149,7 +149,7 @@ func (g *Gateway) probeFreeModel(ctx context.Context, model string) probeResult 
 	}
 	cursor := g.zenNodes.CursorFor(ids.Session)
 	if node := cursor.Next(); node != nil {
-		if !node.bound && g.usesWARP(model, config.TierZen, false) {
+		if !node.bound && g.usesWARP(model, config.TierZen, false, protocol) {
 			lanes = append(lanes, lane{key: node.key, name: "zen", baseURL: g.cfg.Upstream.Zen, warp: true})
 		} else if proxy := g.zenNodes.Proxy(node); proxy != nil {
 			lanes = append(lanes, lane{key: node.key, name: "zen", baseURL: g.cfg.Upstream.Zen, client: g.inferenceClient(proxy, g.cfg.Upstream.Zen, model)})

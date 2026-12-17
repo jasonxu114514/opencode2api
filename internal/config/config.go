@@ -85,6 +85,10 @@ type WarpConfig struct {
 	PoolSize      int    `json:"pool_size,omitempty"`
 	Stack         string `json:"stack,omitempty"`
 	ProxyFallback bool   `json:"proxy_fallback,omitempty"`
+	// ExcludeModels lists model IDs that must bypass WARP and use the
+	// configured proxy/direct lane instead. Matching is exact after the model
+	// alias has been resolved.
+	ExcludeModels []string `json:"exclude_models,omitempty"`
 	// SourceIPv6 is an outer IPv6 prefix (usually a routed /64) each WARP exit
 	// binds its WireGuard socket to. Rotating the source is what gives a
 	// replacement exit a new public egress; without it, exits share one
@@ -108,6 +112,7 @@ func (w *WarpConfig) Normalize() error {
 	if w.PoolSize < 1 || w.PoolSize > 32 {
 		return errors.New("warp.pool_size must be between 1 and 32")
 	}
+	w.ExcludeModels = normalizeModelList(w.ExcludeModels)
 	w.SourceIPv6 = strings.TrimSpace(w.SourceIPv6)
 	if w.SourceIPv6 != "" {
 		prefix, err := netip.ParsePrefix(w.SourceIPv6)
@@ -123,6 +128,29 @@ func (w *WarpConfig) Normalize() error {
 		w.SourceIPv6 = prefix.Masked().String()
 	}
 	return nil
+}
+
+func normalizeModelList(models []string) []string {
+	if len(models) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(models))
+	normalized := make([]string, 0, len(models))
+	for _, model := range models {
+		model = strings.TrimSpace(model)
+		if model == "" {
+			continue
+		}
+		if _, exists := seen[model]; exists {
+			continue
+		}
+		seen[model] = struct{}{}
+		normalized = append(normalized, model)
+	}
+	if len(normalized) == 0 {
+		return nil
+	}
+	return normalized
 }
 
 // UpstreamConfig holds the base URLs of the OpenCode origins. The gateway
@@ -198,8 +226,11 @@ type RetryConfig struct {
 // catalog refresh interval, and Protocols maps a model ID to the wire protocol
 // used upstream, overriding the one the catalog reports.
 type ModelsConfig struct {
-	RefreshSeconds  int               `json:"refresh_seconds"`
-	Protocols       map[string]string `json:"protocols"`
+	RefreshSeconds int               `json:"refresh_seconds"`
+	Protocols      map[string]string `json:"protocols"`
+	// ContextWindows overrides the context window a model advertises through
+	// /v1/models when the upstream catalog understates it.
+	ContextWindows  map[string]int    `json:"context_windows,omitempty"`
 	Aliases         map[string]string `json:"aliases,omitempty"`
 	StripFreeSuffix bool              `json:"strip_free_suffix,omitempty"`
 	// FreeOnly limits discovery and routing to free models, even when Zen or
@@ -699,6 +730,7 @@ func Clone(cfg Config) Config {
 	cfg.GoKeys = append([]string(nil), cfg.GoKeys...)
 	cfg.GoOAuth = cloneOAuth(cfg.GoOAuth)
 	cfg.ZenOAuth = cloneOAuth(cfg.ZenOAuth)
+	cfg.Warp.ExcludeModels = append([]string(nil), cfg.Warp.ExcludeModels...)
 	cfg.Proxies = append([]string(nil), cfg.Proxies...)
 	cfg.effectiveProxies = append([]string(nil), cfg.effectiveProxies...)
 	if cfg.Upstream.PromptEnvironment != nil {

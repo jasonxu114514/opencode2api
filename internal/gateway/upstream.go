@@ -449,7 +449,7 @@ func (g *Gateway) doAnonymousUpstream(ctx context.Context, route models.Route, b
 		return nil, errAnonymousLanePaused, 0
 	}
 	defer g.anonymous.ReleaseProbe()
-	if !g.usesWARP(route.ID, config.TierZen, true) {
+	if !g.usesWARP(route.ID, config.TierZen, true, route.ProtocolFor(config.TierZen)) {
 		return g.doAnonymousProxyUpstream(ctx, route, bodies, ids, attemptOffset)
 	}
 	fallback := g.cfg.Warp.ProxyFallback && g.anonymous.Len() > 0 && !isDiagnosticRequest(ctx)
@@ -457,10 +457,21 @@ func (g *Gateway) doAnonymousUpstream(ctx context.Context, route models.Route, b
 		fallback = false
 	}
 	warpResponse, warpErr, warpAttempts := g.doWarpAnonymousUpstream(ctx, route, bodies, ids, attemptOffset, fallback)
-	if !fallback || !shouldFallbackWARP(ctx, warpResponse, warpErr) {
+	warpForbidden := g.bypassWARPOnForbidden(ctx, route.ID, warpResponse)
+	if warpForbidden {
+		fallback = g.anonymous.Len() > 0
+		if _, pinned := relayOverrideFrom(ctx); pinned {
+			fallback = false
+		}
+	}
+	if !fallback || !warpForbidden && !shouldFallbackWARP(ctx, warpResponse, warpErr) {
 		return warpResponse, warpErr, warpAttempts
 	}
-	g.logger.Warn("WARP anonymous egress exhausted; trying explicitly enabled proxy fallback", "component", "upstream", "event", "warp_proxy_fallback", "request_id", ids.Request, "warp_attempts", warpAttempts, "warp_status", upstreamStatus(warpResponse))
+	event := "warp_proxy_fallback"
+	if warpForbidden {
+		event = "warp_403_proxy_fallback"
+	}
+	g.logger.Warn("WARP anonymous egress unavailable; trying configured proxy fallback", "component", "upstream", "event", event, "request_id", ids.Request, "model", route.ID, "warp_attempts", warpAttempts, "warp_status", upstreamStatus(warpResponse))
 	bufferRetryResponse(warpResponse)
 	proxyResponse, proxyErr, proxyAttempts := g.doAnonymousProxyUpstream(ctx, route, bodies, ids, attemptOffset+warpAttempts)
 	if proxyResponse != nil {
@@ -993,7 +1004,7 @@ func (g *Gateway) doSelectedKeyUpstream(ctx context.Context, route models.Route,
 		body = shaped
 	}
 	setRequestShape(ctx, changed, toolRenames)
-	useWARP := !node.bound && g.usesWARP(route.ID, override.Tier, false)
+	useWARP := !node.bound && g.usesWARP(route.ID, override.Tier, false, route.ProtocolFor(override.Tier))
 	proxy := nodes.Proxy(node)
 	if pinned, ok := g.relayPin(ctx, proxy); ok {
 		proxy, useWARP = pinned, false
@@ -1085,7 +1096,7 @@ func (g *Gateway) doKeyUpstream(ctx context.Context, route models.Route, bodies 
 		body = shaped
 	}
 	setRequestShape(ctx, changed, toolRenames)
-	useWARP := g.usesWARP(route.ID, route.Tier, false)
+	useWARP := g.usesWARP(route.ID, route.Tier, false, route.ProtocolFor(route.Tier))
 	// A relay-pinned diagnostic gets exactly one attempt: rotating keys would
 	// no longer describe the relay that was asked for.
 	attemptLimit := g.cfg.Retry.MaxAttempts
@@ -1171,6 +1182,12 @@ func (g *Gateway) doKeyUpstream(ctx context.Context, route models.Route, bodies 
 			g.observeKeyResult(ctx, nodes, node, proxy, resp, err)
 		}
 		g.recordUpstreamAttempt(ctx, route, ids, attemptOffset+attempts, keyID, "key", false, recordProxy, resp, err, attemptDuration)
+		if attemptUseWARP && g.bypassWARPOnForbidden(ctx, route.ID, resp) {
+			useWARP = false
+			// Give the same request one extra attempt through the proxy lane
+			// even when the configured retry budget had already been spent.
+			attemptLimit++
+		}
 		if err == nil && resp.StatusCode/100 == 2 {
 			g.logger.Debug("upstream accepted request", "component", "upstream", "event", "attempt_succeeded", "request_id", ids.Request, "attempt", attempts, "tier", route.Tier, "key_id", keyID, "proxy", proxyLabel, "status", resp.StatusCode, "duration_ms", attemptDuration.Milliseconds())
 			return resp, nil, attempts
@@ -1356,7 +1373,9 @@ func (g *Gateway) recordUpstreamAttempt(ctx context.Context, route models.Route,
 // lane passes anonymousZenKey.
 func upstreamRequest(ctx context.Context, baseURL string, protocol wire.Protocol, body []byte, ids identity.RequestIDs, key string) (*http.Request, error) {
 	endpoint := strings.TrimRight(baseURL, "/") + wire.Path(protocol)
-	if !models.IsV1Upstream(baseURL) {
+	if protocol == wire.SystemOne {
+		endpoint = systemOneEndpoint(baseURL)
+	} else if !models.IsV1Upstream(baseURL) {
 		endpoint = strings.TrimRight(baseURL, "/") + v2EndpointPath(baseURL, protocol)
 	}
 	if protocol == wire.Anthropic && !models.IsV1Upstream(baseURL) {
@@ -1382,6 +1401,34 @@ func upstreamRequest(ctx context.Context, baseURL string, protocol wire.Protocol
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
 	return req, nil
+}
+
+// systemOneEndpoint maps a configured API base to OpenCode's System One
+// decision route. The model catalog publishes its base as
+// /inference/systemone/v1 and the endpoint appends /systemone, so neither the
+// Zen v1 base nor the /inference v2 gateway base can be used verbatim.
+func systemOneEndpoint(baseURL string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return trimmed + "/systemone/v1/systemone"
+	}
+	path := strings.TrimRight(parsed.Path, "/")
+	for _, suffix := range []string{"/zen/go", "/zen", "/inference"} {
+		if strings.HasSuffix(path, suffix) {
+			path = strings.TrimSuffix(path, suffix)
+			break
+		}
+	}
+	switch {
+	case strings.HasSuffix(path, "/inference/systemone/v1"):
+		parsed.Path = path + "/systemone"
+	case strings.HasSuffix(path, "/inference/systemone"):
+		parsed.Path = path + "/v1/systemone"
+	default:
+		parsed.Path = path + "/inference/systemone/v1/systemone"
+	}
+	return parsed.String()
 }
 
 // v2EndpointPath returns the route a 2.1 client posts to on a v2 origin. The
