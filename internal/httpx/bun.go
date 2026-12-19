@@ -523,7 +523,7 @@ func newBunDecoder(encoding string, r io.Reader) (io.Reader, func(), error) {
 // alphabetically.
 var bunCommonHeaders = []string{
 	"Accept", "Accept-Charset", "Accept-Encoding", "Accept-Language", "Authorization", "Cache-Control",
-	"Connection", "Content-Encoding", "Content-Language", "Content-Length", "Content-Type", "Cookie", "DNT",
+	"Connection", "Content-Encoding", "Content-Language", "Content-Type", "Cookie", "DNT",
 	"Expect", "Host", "If-None-Match", "Keep-Alive", "Last-Event-Id", "Origin", "Pragma",
 	"Proxy-Authorization", "Range", "Referer", "Sec-Fetch-Mode", "TE", "Upgrade-Insecure-Requests",
 	"User-Agent",
@@ -589,16 +589,12 @@ func bunRequestHead(req *http.Request, body []byte) ([]byte, bool, error) {
 	}
 	var head strings.Builder
 	head.WriteString(method + " " + requestURI + " HTTP/1.1\r\n")
-	// fetch computes Content-Length itself when it has a body, so it appears in
-	// the common-header block instead of trailing the request. Header order is
-	// part of what a fingerprint sees, so it belongs where the runtime puts it.
-	wroteLength := false
+	// Bun 1.4.x writes Content-Length at the end of the request head after
+	// Accept-Encoding, while keeping the remaining common headers sorted ahead
+	// of custom headers.
 	for _, name := range bunCommonHeaders {
 		lower := strings.ToLower(name)
-		if lower == "content-length" && body != nil {
-			head.WriteString(name + ": " + strconv.Itoa(len(body)) + "\r\n")
-			delete(values, lower)
-			wroteLength = true
+		if lower == "content-length" {
 			continue
 		}
 		if value, ok := values[lower]; ok {
@@ -626,7 +622,7 @@ func bunRequestHead(req *http.Request, body []byte) ([]byte, bool, error) {
 	if !hasEncoding {
 		head.WriteString("Accept-Encoding: gzip, deflate, br, zstd\r\n")
 	}
-	if body != nil && !wroteLength {
+	if body != nil {
 		head.WriteString("Content-Length: " + strconv.Itoa(len(body)) + "\r\n")
 	}
 	head.WriteString("\r\n")
