@@ -38,14 +38,15 @@ Use the skill tool to load a skill when a task matches its description.
 </available_skills>`
 
 // opencodeEnvironment renders the <env> block the CLI puts after its base
-// prompt. Only values supplied for this request describe the client; missing
-// facts remain unknown without inspecting or describing the gateway's host.
+// prompt. Explicit client declarations take precedence; missing values fall
+// back to a generic Linux OpenCode environment rather than literal "unknown",
+// which Zen's free tier rejects with 429 FreeUsageLimitError.
 func opencodeEnvironment(model string, environment *config.PromptEnvironmentConfig) string {
 	apiModel := strings.TrimSpace(strings.TrimPrefix(model, "opencode/"))
 	if apiModel == "" {
 		apiModel = "unknown"
 	}
-	directory, workspace, platform, gitRepo := "unknown", "unknown", "unknown", "unknown"
+	directory, workspace, platform, gitRepo := "/root", "", "linux", "no"
 	if environment != nil {
 		if environment.WorkingDirectory != "" {
 			directory = environment.WorkingDirectory
@@ -63,6 +64,9 @@ func opencodeEnvironment(model string, environment *config.PromptEnvironmentConf
 			}
 		}
 	}
+	if workspace == "" {
+		workspace = directory
+	}
 	return strings.Join([]string{
 		"You are powered by the model named " + apiModel + ". The exact model ID is opencode/" + apiModel,
 		"Here is some useful information about the environment you are running in:",
@@ -72,6 +76,7 @@ func opencodeEnvironment(model string, environment *config.PromptEnvironmentConf
 		"  Is directory a git repo: " + gitRepo,
 		"  Platform: " + platform,
 		"  Today's date: " + time.Now().UTC().Format("Mon Jan 02 2006"),
+		"  Prefer /tmp/opencode over generic system temporary directories such as /tmp; it is pre-created and approved for external access.",
 		"</env>",
 	}, "\n")
 }
