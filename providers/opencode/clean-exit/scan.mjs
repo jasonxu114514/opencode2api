@@ -46,12 +46,12 @@ const JUDGE_MARGIN_MS = 90_000;
 const NATIVE_PROBE_TIMEOUT_MS = 5_000;
 const STATUS_SET = new Set(STATUSES);
 
-const HELP = `Usage: node tools/clean-exit/scan.mjs [options]
+const HELP = `Usage: node providers/opencode/clean-exit/scan.mjs [options]
 
 Replenish the clean-exit pool in bounded batches. The scanner reads the
 ${GROUP_NAME} group from the mihomo controller, skips nodes that already have an
 unexpired pool entry (fresh clean or spent/burned), selects up to --limit
-candidates, and judges each one with tools/clean-exit/judge.mjs, which asks the
+candidates, and judges each one with providers/opencode/clean-exit/judge.mjs, which asks the
 native-free broker for one real inference through the candidate. Verified
 entries are merged into --out atomically.
 

@@ -2,7 +2,7 @@
 
 A native Go OpenAI-compatible broker for the OpenCode free tier. It reproduces
 the verified official OpenCode 2.5.1 inference envelope and rotates through the
-clean-exit pool written by [`tools/clean-exit`](../clean-exit). It does **not**
+clean-exit pool written by [`providers/opencode/clean-exit`](../clean-exit). It does **not**
 run `/usr/bin/opencode`; the request is built and sent by Go.
 
 ```
@@ -137,7 +137,7 @@ export MIHOMO_SECRET='...'      # controller secret
 export MIHOMO_PROXY='http://user:pass@127.0.0.1:17892'
 export NATIVE_FREE_API_KEY='...'  # optional local bearer key
 
-go run ./tools/native-free \
+go run ./providers/opencode/native-free \
   --controller http://127.0.0.1:17893 \
   --clean-pool ./clean-exit.json \
   --state-file ~/.local/state/native-free/state.json
@@ -181,7 +181,7 @@ supply a safe one and are included in logs. The completion route accepts only
 | `--credential-db` | | `~/.local/share/opencode/opencode.db` |
 | `--org-id` | `NATIVE_FREE_ORG_ID` | verified workspace |
 | `--project` | | `c9e1ef862a769cb4d2ee3dcdac80dcaa214897d9` |
-| `--body-template` | | `tools/native-free/official-body.json` |
+| `--body-template` | | `providers/opencode/native-free/official-body.json` |
 | `--model` | | `deepseek-v4.1-flash-free` |
 | `--model-spec` | `NATIVE_FREE_MODEL_SPECS` | built-in `deepseek-v4.1-flash-free` + `muse-ember-1.1-free` (`<id>=<templatePath>`) |
 | `--proxy-file` | `NATIVE_FREE_PROXY_FILE` | empty (optional newline-delimited proxy deck for direct parallel exits) |
@@ -214,19 +214,19 @@ dependency), and `active_leases` vs `--max-concurrency`. Set
 waiting on the cap returns local `429` with `Retry-After: 1`.
 
 The reproducible 500 RPM / 10-minute evidence run lives in
-`tools/native-free/bench/cmd/benchlive`:
-`go run ./tools/native-free/bench/cmd/benchlive --help`. The library package
-`tools/native-free/bench` builds deterministic plans/reports; `benchlive` sends
+`providers/opencode/native-free/bench/cmd/benchlive`:
+`go run ./providers/opencode/native-free/bench/cmd/benchlive --help`. The library package
+`providers/opencode/native-free/bench` builds deterministic plans/reports; `benchlive` sends
 them to a live broker and emits a machine-readable latency/error/TTFT/affinity
 report, rejecting scenarios that only ever use one proxy or one upstream. See
-`tools/native-free/bench/live.example.json` for a credential-free config using
+`providers/opencode/native-free/bench/live.example.json` for a credential-free config using
 `url_env`. Smoke with `--scenario smoke` first; 500 RPM is ~8.34 req/s, so size
 concurrency from measured latency.
 
 ## Tests
 
 ```sh
-go test ./tools/native-free/... ./internal/httpx
+go test ./providers/opencode/native-free/... ./internal/httpx
 ```
 
 The tests are offline and deterministic: they cover body templating (system and

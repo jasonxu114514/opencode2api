@@ -1,4 +1,4 @@
-// Package pool carries the clean-exit pool written by tools/clean-exit into
+// Package pool carries the clean-exit pool written by providers/opencode/clean-exit into
 // the native broker. It owns every read of that file, the verdict it accepts
 // from the official-client judge, and the decay between a rate limit (which a
 // node can recover from) and a quota burn (which locks the exit IP for the
@@ -75,7 +75,7 @@ type Event struct {
 	CooldownDur time.Duration
 }
 
-// Entry is one clean-exit pool entry as written by tools/clean-exit.
+// Entry is one clean-exit pool entry as written by providers/opencode/clean-exit.
 type Entry struct {
 	IP         string `json:"ip"`
 	Node       string `json:"node"`

@@ -1,6 +1,6 @@
 # native-free operations
 
-Safe operating notes for the `tools/native-free` broker. This document contains
+Safe operating notes for the `providers/opencode/native-free` broker. This document contains
 no credentials, no workspace identifiers, no session identifiers, and no clean
 pool entries. Paths and ports are defaults from the binary unless stated.
 
@@ -41,7 +41,7 @@ OpenAI client -> 127.0.0.1:8790 (native-free)
 | Selector group | `ofm-outlet` (fixed group name) |
 | Clean pool | `./clean-exit.json` (otherwise `--clean-pool`) |
 | Credential database | `~/.local/share/opencode/opencode.db` |
-| Body template | `tools/native-free/official-body.json` |
+| Body template | `providers/opencode/native-free/official-body.json` |
 | Upstream timeout | `180s` overall per request (`--timeout`); every attempt shares the remaining budget |
 
 `sqlite3` must be on the service `PATH`; the broker shells out to it read-only
@@ -135,7 +135,7 @@ themselves are never logged or persisted.
 
 ## Clean pool
 
-The pool is local state produced by `tools/clean-exit/judge.mjs`. The broker
+The pool is local state produced by `providers/opencode/clean-exit/judge.mjs`. The broker
 does not write or repair it. It re-reads the file on every request and uses only
 entries that are:
 
@@ -152,7 +152,7 @@ empty pool, or one whose entries are all expired, returns `503`.
 ### On-demand validation and the 10x threshold
 
 The broker never probes exit IPs itself; the judge already did. The refill
-gate is adaptive: run `tools/clean-exit/scan.mjs --if-needed --active-ips <N>`
+gate is adaptive: run `providers/opencode/clean-exit/scan.mjs --if-needed --active-ips <N>`
 when validated clean exits fall below **10x the number of concurrently active
 upstream exchanges** (the active lease demand; the scanner also enforces its
 own `--limit` floor). Above that 10x margin the scanner exits immediately
@@ -186,7 +186,7 @@ exclusion policies and metrics (`upstream_quota_exhausted_total` vs
 Each upstream try consumes one of `--max-attempts` (default 3, range 1–20), so
 classification never turns into unbounded retries: when every candidate fails,
 the last upstream `429` (status and body) is passed through unchanged. Tests:
-`go test ./tools/native-free -run 'Quota|Rate'`. Legacy v1 state files migrate
+`go test ./providers/opencode/native-free -run 'Quota|Rate'`. Legacy v1 state files migrate
 their `burned` timestamps into v2 `quotaUntil` (`burnedAt + 24h`) on load.
 
 ## One selector writer, one exchange at a time
@@ -254,7 +254,7 @@ exhausted.
 
 ```sh
 # Build (the binary is gitignored)
-go build -o /tmp/native-free ./tools/native-free
+go build -o /tmp/native-free ./providers/opencode/native-free
 
 # Secrets belong in a 0600 environment file, not argv.
 cat > ~/.config/native-free/env <<'EOF'
@@ -296,7 +296,7 @@ create the environment file above with mode `0600`.
 ```sh
 mkdir -p ~/.config/systemd/user ~/.config/native-free ~/.local/state/native-free
 chmod 700 ~/.config/native-free
-cp tools/native-free/native-free.service.example \
+cp providers/opencode/native-free/native-free.service.example \
   ~/.config/systemd/user/native-free.service
 # edit the unit and ~/.config/native-free/env first
 systemctl --user daemon-reload
@@ -346,7 +346,7 @@ totals/average. `/healthz` adds `status`, `ready`, `pool_ok`, `clean_nodes`,
   `429` with `Retry-After: 1`. `--rate-rpm 0` (default) disables the cap.
 
 An on-demand refill is scheduled with
-`tools/clean-exit/clean-exit-refill.service.example` and
+`providers/opencode/clean-exit/clean-exit-refill.service.example` and
 `clean-exit-refill.timer.example`: every minute the scanner runs
 `scan.mjs --if-needed --active-ips <peak>`. It exits without touching the
 controller or network while the pool is at or above `10 × active-ips`, and
@@ -355,9 +355,9 @@ environment file to the peak number of exits the broker/broker fan-out uses
 (not the request count).
 
 For the reproducible 500 RPM / 10-minute evidence run use the load harness in
-`tools/native-free/bench/cmd/benchlive` (see
-`go run ./tools/native-free/bench/cmd/benchlive --help`, config example at
-`tools/native-free/bench/live.example.json`); it emits machine-readable
+`providers/opencode/native-free/bench/cmd/benchlive` (see
+`go run ./providers/opencode/native-free/bench/cmd/benchlive --help`, config example at
+`providers/opencode/native-free/bench/live.example.json`); it emits machine-readable
 latency/error/TTFT/affinity reports and rejects runs that only ever touch one
 proxy or one upstream. 500 RPM is about 8.34 req/s; budget concurrency from
 measured latency (`concurrency ≈ rpm/60 × latency_s`) and keep it under
@@ -371,14 +371,14 @@ logs with request ids.
 1. Stop the broker (`systemctl --user stop native-free` or Ctrl-C).
 2. Stop the `:8788` provider, rotators, and any concurrent judge.
 3. Confirm one mihomo controller and one `ofm-outlet` group are in use.
-4. Run `tools/clean-exit/judge.mjs` for the nodes you intend to admit; it writes
+4. Run `providers/opencode/clean-exit/judge.mjs` for the nodes you intend to admit; it writes
    the pool atomically with mode `0600`.
 5. Start the broker and check `/healthz` and `/v1/models`.
 6. Send one deliberate chat request and confirm success before restoring load.
 
 ## Host resource snapshot
 
-Measured read-only on 2026-12-16 with `tools/native-free/resource/measure.sh
+Measured read-only on 2026-12-16 with `providers/opencode/native-free/resource/measure.sh
 --check` and `--sample 3` on the broker host:
 
 - 9 egress proxy processes were running; 0 IP probers; 35 network interfaces;
@@ -425,7 +425,7 @@ Never commit any of the following:
 The repository `.gitignore` covers the built binary, the default
 `clean-exit.json`, its atomic temp file, and `native-free*.log`; the existing
 global `*.log` rule also covers redirected broker logs. The body template
-`tools/native-free/official-body.json` is source data and must stay tracked.
+`providers/opencode/native-free/official-body.json` is source data and must stay tracked.
 
 The broker redacts the credential, controller secret, and proxy password from
 its own errors. That is a safety net, not permission to paste raw upstream
@@ -441,5 +441,5 @@ unrelated changes into one branch. CI (`.github/workflows/checks.yml`) is the
 gate: Go vet/build/tests, the native-free and Node tool suites, gofmt, and the
 WebUI syntax check run on every push without secrets or live network. Keep
 pool/state files, the built binary, and broker logs untracked (`.gitignore`
-covers the defaults); `tools/native-free/official-body.json` is source and
+covers the defaults); `providers/opencode/native-free/official-body.json` is source and
 stays tracked.

@@ -54,10 +54,10 @@ must be greater than `--clean-ttl-ms`.
 ## Requirements
 
 - Node 20+ (builtins only; no `npm install`).
-- A running native-free broker built from `tools/native-free`, exposing
+- A running native-free broker built from `providers/opencode/native-free`, exposing
   `POST /v1/chat/completions` and `GET /healthz`, with `X-Native-Proxy` support.
   The broker needs its own working credential database and body template; see
-  [`tools/native-free/README.md`](../native-free/README.md).
+  [`providers/opencode/native-free/README.md`](../native-free/README.md).
 - A running mihomo with the `ofm-outlet` selector group and a controller
   secret. The default mixed proxy is `http://127.0.0.1:17892`.
 
@@ -74,7 +74,7 @@ export MIHOMO_SECRET='...'
 export CLEAN_EXIT_PROXY_AUTH='user:password'
 export NATIVE_FREE_URL='http://127.0.0.1:8790'
 
-node tools/clean-exit/judge.mjs \
+node providers/opencode/clean-exit/judge.mjs \
   --node 'Rose | 🇸🇪 SE | HYSTERIA2 | 4' \
   --native "$NATIVE_FREE_URL" \
   --model deepseek-v4.1-flash-free \
@@ -90,7 +90,7 @@ printing them:
 RUNTIME=~/projects/projects/free-lane-provider/runtime.json
 export MIHOMO_SECRET="$(jq -r .secret "$RUNTIME")"
 export CLEAN_EXIT_PROXY_AUTH="$(jq -r .auth "$RUNTIME")"
-node tools/clean-exit/judge.mjs \
+node providers/opencode/clean-exit/judge.mjs \
   --node 'NODE NAME' \
   --native http://127.0.0.1:8790 \
   --controller "http://127.0.0.1:$(jq -r .controllerPort "$RUNTIME")" \
@@ -134,7 +134,7 @@ them in a bounded batch:
 export MIHOMO_SECRET='...'
 export CLEAN_EXIT_PROXY_AUTH='user:password'   # only if the listener authenticates
 
-node tools/clean-exit/scan.mjs \
+node providers/opencode/clean-exit/scan.mjs \
   --native http://127.0.0.1:8790 \
   --controller http://127.0.0.1:17893 \
   --proxy http://127.0.0.1:17892 \
@@ -293,7 +293,7 @@ contain the raw native body.
 ## Tests
 
 ```sh
-node --test tools/clean-exit/lib.test.mjs
+node --test providers/opencode/clean-exit/lib.test.mjs
 ```
 
 The test suite uses `node:test` and pure fixtures only: no live proxy, no
