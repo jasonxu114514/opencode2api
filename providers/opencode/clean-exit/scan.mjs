@@ -36,6 +36,7 @@ import {
   parseScanArgs,
   selectScanCandidates,
   summarizeScanResults,
+  scanExitCode,
 } from './lib.mjs';
 
 const JUDGE = fileURLToPath(new URL('./judge.mjs', import.meta.url));
@@ -98,9 +99,10 @@ Pool:
   scanner merges the verified entry into --out with a same-directory atomic
   rename and mode 0600. Secrets are never printed or stored.
 
-Exit status: 0 when every selected candidate produced a verdict (including no
-candidates), 2 for usage errors, 1 when the controller, pool, or any judge could
-not produce a stored verdict.
+Exit status: 0 when at least one selected candidate produced a stored verdict
+(including a run with no candidates), 2 for usage errors, 1 when the controller,
+pool, or every judge failed to produce a stored verdict. Unreachable candidates
+are expected against public egress nodes and do not fail the run.
 `;
 
 function redact(value, options) {
@@ -617,7 +619,7 @@ async function scan(options) {
     results,
   };
   process.stdout.write(`${JSON.stringify(report)}\n`);
-  return summary.failed === 0 ? 0 : 1;
+  return scanExitCode(summary);
 }
 
 export async function main(argv = process.argv.slice(2), env = process.env) {

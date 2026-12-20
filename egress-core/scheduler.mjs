@@ -117,11 +117,8 @@ function publicExit(exit) {
     addedAt: exit.addedAt,
     expiresAt: exit.expiresAt,
     status: exit.status,
-    rps: exit.rps,
-    burst: exit.burst,
-    tokens: exit.tokens,
-    lastRefillAt: exit.lastRefillAt,
     lastUsedAt: exit.lastUsedAt,
+
     cooldownUntil: exit.cooldownUntil,
     first429At: exit.first429At,
     retryAfterMs: exit.retryAfterMs,
@@ -213,7 +210,7 @@ export class ExitFlow {
     if (typeof this.onRemove === "function") {
       try {
         this.onRemove(snapshot, reason);
-      } catch {}
+      } catch { }
     }
     return true;
   }
@@ -240,20 +237,15 @@ export class ExitFlow {
     for (const exit of readyHolding) {
       if (hotCount >= this.bufferSize) break;
       exit.status = "hot";
-      exit.tokens = exit.burst;
-      exit.lastRefillAt = nowMs;
       exit.cooldownUntil = 0;
       hotCount += 1;
     }
   }
 
   refill(exit, nowMs) {
-    if (exit.status !== "hot") return;
-    const elapsed = Math.max(0, nowMs - exit.lastRefillAt);
-    if (elapsed > 0) {
-      exit.tokens = Math.min(exit.burst, exit.tokens + (elapsed * exit.rps) / 1000);
-      exit.lastRefillAt = nowMs;
-    }
+    // No-op: 429-driven rule is 429-driven, not token-bucket.
+    // Exits are either hot (usable) or in cooldown (burned IP).
+    // No token counting, no refill.
   }
 
   addExit(entry, options = {}) {
@@ -296,8 +288,6 @@ export class ExitFlow {
     }
 
     const maxAgeMs = positiveNumber(entry.maxAgeMs ?? options.maxAgeMs ?? this.maxAgeMs, "maxAgeMs");
-    const rps = positiveNumber(entry.rps ?? this.defaultRps, "rps");
-    const burst = positiveInteger(entry.burst ?? this.defaultBurst, "burst");
     const exit = {
       id: entry.id,
       exitIp: entry.exitIp,
@@ -308,10 +298,6 @@ export class ExitFlow {
       addedAt: nowMs,
       expiresAt: nowMs + maxAgeMs,
       status: "hot",
-      rps,
-      burst,
-      tokens: burst,
-      lastRefillAt: nowMs,
       lastUsedAt: null,
       cooldownUntil: 0,
       first429At: null,
@@ -345,8 +331,9 @@ export class ExitFlow {
     if (!id) return false;
     const exit = this.exits.get(id);
     if (!exit) return false;
-    this.refill(exit, nowMs);
-    return exit.status === "hot" && exit.tokens >= 1;
+    // 429-Driven rule: 429-driven. Exit is usable when hot and not in cooldown.
+    if (exit.status !== "hot") return false;
+    return exit.cooldownUntil <= nowMs;
   }
 
   acquireById(id, now = this.nowMs()) {
@@ -354,81 +341,47 @@ export class ExitFlow {
     this.purge(nowMs);
     const exit = this.exits.get(id);
     if (!exit) return { ok: false, reason: "missing", waitMs: null };
-    this.refill(exit, nowMs);
-    if (exit.status === "hot" && exit.tokens >= 1) {
-      exit.tokens -= 1;
-      exit.lastUsedAt = nowMs;
-      return { ok: true, exit: publicExit(exit), waitMs: 0 };
+    // 429-Driven rule: cooldown check comes before status — an exit with status
+    // "rate-limited" but expired cooldown is acquirable again.
+    if (exit.cooldownUntil > nowMs) {
+      return { ok: false, reason: "cooldown", waitMs: Math.ceil(exit.cooldownUntil - nowMs) };
     }
-    return { ok: false, reason: exit.status === "hot" ? "rate-limited" : exit.status, waitMs: null };
+    if (exit.status !== "hot") return { ok: false, reason: exit.status, waitMs: null };
+    exit.lastUsedAt = nowMs;
+    return { ok: true, exit: publicExit(exit), waitMs: 0 };
   }
 
   acquire(now = this.nowMs()) {
     const nowMs = toMs(now);
     this.purge(nowMs);
     const ready = [];
+    let nextCooldown = null;
     for (const exit of this.exits.values()) {
-      this.refill(exit, nowMs);
-      if (exit.status === "hot" && exit.tokens >= 1) ready.push(exit);
+      if (exit.status === "hot" && exit.cooldownUntil <= nowMs) {
+        ready.push(exit);
+      } else if (exit.cooldownUntil > nowMs) {
+        const wait = Math.ceil(exit.cooldownUntil - nowMs);
+        nextCooldown = nextCooldown === null ? wait : Math.min(nextCooldown, wait);
+      }
     }
     if (ready.length > 0) {
       const exit = ready.sort(compareExits)[0];
-      exit.tokens -= 1;
       exit.lastUsedAt = nowMs;
       return { ok: true, exit: publicExit(exit), waitMs: 0 };
     }
-
-    let waitMs = null;
-    let hasHot = false;
-    let hasHolding = false;
-    for (const exit of this.exits.values()) {
-      if (exit.status === "hot") {
-        hasHot = true;
-        const tokenWait = Math.ceil(((1 - exit.tokens) / exit.rps) * 1000);
-        const nextAt = nowMs + tokenWait;
-        if (nextAt < exit.expiresAt) {
-          waitMs = waitMs === null ? tokenWait : Math.min(waitMs, tokenWait);
-        }
-      } else if (HOLDING_STATUSES.has(exit.status)) {
-        hasHolding = true;
-        if (exit.cooldownUntil < exit.expiresAt && exit.cooldownUntil > nowMs) {
-          const cooldownWait = Math.ceil(exit.cooldownUntil - nowMs);
-          waitMs = waitMs === null ? cooldownWait : Math.min(waitMs, cooldownWait);
-        }
-      }
-    }
-    if (waitMs === null) {
-      return {
-        ok: false,
-        reason: this.exits.size
-          ? hasHot
-            ? "rate-limited"
-            : hasHolding
-              ? "cooldown"
-              : "empty"
-          : "empty",
-        waitMs: null,
-      };
-    }
+    let reason = this.exits.size ? "cooldown" : "empty";
     return {
       ok: false,
-      reason: hasHot ? "rate-limited" : hasHolding ? "cooldown" : "empty",
-      waitMs,
+      reason,
+      waitMs: nextCooldown ?? null,
     };
   }
 
   setRate(id, options = {}) {
+    // No-op: 429-driven rule is 429-driven, not token-bucket.
+    // rps/burst/tokens no longer exist on exits.
     const exit = this.exits.get(id);
     if (!exit) throw new Error(`unknown exit: ${id}`);
-    const rps = positiveNumber(options.rps ?? exit.rps, "rps");
-    const burst = positiveInteger(options.burst ?? exit.burst, "burst");
-    const nowMs = this.nowMs();
-    this.purge(nowMs);
-    if (!this.exits.has(id)) throw new Error(`unknown exit: ${id}`);
-    exit.rps = rps;
-    exit.burst = burst;
-    exit.tokens = burst;
-    exit.lastRefillAt = nowMs;
     return publicExit(exit);
   }
 
@@ -479,8 +432,6 @@ export class ExitFlow {
       if (exit.first429At === null) exit.first429At = nowMs;
       exit.status = classified.status;
       exit.cooldownUntil = nowMs + classified.cooldownMs;
-      exit.tokens = 0;
-      exit.lastRefillAt = exit.cooldownUntil;
       this.counters.rateLimits += 1;
       if (classified.status === "exhausted") this.counters.exhaustions += 1;
       else this.counters.rateLimit429 += 1;
@@ -496,8 +447,6 @@ export class ExitFlow {
     }
     exit.status = "backoff";
     exit.cooldownUntil = nowMs + this.failureBackoffMs;
-    exit.tokens = 0;
-    exit.lastRefillAt = exit.cooldownUntil;
     return publicExit(exit);
   }
 
@@ -536,10 +485,9 @@ export class ExitFlow {
     let backoff = 0;
     let readyNow = 0;
     for (const exit of this.exits.values()) {
-      this.refill(exit, nowMs);
-      if (exit.status === "hot") {
+      if (exit.status === "hot" && exit.cooldownUntil <= nowMs) {
         hot += 1;
-        if (exit.tokens >= 1) readyNow += 1;
+        readyNow += 1;
       } else if (exit.status === "rate-limited") {
         rateLimited += 1;
       } else if (exit.status === "exhausted") {
@@ -801,7 +749,7 @@ export async function runFlow(options = {}) {
   if (typeof iterator.return === "function" && (claimed >= total || intakeError)) {
     try {
       await iterator.return();
-    } catch {}
+    } catch { }
   }
   if (intakeError) throw intakeError;
   if (claimed < total && !signal?.aborted) starved = true;

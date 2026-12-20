@@ -30,6 +30,7 @@ import {
   validationTarget,
   selectScanCandidates,
   summarizeScanResults,
+  scanExitCode,
   ttlForStatus,
 } from './lib.mjs';
 import { probeNative, runNative } from './judge.mjs';
@@ -951,6 +952,15 @@ test('scan summary counts verdicts, failures, and elapsed time', () => {
   assert.equal(summarizeScanResults([], { startedAt: 1_000, finishedAt: 2_500 }).selected, 0);
   assert.equal(summarizeScanResults([], {}).durationMs, 0);
   assert.throws(() => summarizeScanResults(null), /results/);
+});
+
+test('scanExitCode succeeds when any verdict was stored, fails only when none', () => {
+  assert.equal(scanExitCode({ judged: 1, failed: 9 }), 0);
+  assert.equal(scanExitCode({ judged: 3, failed: 0 }), 0);
+  assert.equal(scanExitCode({ judged: 0, failed: 0 }), 1);
+  assert.equal(scanExitCode({ judged: 0, failed: 5 }), 1);
+  assert.throws(() => scanExitCode(null), /summary/);
+  assert.throws(() => scanExitCode('nope'), /summary/);
 });
 
 test('parseScanArgs defaults, repeatable --node, and bounded scan flags', () => {

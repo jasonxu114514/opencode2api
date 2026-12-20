@@ -111,32 +111,44 @@ test("ExitFlow keeps a bounded fresh buffer, dedupes by exit IP, and expires sta
   assert.equal(stats.expired, 2);
 });
 
-test("ExitFlow paces each exit with a token bucket and consumes the soonest-expiring exit first", () => {
-  const { flow, advance } = makeFlow({ defaultRps: 2, defaultBurst: 2 });
+test("ExitFlow serves hot exits until 429, then cools them down", () => {
+  const { flow, advance, now } = makeFlow({ defaultCooldownMs: 5000 });
 
-  flow.addExit(exit("a", "198.51.100.1", { maxAgeMs: 5000 }));
+  flow.addExit(exit("a", "198.51.100.1", { maxAgeMs: 9000 }));
   flow.addExit(exit("b", "198.51.100.2", { maxAgeMs: 9000 }));
 
+  // Both exits are hot and acquirable — no token limit, "a" sorts first alphabetically.
   assert.equal(flow.acquire().exit.id, "a");
   assert.equal(flow.acquire().exit.id, "a");
-  assert.equal(flow.acquire().exit.id, "b");
-  assert.equal(flow.acquire().exit.id, "b");
+  assert.equal(flow.acquire().exit.id, "a");
+  assert.equal(flow.acquire().exit.id, "a");
 
-  const exhausted = flow.acquire();
-  assert.equal(exhausted.ok, false);
-  assert.equal(exhausted.reason, "rate-limited");
-  assert.equal(exhausted.waitMs, 500);
+  // Release "a" with a 429 -> IP burned, exit enters cooldown.
+  flow.release("a", { status: 429, retryAfterMs: 2000 });
+  let stats = flow.stats();
+  assert.equal(stats.rateLimits, 1);
+  assert.equal(flow.get("a").cooldownUntil, now() + 2000);
 
-  advance(500);
-  const refilled = flow.acquire();
-  assert.equal(refilled.ok, true);
-  assert.equal(refilled.exit.id, "a");
+  // "a" is in cooldown, "b" is still acquirable.
+  const blocked = flow.acquireById("a");
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.reason, "cooldown");
+  assert.equal(blocked.waitMs, 2000);
+
+  const available = flow.acquireById("b");
+  assert.equal(available.ok, true);
+  assert.equal(available.exit.id, "b");
+
+  // Advance past cooldown -> "a" is acquirable again.
+  advance(2100);
+  const recovered = flow.acquireById("a");
+  assert.equal(recovered.ok, true);
+  assert.equal(recovered.exit.id, "a");
+  assert.equal(flow.get("a").status, "hot");
 });
 
 test("ExitFlow records success, honors retry-after on throttle, and recovers after cooldown", () => {
   const { flow, advance, now } = makeFlow({
-    defaultRps: 10,
-    defaultBurst: 1,
     defaultCooldownMs: 5000,
   });
   flow.addExit(exit("a", "198.51.100.1"));
@@ -166,7 +178,7 @@ test("ExitFlow records success, honors retry-after on throttle, and recovers aft
   assert.equal(recovered.exit.id, "a");
   assert.equal(flow.get("a").status, "hot");
 
-  flow.release("a", { status: 429, retryAfter: "3" });
+  flow.release("a", { status: 429, retryAfterMs: 3000 });
   stats = flow.stats();
   assert.equal(stats.rateLimits, 2);
   assert.equal(flow.get("a").cooldownUntil, now() + 3000);
@@ -174,8 +186,6 @@ test("ExitFlow records success, honors retry-after on throttle, and recovers aft
 
 test("ExitFlow retires failing exits after maxFailures and honors short backoff", () => {
   const { flow, advance } = makeFlow({
-    defaultRps: 1,
-    defaultBurst: 1,
     failureBackoffMs: 100,
     maxFailures: 2,
   });
@@ -201,20 +211,21 @@ test("ExitFlow retires failing exits after maxFailures and honors short backoff"
   assert.equal(flow.acquire().reason, "empty");
 });
 
-test("ExitFlow setRate updates a measured per-exit RPS bucket", () => {
-  const { flow } = makeFlow({ defaultRps: 1, defaultBurst: 1 });
+test("ExitFlow setRate is a no-op in 429-driven rule (returns exit unchanged)", () => {
+  const { flow } = makeFlow();
   flow.addExit(exit("a", "198.51.100.1"));
 
-  flow.setRate("a", { rps: 4, burst: 3 });
+  // setRate no longer adjusts rps/burst — those don't exist in the 429-driven rule.
+  const result = flow.setRate("a", { rps: 4, burst: 3 });
+  assert.equal(result.id, "a");
+  assert.equal(result.exitIp, "198.51.100.1");
+
+  // Exits are acquirable regardless of any prior setRate calls.
   assert.equal(flow.acquire().ok, true);
   assert.equal(flow.acquire().ok, true);
   assert.equal(flow.acquire().ok, true);
-  const paced = flow.acquire();
-  assert.equal(paced.ok, false);
-  assert.equal(paced.waitMs, 250);
 
   assert.throws(() => flow.setRate("missing", { rps: 2 }), /unknown exit/);
-  assert.throws(() => flow.setRate("a", { rps: 0 }), /rps must be positive/);
 });
 
 test("ExitFlow tracks generic funnel conversions between adjacent stages", () => {
@@ -314,8 +325,6 @@ test("runFlow continuously feeds exits and replaces a throttled exit immediately
     now: () => t,
     bufferSize: 4,
     maxAgeMs: 1000,
-    defaultRps: 100,
-    defaultBurst: 1,
     defaultCooldownMs: 500,
     failureBackoffMs: 50,
     maxFailures: 2,
@@ -361,8 +370,6 @@ test("runFlow reports starvation instead of hanging when intake and buffer are e
     now: () => t,
     bufferSize: 2,
     maxAgeMs: 1000,
-    defaultRps: 1,
-    defaultBurst: 1,
     defaultCooldownMs: 500,
   });
   const result = await runFlow({
@@ -382,7 +389,7 @@ test("runFlow reports starvation instead of hanging when intake and buffer are e
   assert.equal(result.intake.received, 0);
 });
 
-test("runFlow paces global dispatch to target RPS while token buckets use exits immediately", async () => {
+test("runFlow paces global dispatch to target RPS while exits are used immediately", async () => {
   let t = 0;
   const flow = new ExitFlow({
     now: () => t,
@@ -419,8 +426,6 @@ test("ExitFlow reports eviction, expiry, and retirement to its cleanup hook", ()
   const { flow, setNow, advance } = makeFlow({
     bufferSize: 1,
     maxAgeMs: 1000,
-    defaultRps: 1,
-    defaultBurst: 1,
     failureBackoffMs: 1000,
     maxFailures: 2,
     onRemove: (entry, reason) => removed.push([entry.id, reason]),
@@ -450,8 +455,6 @@ test("runFlow fails fast when the source iterator rejects", async () => {
   const flow = new ExitFlow({
     now: () => 0,
     maxAgeMs: 1000,
-    defaultRps: 1,
-    defaultBurst: 1,
   });
   const rejectingSource = {
     [Symbol.iterator]() {

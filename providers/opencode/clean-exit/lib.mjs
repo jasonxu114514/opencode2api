@@ -935,6 +935,20 @@ export function summarizeScanResults(results, options = {}) {
   return summary;
 }
 
+/**
+ * Map a scan summary to the documented scan exit status. A run that stored at
+ * least one verdict succeeds (0) even when some candidates were unreachable --
+ * public egress nodes die often, so "some judges failed" is expected, not a
+ * failed run. Exit 1 only when no verdict could be stored at all.
+ *
+ * @param {{judged?: unknown}} summary
+ * @returns {0|1}
+ */
+export function scanExitCode(summary) {
+  if (!summary || typeof summary !== 'object') throw new TypeError('summary must be an object');
+  return summary.judged > 0 ? 0 : 1;
+}
+
 const BURN_PATTERNS = [
   /free usage limit/i,
   /\bquota\b/i,
