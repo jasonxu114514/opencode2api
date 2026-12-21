@@ -5,7 +5,7 @@
 //
 // Architecture:
 //   1. Load candidate URIs from great-proxy harvest-ledger.txt (473,245 verified)
-//   2. TCP pre-filter in parallel (CONNECT to api.ipify.org:443)
+//   2. TCP pre-filter in parallel (CONNECT to 1.1.1.1:443)
 //   3. Judge reachable candidates in parallel via candidate-mihomo.mjs warm pool
 //      (per-candidate network namespace = no shared selector race)
 //   4. Write clean entries to clean-exit.json
@@ -112,7 +112,6 @@ async function readCandidates(filePath, limit = MAX_CANDIDATES) {
   for await (const line of rl) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith('#')) continue;
-    // Format: hash<TAB>uri or just uri
     const parts = trimmed.split('\t');
     const uri = parts.length >= 2 ? parts[1] : trimmed;
     if (uri) candidates.push(uri);
@@ -121,8 +120,8 @@ async function readCandidates(filePath, limit = MAX_CANDIDATES) {
   return candidates;
 }
 
-// TCP pre-filter: test if a proxy accepts CONNECT to api.ipify.org:443
-async function preFilterConnect(proxyUrl, proxyAuth, targetHost = 'api.ipify.org', targetPort = 443, timeoutMs = 3000) {
+// TCP pre-filter: test if a proxy accepts CONNECT to 1.1.1.1:443
+async function preFilterConnect(proxyUrl, proxyAuth, targetHost = '1.1.1.1', targetPort = 443, timeoutMs = 3000) {
   const proxy = new URL(proxyUrl);
   const host = proxy.hostname;
   const port = Number(proxy.port) || 80;
@@ -165,13 +164,9 @@ async function preFilterConnect(proxyUrl, proxyAuth, targetHost = 'api.ipify.org
   });
 }
 
-// Run scan.mjs as a subprocess for a batch of candidates
-async function runScanBatch(options, candidates) {
+// Run judge candidates in parallel via candidate-mihomo warm pool
+async function runJudgeBatch(options, candidates) {
   if (candidates.length === 0) return { judged: 0, clean: 0, burned: 0, failed: 0 };
-
-  // Write candidates to a temp file for scan.mjs to read
-  // scan.mjs reads from controller group, not file. Instead we run judge.mjs per candidate.
-  // Use candidate-mihomo warm pool for parallel judging.
 
   const manager = createCandidateManager({
     sudo: true,
@@ -184,7 +179,6 @@ async function runScanBatch(options, candidates) {
   });
 
   const results = { judged: 0, clean: 0, burned: 0, failed: 0 };
-  const semaphore = new Array(options.concurrency).fill(null);
   let idx = 0;
 
   async function worker() {
@@ -272,7 +266,6 @@ async function main(argv = process.argv.slice(2), env = process.env) {
     const batchStart = Date.now();
 
     // Check pool state - skip if we have enough clean IPs
-    // Read pool file directly
     let cleanCount = 0;
     try {
       const { readFile } = await import('node:fs/promises');
@@ -295,7 +288,7 @@ async function main(argv = process.argv.slice(2), env = process.env) {
 
     // Pre-filter candidates in parallel (TCP CONNECT)
     const preFilterResults = await Promise.allSettled(
-      candidates.map((c) => preFilterConnect(options.proxy, options.proxyAuth, 'api.ipify.org', 443, 3000))
+      candidates.map((c) => preFilterConnect(options.proxy, options.proxyAuth, '1.1.1.1', 443, 3000))
     );
     const reachable = candidates.filter((_, i) =>
       preFilterResults[i].status === 'fulfilled' && preFilterResults[i].value === true
@@ -310,7 +303,7 @@ async function main(argv = process.argv.slice(2), env = process.env) {
     }
 
     // Run judges in parallel
-    const result = await runScanBatch(options, reachable.slice(0, options.batchSize));
+    const result = await runJudgeBatch(options, reachable.slice(0, options.batchSize));
     totalJudged += result.judged;
     totalClean += result.clean;
     totalBurned += result.burned;

@@ -39,13 +39,9 @@ export function createCandidateManager(options = {}) {
   const sudoPrefix = useSudo ? ["sudo", "-n"] : [];
   const ipBin = options.ipBin ?? "ip";
   const nftBin = options.nftBin ?? "nft";
-  const curlBin = options.curlBin ?? "curl";
-  const mihomoBin = options.mihomoBin ?? "/usr/bin/mihomo";
-  const throneIface = options.throneIface ?? "throne-tun";
-  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   const ipEchoUrls = Array.isArray(options.ipEchoUrls) && options.ipEchoUrls.length
     ? options.ipEchoUrls
-    : ["https://api.ipify.org", "https://ifconfig.me/ip", "https://icanhazip.com"];
+    : ["https://1.1.1.1/cdn-cgi/trace", "https://ifconfig.me/ip", "https://icanhazip.com"];
   const stateDir = options.stateDir ? path.resolve(options.stateDir) : null;
   const subnetOctetBase = Number.isInteger(options.subnetOctetBase) ? options.subnetOctetBase : 30;
 
