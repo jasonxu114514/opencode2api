@@ -955,10 +955,10 @@ test('scan summary counts verdicts, failures, and elapsed time', () => {
 });
 
 test('scanExitCode succeeds when any verdict was stored, fails only when none', () => {
-  assert.equal(scanExitCode({ judged: 1, failed: 9 }), 0);
-  assert.equal(scanExitCode({ judged: 3, failed: 0 }), 0);
-  assert.equal(scanExitCode({ judged: 0, failed: 0 }), 1);
-  assert.equal(scanExitCode({ judged: 0, failed: 5 }), 1);
+  assert.equal(scanExitCode({ selected: 10, judged: 1, failed: 9 }), 0);
+  assert.equal(scanExitCode({ selected: 10, judged: 3, failed: 0 }), 0);
+  assert.equal(scanExitCode({ selected: 0, judged: 0, failed: 0 }), 0);
+  assert.equal(scanExitCode({ selected: 10, judged: 0, failed: 10 }), 1);
   assert.throws(() => scanExitCode(null), /summary/);
   assert.throws(() => scanExitCode('nope'), /summary/);
 });

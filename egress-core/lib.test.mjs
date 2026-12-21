@@ -228,6 +228,20 @@ test("hostNftRuleset marks slot ingress before Throne and masquerades the slot s
   assert.equal(rules.includes("o2h1"), false);
 });
 
+test("hostNftRuleset throne mode marks 0x2023 and masquerades via throne-tun (mandate Change-3)", () => {
+  const spec = buildSlotSpec(3, { stateDir: "/tmp/egress-core-test" });
+  const rules = hostNftRuleset(spec, { iface: "eth0", egressMode: "throne" });
+  assert.match(rules, /iifname "o2h3" meta mark set 0x00002023/);
+  assert.match(rules, /oifname "throne-tun" ip saddr 10\.200\.3\.0\/30 masquerade/);
+  assert.equal(rules.includes("0x00002024"), false);
+  assert.equal(rules.includes('oifname "eth0"'), false);
+  // custom throne iface honored
+  const custom = hostNftRuleset(spec, { iface: "eth0", egressMode: "throne", throneIface: "throne9" });
+  assert.match(custom, /oifname "throne9" ip saddr 10\.200\.3\.0\/30 masquerade/);
+  // invalid mode rejected
+  assert.throws(() => hostNftRuleset(spec, { iface: "eth0", egressMode: "nope" }), /egressMode/);
+});
+
 test("namespaceRoutePlan keeps apps fail-closed while giving marked mihomo traffic an underlay route", () => {
   const spec = buildSlotSpec(2, { stateDir: "/tmp/egress-core-test" });
   const plan = namespaceRoutePlan(spec);

@@ -6,6 +6,9 @@ export const UNDERLAY_MARK = "0x7777";
 export const UNDERLAY_MARK_DECIMAL = 0x7777;
 export const UNDERLAY_TABLE = 100;
 export const HOST_BYPASS_MARK = "0x00002024";
+// MANDATE Change-3: mark that forces egress THROUGH Throne (host ip rule 9001:
+// fwmark 0x2023 -> table 2022 -> throne-tun). Inverse of HOST_BYPASS_MARK.
+export const HOST_THRONE_MARK = "0x00002023";
 export const MIXED_PORT = 7890;
 export const CONTROLLER_PORT = 9090;
 export const EXIT_GROUP_NAME = "egress-pool";
@@ -262,14 +265,25 @@ export function hostNftRuleset(spec, options = {}) {
   if (!/^\d+\.\d+\.\d+\.\d+\/\d+$/.test(spec.subnet)) {
     throw new TypeError("subnet is invalid");
   }
+  // MANDATE Change-3: egressMode "throne" marks discovery/slot egress with
+  // HOST_THONE_MARK (0x2023) so host ip rule 9001 routes it via table 2022 ->
+  // throne-tun, and masquerades the slot subnet out the Throne interface.
+  // Default ("bypass") keeps the legacy behavior: mark 0x2024 (avoid Throne)
+  // and masquerade out `iface` (eth0/ISP).
+  const egressMode = options.egressMode ?? "bypass";
+  if (egressMode !== "bypass" && egressMode !== "throne") {
+    throw new TypeError(`egressMode must be bypass or throne, got: ${egressMode}`);
+  }
+  const mark = egressMode === "throne" ? HOST_THRONE_MARK : HOST_BYPASS_MARK;
+  const masqIface = egressMode === "throne" ? (options.throneIface ?? "throne-tun") : iface;
   return `table inet ${spec.nftTable} {
   chain pre {
     type filter hook prerouting priority dstnat - 2; policy accept;
-    iifname "${spec.hostVeth}" meta mark set ${HOST_BYPASS_MARK}
+    iifname "${spec.hostVeth}" meta mark set ${mark}
   }
   chain post {
     type nat hook postrouting priority srcnat; policy accept;
-    oifname "${iface}" ip saddr ${spec.subnet} masquerade
+    oifname "${masqIface}" ip saddr ${spec.subnet} masquerade
   }
 }
 `;

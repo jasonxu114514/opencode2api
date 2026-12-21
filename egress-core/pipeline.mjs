@@ -131,7 +131,7 @@ export class ContinuousPipeline {
         exitIp: liveEntry.exitIp,
         proxyUrl: liveEntry.proxyUrl || `http://${liveEntry.endpoint}`,
       }));
-    this.deactivateExit = options.deactivateExit ?? (async () => {});
+    this.deactivateExit = options.deactivateExit ?? (async () => { });
     this.onSnapshot = typeof options.onSnapshot === "function" ? options.onSnapshot : null;
     this.onError = typeof options.onError === "function" ? options.onError : null;
 
@@ -155,7 +155,7 @@ export class ContinuousPipeline {
           if (typeof userOnRemove === "function") {
             try {
               userOnRemove(exit, reason);
-            } catch {}
+            } catch { }
           }
         },
       });
@@ -167,7 +167,7 @@ export class ContinuousPipeline {
         if (typeof prevRemove === "function") {
           try {
             prevRemove(exit, reason);
-          } catch {}
+          } catch { }
         }
       };
     }
@@ -798,7 +798,7 @@ export class ContinuousPipeline {
         const activated = await this.activateExit(liveEntry, { workerIndex });
         if (this.stopRequested) {
           if (activated) {
-            await this.deactivateExit(activated, "stopped").catch(() => {});
+            await this.deactivateExit(activated, "stopped").catch(() => { });
           }
           break;
         }
@@ -831,7 +831,7 @@ export class ContinuousPipeline {
           if (this.reprobeCooldownMs > 0) {
             this.recentlyProbed.set(liveEntry.id, this.nowMs() + this.reprobeCooldownMs);
           }
-          await this.deactivateExit(activated, "duplicate").catch(() => {});
+          await this.deactivateExit(activated, "duplicate").catch(() => { });
         }
       } catch (err) {
         this.counters.activationsFailed += 1;
@@ -934,7 +934,7 @@ export class ContinuousPipeline {
     if (!this.onSnapshot) return;
     try {
       this.onSnapshot(this.status());
-    } catch {}
+    } catch { }
   }
 
   start() {
@@ -1245,9 +1245,15 @@ export function createSlotPipeline(options = {}) {
       if (typeof manager.system?.fetchViaBypass === "function") {
         return manager.system.fetchViaBypass(url);
       }
-      const res = await globalThis.fetch(url, { signal: AbortSignal.timeout(15000) });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      return res.text();
+      // MANDATE Change-3 / INVARIANT E-1: no raw host fetch. The previous
+      // globalThis.fetch fallback egressed via the ISP NIC (eth0), leaking the
+      // system IP. Fail closed instead: discovery must go through a
+      // Throne-routed path (fetchViaSlot / fetchViaBypass with egressMode
+      // "throne"), never the host default route.
+      throw new Error(
+        "discovery fetch has no Throne-routed path (no running slot and no " +
+        "fetchViaBypass); refusing to egress via the ISP NIC (mandate E-1)"
+      );
     });
 
   const fetchConfigs = createStreamingSourceFetcher({
@@ -1293,7 +1299,7 @@ export function createSlotPipeline(options = {}) {
             latencyMs: saved.latencyMs,
             slot: item.slot,
           });
-        } catch {}
+        } catch { }
       }
       return { ...res, live: savedLive };
     };

@@ -10,6 +10,16 @@ import {
   renderCandidateFile,
   renderProbeConfig,
 } from "./lib.mjs";
+import { createJudgmentOrchestrator } from "./judgment.mjs";
+
+const DEFAULT_JUDGMENT_POOL_OPTIONS = Object.freeze({
+  floor: 1,
+  cap: 50,
+  totalCap: 150,
+  mihomoRamMb: 60,
+  ramBudgetMb: 9216,
+});
+
 
 export const DEFAULT_IP_ECHO_URLS = Object.freeze([
   "https://checkip.amazonaws.com",
@@ -84,8 +94,15 @@ export function createSystem(options = {}) {
   const mihomoBin = options.mihomoBin ?? "/usr/bin/mihomo";
   const iface = options.iface ?? "eth0";
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
-  const ipEchoUrls = normalizeIpEchoUrls(options.ipEchoUrls, options.ipEchoUrl);
+  const judgment = createJudgmentOrchestrator({
+    sudo: options.sudo,
+    stateDir: options.stateDir,
+    providerUrl: options.providerUrl,
+    model: options.model,
+    poolOptions: DEFAULT_JUDGMENT_POOL_OPTIONS,
+  });
   const probeTargets = normalizeProbeTargets(options.probeTargets);
+  const ipEchoUrls = normalizeIpEchoUrls(options.ipEchoUrls, options.ipEchoUrl);
   let echoCursor = 0;
 
   function nextIpEchoUrl() {
@@ -134,7 +151,7 @@ export function createSystem(options = {}) {
         });
       });
       if (opts.input !== undefined) {
-        child.stdin.on("error", () => {});
+        child.stdin.on("error", () => { });
         child.stdin.end(opts.input);
       }
     });
@@ -145,8 +162,7 @@ export function createSystem(options = {}) {
     const result = await spawnAsync(bin, [...prefix, ...args], opts);
     if (result.status !== 0 && !opts.allowFailure) {
       throw new Error(
-        `${command} ${args.slice(0, 2).join(" ")} failed (exit ${result.status})${
-          errorText(result) ? `: ${errorText(result)}` : ""
+        `${command} ${args.slice(0, 2).join(" ")} failed (exit ${result.status})${errorText(result) ? `: ${errorText(result)}` : ""
         }`
       );
     }
@@ -163,8 +179,7 @@ export function createSystem(options = {}) {
     if (result.error) throw result.error;
     if (result.status !== 0 && !opts.allowFailure) {
       throw new Error(
-        `${command} ${args.slice(0, 2).join(" ")} failed (exit ${result.status})${
-          errorText(result) ? `: ${errorText(result)}` : ""
+        `${command} ${args.slice(0, 2).join(" ")} failed (exit ${result.status})${errorText(result) ? `: ${errorText(result)}` : ""
         }`
       );
     }
@@ -357,7 +372,7 @@ export function createSystem(options = {}) {
     }
     try {
       fs.rmSync(spec.pidPath, { force: true });
-    } catch {}
+    } catch { }
   }
 
   async function reapOrphans(baseDir, opts = {}) {
@@ -395,7 +410,7 @@ export function createSystem(options = {}) {
     }
     try {
       fs.rmSync(path.join(resolved, "probes"), { recursive: true, force: true });
-    } catch {}
+    } catch { }
     return { killed: pids.length };
   }
 
@@ -449,7 +464,7 @@ export function createSystem(options = {}) {
     fs.mkdirSync(spec.mihomoDir, { recursive: true, mode: 0o700 });
     try {
       fs.rmSync(spec.pidPath, { force: true });
-    } catch {}
+    } catch { }
     const logFd = fs.openSync(spec.logPath, "a", 0o600);
     const command = [
       ...sudoPrefix,
@@ -669,9 +684,9 @@ export function createSystem(options = {}) {
         const result =
           mode === "slot"
             ? await runPrivAsync(ipBin, ["netns", "exec", spec.nsName, curlBin, ...args], {
-                allowFailure: true,
-                maxBuffer: 1024 * 1024,
-              })
+              allowFailure: true,
+              maxBuffer: 1024 * 1024,
+            })
             : await spawnAsync(curlBin, args, { maxBuffer: 1024 * 1024 });
         if (result.status === 0) {
           const candidateIp = String(result.stdout || "").trim();
@@ -712,9 +727,9 @@ export function createSystem(options = {}) {
         const targetResult =
           mode === "slot"
             ? await runPrivAsync(ipBin, ["netns", "exec", spec.nsName, curlBin, ...targetArgs], {
-                allowFailure: true,
-                maxBuffer: 1024 * 1024,
-              })
+              allowFailure: true,
+              maxBuffer: 1024 * 1024,
+            })
             : await spawnAsync(curlBin, targetArgs, { maxBuffer: 1024 * 1024 });
         const code =
           targetResult.status === 0
@@ -739,35 +754,35 @@ export function createSystem(options = {}) {
       if (logFd !== null) {
         try {
           fs.closeSync(logFd);
-        } catch {}
+        } catch { }
       }
       if (mode === "slot") {
         if (slotPidPath) {
           try {
             await stopMihomo({ pidPath: slotPidPath });
-          } catch {}
+          } catch { }
         }
         if (slotChildPid && isAlive(slotChildPid)) {
           try {
             await stopPidGroup(slotChildPid, 1000);
-          } catch {}
+          } catch { }
         }
       }
       if (localPid) {
         try {
           process.kill(localPid, "SIGTERM");
-        } catch {}
+        } catch { }
         const deadline = Date.now() + 2000;
         while (Date.now() < deadline && isAlive(localPid)) await sleep(50);
         if (isAlive(localPid)) {
           try {
             process.kill(localPid, "SIGKILL");
-          } catch {}
+          } catch { }
         }
       }
       try {
         fs.rmSync(probeDir, { recursive: true, force: true });
-      } catch {}
+      } catch { }
     }
   }
 
@@ -789,35 +804,35 @@ export function createSystem(options = {}) {
     fs.mkdirSync(spec.dir, { recursive: true, mode: 0o700 });
     try {
       fs.rmSync(spec.pidPath, { force: true });
-    } catch {}
+    } catch { }
     const logFd = fs.openSync(spec.logPath, "a", 0o600);
     const command =
       spec.mode === "slot"
         ? [
-            ...sudoPrefix,
-            ipBin,
-            "netns",
-            "exec",
-            spec.nsName,
-            "/bin/sh",
-            "-c",
-            'echo $$ > "$1"; chmod 644 "$1"; exec "$2" -d "$3" -f "$4"',
-            "sh",
-            spec.pidPath,
-            mihomoBin,
-            spec.dir,
-            spec.configPath,
-          ]
+          ...sudoPrefix,
+          ipBin,
+          "netns",
+          "exec",
+          spec.nsName,
+          "/bin/sh",
+          "-c",
+          'echo $$ > "$1"; chmod 644 "$1"; exec "$2" -d "$3" -f "$4"',
+          "sh",
+          spec.pidPath,
+          mihomoBin,
+          spec.dir,
+          spec.configPath,
+        ]
         : [
-            "/bin/sh",
-            "-c",
-            'echo $$ > "$1"; exec "$2" -d "$3" -f "$4"',
-            "sh",
-            spec.pidPath,
-            mihomoBin,
-            spec.dir,
-            spec.configPath,
-          ];
+          "/bin/sh",
+          "-c",
+          'echo $$ > "$1"; exec "$2" -d "$3" -f "$4"',
+          "sh",
+          spec.pidPath,
+          mihomoBin,
+          spec.dir,
+          spec.configPath,
+        ];
     let child;
     try {
       const [bin, ...args] = command;
@@ -915,6 +930,7 @@ export function createSystem(options = {}) {
   return {
     ipEchoUrls: [...ipEchoUrls],
     probeTargets: [...probeTargets],
+    judgment,
     setup,
     cleanup,
     stopMihomo,

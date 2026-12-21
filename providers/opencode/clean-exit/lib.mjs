@@ -24,7 +24,7 @@ export const MAX_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 export const DEFAULT_TTLS = Object.freeze({
   clean: 6 * 60 * 60 * 1000,
-  burned: 48 * 60 * 60 * 1000,
+  burned: 60 * 60 * 1000,        // 1 hour — burned IPs reusable quickly
   unknown: 15 * 60 * 1000,
 });
 
@@ -354,8 +354,8 @@ export function parseArgs(argv, env = {}) {
   options.proxyAuth = validateProxyAuth(options.proxyAuth);
   options.out = validateOutPath(options.out);
 
-  if (options.burnedTtlMs <= options.cleanTtlMs) {
-    throw new UsageError('--burned-ttl-ms must be longer than --clean-ttl-ms');
+  if (options.burnedTtlMs >= options.cleanTtlMs) {
+    throw new UsageError('--burned-ttl-ms must be shorter than --clean-ttl-ms');
   }
 
   return options;
@@ -528,8 +528,8 @@ export function parseScanArgs(argv, env = {}) {
   options.proxyAuth = validateProxyAuth(options.proxyAuth);
   options.out = validateOutPath(options.out);
 
-  if (options.burnedTtlMs <= options.cleanTtlMs) {
-    throw new UsageError('--burned-ttl-ms must be longer than --clean-ttl-ms');
+  if (options.burnedTtlMs >= options.cleanTtlMs) {
+    throw new UsageError('--burned-ttl-ms must be shorter than --clean-ttl-ms');
   }
 
   return options;
@@ -939,13 +939,15 @@ export function summarizeScanResults(results, options = {}) {
  * Map a scan summary to the documented scan exit status. A run that stored at
  * least one verdict succeeds (0) even when some candidates were unreachable --
  * public egress nodes die often, so "some judges failed" is expected, not a
- * failed run. Exit 1 only when no verdict could be stored at all.
+ * failed run. A run with no selected candidates is vacuous success (0), and
+ * exit 1 only when candidates were selected but no verdict could be stored.
  *
- * @param {{judged?: unknown}} summary
+ * @param {{selected?: unknown, judged?: unknown}} summary
  * @returns {0|1}
  */
 export function scanExitCode(summary) {
   if (!summary || typeof summary !== 'object') throw new TypeError('summary must be an object');
+  if (!summary.selected) return 0;
   return summary.judged > 0 ? 0 : 1;
 }
 

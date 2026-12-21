@@ -38,6 +38,7 @@ import {
   summarizeScanResults,
   scanExitCode,
 } from './lib.mjs';
+import { createConnection as netCreateConnection } from 'node:net';
 
 const JUDGE = fileURLToPath(new URL('./judge.mjs', import.meta.url));
 const CONTROLLER_TIMEOUT_MS = 10_000;
@@ -46,6 +47,52 @@ const MAX_JUDGE_CAPTURE_BYTES = 256 * 1024;
 const JUDGE_MARGIN_MS = 90_000;
 const NATIVE_PROBE_TIMEOUT_MS = 5_000;
 const STATUS_SET = new Set(STATUSES);
+
+// Quick pre-filter: test if a candidate node can establish a TCP connection
+// through the mihomo proxy before running the expensive full judge pipeline.
+// Returns true if the proxy accepts a CONNECT to the target within timeoutMs.
+async function preFilterConnect(options, targetHost = 'api.ipify.org', targetPort = 443, timeoutMs = 3000) {
+  const proxy = new URL(options.proxy);
+  const host = proxy.hostname;
+  const port = Number(proxy.port) || 80;
+  const authHeader = options.proxyAuth ? { 'proxy-authorization': options.proxyAuth } : {};
+
+  return new Promise((resolvePromise) => {
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      resolvePromise(value);
+    };
+
+    const socket = netCreateConnection({ host, port, timeout: timeoutMs });
+
+    socket.once('connect', () => {
+      const connectReq = [
+        `CONNECT ${targetHost}:${targetPort} HTTP/1.1`,
+        `Host: ${targetHost}:${targetPort}`,
+        ...(Object.entries(authHeader).map(([k, v]) => `${k}: ${v}`)),
+        '',
+        '',
+      ].join('\r\n');
+      socket.write(connectReq, (err) => {
+        if (err) { finish(false); return; }
+        // Wait briefly for the proxy to respond
+        socket.setTimeout(timeoutMs);
+        const buf = [];
+        socket.on('data', (chunk) => buf.push(chunk));
+        socket.once('end', () => finish(true));
+        socket.once('close', () => finish(true));
+        socket.once('error', () => finish(false));
+        socket.once('timeout', () => finish(false));
+        setTimeout(() => { if (!settled) finish(true); }, 1500);
+      });
+    });
+
+    socket.once('error', () => finish(false));
+    socket.once('timeout', () => finish(false));
+  });
+}
 
 const HELP = `Usage: node providers/opencode/clean-exit/scan.mjs [options]
 
@@ -601,8 +648,22 @@ async function scan(options) {
     );
   }
 
+  // Pre-filter: skip candidates that can't establish a TCP connection through
+  // the proxy before running the expensive full judge pipeline.
+  // TCP CONNECT does not touch the shared mihomo pool selector (unlike
+  // judge.mjs's selectNode()), so all candidates can be tested in parallel.
+  const preFilterResults = await Promise.allSettled(
+    pairs.map((pair) => preFilterConnect(options, 'api.ipify.org', 443, 3000))
+  );
+  const preFiltered = pairs.filter(
+    (_, i) =>
+      preFilterResults[i].status === 'fulfilled' && preFilterResults[i].value === true
+  );
+  console.error(
+    `pre-filter: ${preFiltered.length}/${pairs.length} candidates reachable`
+  );
   const writePool = createPoolWriter(outPath);
-  const results = await runWorkers(pairs, options.concurrency, ({ node, model }) =>
+  const results = await runWorkers(preFiltered, options.concurrency, ({ node, model }) =>
     judgeCandidate(options, node, model, writePool),
   );
   const finishedAt = Date.now();

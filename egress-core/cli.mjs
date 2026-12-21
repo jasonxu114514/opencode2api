@@ -479,6 +479,8 @@ async function main() {
       mihomoBin: cfg.mihomo_bin ?? cfg.mihomoBin ?? parsed.mihomoBin,
       ipEchoUrls: cfg.ip_echo_urls ?? cfg.ipEchoUrls,
       probeTargets: cfg.probe_targets ?? cfg.probeTargets,
+      // MANDATE Change-3: discovery egress forced through Throne (mark 0x2023).
+      egressMode: cfg.egress_mode ?? cfg.egressMode ?? "throne",
     });
     const runManager = new SlotManager({ stateDir, system: runSystem });
 
