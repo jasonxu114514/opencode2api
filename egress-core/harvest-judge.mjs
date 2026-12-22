@@ -1,0 +1,168 @@
+#!/usr/bin/env node
+// Harvest judge — per-candidate screening through listener slots.
+//
+// For each candidate (from harvest-ingest), through its claimed listener slot:
+//   1. TCP/HTTP reachability (CONNECT to an IP-echo host).
+//   2. EXIT-IP PROBE: read the real exit IP (Cloudflare/ipify) — VPNs are
+//      tunnels so input IP != exit IP. Same-exit-IP configs collapse (Q: a
+//      duplicate exit IP adds nothing).
+//   3. QUOTA JUDGE: one real inference through the listener. Verdict:
+//        200 + text -> clean (keep listener, register in serving pool)
+//        429/quota  -> burned (release listener; record exit_ip + retry_after)
+//        transport  -> unknown (release listener; retry later)
+//
+// Builtins only. The listener manager provides claim/release + the port to dial.
+//
+// Usage (library):
+//   import { createHarvestJudge } from "./harvest-judge.mjs";
+//   const judge = createHarvestJudge({ listenerManager, model, brokerUrl });
+//   const verdict = await judge.judge({ uri, name });
+
+
+
+const DEFAULT_MODEL = "deepseek-v4.1-flash-free";
+const IP_ECHO_URL = "https://api.ipify.org";
+const NATIVE_PROBE_TIMEOUT_MS = 20_000;
+const IP_PROBE_TIMEOUT_MS = 10_000;
+const PROMPT = "Reply exactly: OK";
+
+function socksUrlFor(port) {
+  return `socks5h://127.0.0.1:${port}`;
+}
+
+// Read the real exit IP through a socks listener.
+async function probeExitIp(port, timeoutMs = IP_PROBE_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    // Node fetch does not support socks proxy natively; use an HTTP CONNECT
+    // tunnel through the socks listener via a raw socket is complex. Instead we
+    // shell out to curl with --socks5-hostname, which is reliable and present.
+    const { execFileSync } = await import("node:child_process");
+    const out = execFileSync(
+      "curl",
+      ["-s", "-m", String(Math.ceil(timeoutMs / 1000)), "-x", socksUrlFor(port), IP_ECHO_URL],
+      { encoding: "utf8", timeout: timeoutMs + 2000 }
+    );
+    const ip = String(out).trim();
+    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) return { ok: true, ip };
+    return { ok: false, error: `non-IP response: ${ip.slice(0, 60)}` };
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// One real inference through a listener slot (quota oracle). Returns verdict.
+async function quotaJudge(port, model, brokerUrl, timeoutMs = NATIVE_PROBE_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${brokerUrl.replace(/\/$/, "")}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        // The broker dials the candidate's listener via X-Native-Proxy.
+        "x-native-proxy": socksUrlFor(port),
+      },
+      body: JSON.stringify({
+        model,
+        messages: [{ role: "user", content: PROMPT }],
+        stream: false,
+      }),
+      redirect: "error",
+      signal: controller.signal,
+    });
+    const text = await res.text();
+    if (res.status === 200) {
+      try {
+        const j = JSON.parse(text);
+        const content = j?.choices?.[0]?.message?.content ?? "";
+        if (String(content).trim().length > 0) return { ok: true, verdict: "clean", status: 200 };
+        return { ok: false, verdict: "unknown", status: 200, error: "empty content" };
+      } catch {
+        return { ok: false, verdict: "unknown", status: 200, error: "unparseable body" };
+      }
+    }
+    if (res.status === 429) {
+      const retryAfter = res.headers.get("retry-after") ?? null;
+      return { ok: false, verdict: "burned", status: 429, retryAfter };
+    }
+    return { ok: false, verdict: "unknown", status: res.status, error: text.slice(0, 120) };
+  } catch (e) {
+    return { ok: false, verdict: "unknown", status: null, error: String(e?.message || e) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function createHarvestJudge(options = {}) {
+  const lm = options.listenerManager;
+  if (!lm) throw new Error("listenerManager is required");
+  const model = options.model ?? DEFAULT_MODEL;
+  const brokerUrl = options.brokerUrl ?? "http://127.0.0.1:18790";
+  const seenExitIps = options.seenExitIps ?? new Set();
+
+  if (!lm || typeof lm.claim !== "function") {
+    throw new Error("listenerManager.claim is required");
+  }
+
+  // Judge one candidate through a freshly claimed slot. Returns a verdict record.
+  async function judge({ uri, name }) {
+    let slot = null;
+    try {
+      slot = await lm.claim({ nodeName: name, nodeNames: [name], urisByName: { [name]: uri } });
+      // 1+2. exit-IP probe (also proves reachability).
+      const ip = await probeExitIp(slot.port);
+      if (!ip.ok) {
+        return { name, verdict: "unknown", stage: "exit-ip", error: ip.error, slot: slot.index };
+      }
+      // Same-exit-IP collapse: a duplicate exit IP adds nothing to the pool.
+      if (seenExitIps.has(ip.ip)) {
+        return { name, verdict: "duplicate-ip", stage: "exit-ip", exitIp: ip.ip, slot: slot.index };
+      }
+      seenExitIps.add(ip.ip);
+      // 3. quota judge.
+      const q = await quotaJudge(slot.port, model, brokerUrl);
+      return {
+        name,
+        verdict: q.verdict,
+        stage: "quota",
+        exitIp: ip.ip,
+        status: q.status,
+        retryAfter: q.retryAfter ?? null,
+        error: q.error ?? null,
+        slot: slot.index,
+      };
+    } catch (e) {
+      return { name, verdict: "unknown", stage: "claim", error: String(e?.message || e) };
+    } finally {
+      if (slot) {
+        try {
+          await lm.release(slot);
+        } catch {
+          // best effort
+        }
+      }
+    }
+  }
+
+  // Judge a batch with bounded concurrency.
+  async function judgeBatch(candidates, { concurrency = 8, onVerdict } = {}) {
+    const results = [];
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(concurrency, candidates.length) }, async () => {
+      while (cursor < candidates.length) {
+        const at = cursor++;
+        const v = await judge(candidates[at]);
+        results[at] = v;
+        if (onVerdict) onVerdict(v);
+      }
+    });
+    await Promise.all(workers);
+    return results;
+  }
+
+  return { judge, judgeBatch, probeExitIp, quotaJudge };
+}

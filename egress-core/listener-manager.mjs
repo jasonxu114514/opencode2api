@@ -23,8 +23,8 @@
 //   await lm.resize(newSlotCount);   // regenerate config + restart mihomo
 
 import fs from "node:fs";
-import path from "node:path";
-import { spawn } from "node:child_process";
+import net from "node:net";
+import { spawn, spawnSync } from "node:child_process";
 
 const DEFAULT_CONTROLLER = "http://127.0.0.1:18893";
 const DEFAULT_SECRET = "";
@@ -43,7 +43,7 @@ export function createListenerManager(options = {}) {
   const controller = (options.controller ?? DEFAULT_CONTROLLER).replace(/\/$/, "");
   const secret = options.secret ?? DEFAULT_SECRET;
   const portBase = options.portBase ?? DEFAULT_PORT_BASE;
-  const slots = options.slots ?? DEFAULT_SLOTS;
+  let slots = options.slots ?? DEFAULT_SLOTS;
   const groupPrefix = options.groupPrefix ?? DEFAULT_GROUP_PREFIX;
   const providerName = options.providerName ?? DEFAULT_PROVIDER_NAME;
   const providerPath = options.providerPath ?? null;
@@ -153,7 +153,20 @@ export function createListenerManager(options = {}) {
     return slot;
   }
 
+  // Ensure a URI carries the #nodeName fragment so the provider refresh loads
+  // it under the expected name. Returns the (possibly rewritten) URI.
+  function uriWithFragment(uri, nodeName) {
+    if (typeof uri !== "string" || !nodeName) return uri;
+    const hashIdx = uri.indexOf("#");
+    const base = (hashIdx === -1 ? uri : uri.slice(0, hashIdx)).trim();
+    const existingFrag = hashIdx === -1 ? "" : uri.slice(hashIdx + 1).trim();
+    if (existingFrag === nodeName) return uri;
+    return `${base}#${nodeName}`;
+  }
+
   // Claim a free slot and bind it to a candidate node. Returns the slot.
+  // `uri` (single candidate) is converted into the { [nodeName]: uri } map that
+  // ensureNodesInProvider needs; `nodeNames`/`urisByName` override for batches.
   async function claim({ uri, nodeName, nodeNames, urisByName }) {
     // Reuse a slot already bound to this node, if any.
     if (nodeName && nodeToSlot.has(nodeName)) {
@@ -169,9 +182,14 @@ export function createListenerManager(options = {}) {
       }
     }
     if (!slot) throw new Error(`no free slot (pool size ${slots}); resize or release slots`);
+    // Build the name->uri map. A single `uri` + `nodeName` is the common case.
+    const map = { ...(urisByName ?? {}) };
     const names = nodeNames ?? (nodeName ? [nodeName] : []);
+    if (uri && nodeName && !map[nodeName]) {
+      map[nodeName] = uriWithFragment(uri, nodeName);
+    }
     if (names.length > 0) {
-      await ensureNodesInProvider(names, urisByName);
+      await ensureNodesInProvider(names, map);
     }
     if (nodeName) {
       await bindSlotNode(slot.index, nodeName);
@@ -250,35 +268,116 @@ export function createListenerManager(options = {}) {
 
   // Resize the pool: regenerate config + restart mihomo. This is the ONLY
   // operation that restarts mihomo (drops in-flight connections). Batch resizes.
+  // Handles grow AND shrink: slotState is rebuilt for the new count, stale slots
+  // are dropped, and `slots` (mutable) is updated so claim()/status() bounds follow.
   async function resize(newSlotCount, opts = {}) {
     if (!configPath || !mihomoDir) {
       throw new Error("resize requires configPath and mihomoDir (to rewrite config + restart)");
     }
+    if (!Number.isInteger(newSlotCount) || newSlotCount < 1) {
+      throw new Error(`resize: slot count must be a positive integer, got ${newSlotCount}`);
+    }
     const cfg = renderSlotPoolConfig({ ...opts, slots: newSlotCount });
     fs.writeFileSync(configPath, cfg);
-    // restart mihomo
     await restartMihomo();
-    initSlots();
-    // re-init for the new count
-    for (let i = slots; i < newSlotCount; i++) {
+    // Rebuild slot state for the new count (grow or shrink).
+    slots = newSlotCount;
+    slotState.clear();
+    nodeToSlot.clear();
+    for (let i = 0; i < slots; i++) {
       slotState.set(i, { index: i, group: groupName(i), port: slotPort(i), node: null, status: "free" });
     }
-    options.slots = newSlotCount;
     return status();
   }
 
+  // Wait until a TCP port is free (not bound), so a relaunch does not hit
+  // "address already in use" from a lingering listener after pkill.
+  function waitForPortFree(port, timeoutMs = 15_000) {
+    return new Promise((resolve) => {
+      const deadline = Date.now() + timeoutMs;
+      const check = () => {
+        const sock = net.connect(port, "127.0.0.1");
+        const done = (free) => {
+          sock.destroy();
+          if (free) return resolve(true);
+          if (Date.now() > deadline) return resolve(false);
+          setTimeout(check, 250);
+        };
+        sock.once("connect", () => done(false)); // still bound -> not free
+        sock.once("error", () => done(true)); // refused -> free
+      };
+      check();
+    });
+  }
+
+  // Find PIDs of mihomo processes for this dir (via /proc cmdline scan, which is
+  // more reliable than pkill -f pattern matching).
+  function findMihomoPids() {
+    const pids = [];
+    let entries;
+    try {
+      entries = fs.readdirSync("/proc");
+    } catch {
+      return pids;
+    }
+    const needle = `mihomo -d ${mihomoDir}`;
+    for (const name of entries) {
+      if (!/^\d+$/.test(name)) continue;
+      let cmd = "";
+      try {
+        cmd = fs.readFileSync(`/proc/${name}/cmdline`, "utf8").replace(/\0/g, " ");
+      } catch {
+        continue;
+      }
+      if (cmd.includes(needle)) pids.push(Number(name));
+    }
+    return pids;
+  }
+
+  // Kill mihomo for this dir by explicit PID (pkill -f is unreliable here: the
+  // sudo wrapper + forked child make pattern matching miss the listener holder).
+  function killMihomo() {
+    const useSudo = typeof process.getuid === "function" && process.getuid() !== 0;
+    const pids = findMihomoPids();
+    for (const pid of pids) {
+      try {
+        if (useSudo) {
+          spawnSync("sudo", ["-n", "kill", "-9", String(pid)], { stdio: "ignore" });
+        } else {
+          process.kill(pid, "SIGKILL");
+        }
+      } catch {
+        // already gone
+      }
+    }
+    return pids.length;
+  }
+
+  // Restart mihomo. Requires root for routing-mark (CAP_NET_ADMIN): we spawn via
+  // `sudo -n` when not already root, so the unprivileged caller can still apply
+  // routing-mark 8227. After killing we wait for the listener ports to be
+  // released before relaunching, otherwise the new instance hits "bind: address
+  // already in use" and the slot pool is broken.
   function restartMihomo() {
+    const useSudo = typeof process.getuid === "function" && process.getuid() !== 0;
     return new Promise((resolve, reject) => {
-      // kill existing mihomo for this dir
-      const kill = spawn("pkill", ["-9", "-f", `mihomo -d ${mihomoDir}`]);
-      kill.on("close", async () => {
-        await new Promise((r) => setTimeout(r, 1000));
-        const proc = spawn(mihomoBin, ["-d", mihomoDir, "-f", configPath], {
+      killMihomo();
+      // Wait for all listener ports AND the controller port to free before
+      // relaunching. Missing the controller port means the new instance cannot
+      // bind it, /version never responds, and restart hangs.
+      const controllerPort = Number(new URL(controller).port) || 9090;
+      const portChecks = [];
+      for (let i = 0; i < slots; i++) portChecks.push(waitForPortFree(slotPort(i)));
+      portChecks.push(waitForPortFree(controllerPort));
+      Promise.all(portChecks).then(async () => {
+        const runArgs = useSudo
+          ? ["-n", mihomoBin, "-d", mihomoDir, "-f", configPath]
+          : ["-d", mihomoDir, "-f", configPath];
+        const proc = spawn(useSudo ? "sudo" : mihomoBin, runArgs, {
           stdio: "ignore",
           detached: true,
         });
         proc.unref();
-        // poll /version until ready
         const deadline = Date.now() + READY_TIMEOUT_MS;
         const poll = async () => {
           try {
