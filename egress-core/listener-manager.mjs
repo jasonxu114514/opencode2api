@@ -113,66 +113,88 @@ export function createListenerManager(options = {}) {
         await new Promise((r) => setTimeout(r, 200));
       }
     }
+    // Populate the loaded-node cache once so binds skip the per-bind poll.
+    await ensureLoadedCache();
     return { version: JSON.parse(v.text || "{}").meta ? "mihomo" : "unknown", slots };
   }
 
-  // In-memory cache of node names known to be in the provider file. The
-  // harvester pre-writes all run candidates into the provider, so after the
-  // initial load most binds are for already-known nodes and can skip the
-  // expensive ?include=all poll (272KB / ~45ms each). invalidated on refresh.
-  const knownProviderNodes = new Set();
-  let providerCacheLoaded = false;
+  // In-memory cache of node names mihomo has ACTUALLY LOADED from the provider.
+  // This is authoritative for skipping the expensive ?include=all bind poll.
+  // IMPORTANT: it must reflect mihomo's loaded set, NOT the provider file
+  // contents — mihomo silently drops URIs it cannot parse (e.g. ~30% of a
+  // free-proxy pool), so a node can be in the file but never loadable. Seeding
+  // the cache from the file would make binds "succeed" the presence check and
+  // then fail with "proxy not exist". Populated only from ?include=all responses.
+  const loadedProviderNodes = new Set();
+  let loadedCacheValid = false;
 
-  function loadKnownProviderNodes() {
-    if (providerCacheLoaded || !providerPath) return;
+  // Fetch mihomo's loaded node set once and cache it. Called lazily before the
+  // first bind so the common case (node already loaded) skips the per-bind poll.
+  async function ensureLoadedCache() {
+    if (loadedCacheValid) return;
+    const r = await ctrl("GET", `/proxies/${groupName(0)}?include=all`);
+    if (r.ok) {
+      try {
+        const data = JSON.parse(r.text);
+        const all = data.allCandidates ?? data.all ?? [];
+        if (Array.isArray(all) && all.length > 0) {
+          loadedProviderNodes.clear();
+          for (const n of all) loadedProviderNodes.add(n);
+          loadedCacheValid = true;
+        }
+      } catch { /* leave cache invalid; fall back to per-bind poll */ }
+    }
+  }
+
+  // Ensure a candidate node is present in the proxy provider, refreshing live.
+  // `uris` is an array of provider URIs to append if the node is missing.
+  // The harvester pre-writes all run candidates into the provider file before
+  // mihomo starts, so in the common case nothing is appended here and no reload
+  // is triggered (reloading on every claim causes churn -> "proxy not exist").
+  async function ensureNodesInProvider(nodeNames, urisByName = {}) {
+    if (!providerPath) {
+      // No provider file configured; assume nodes already loaded. Just refresh.
+      await ctrl("PUT", `/providers/proxies/${providerName}`);
+      return { refreshed: true, added: 0 };
+    }
     let text = "";
     try {
       text = fs.readFileSync(providerPath, "utf8");
     } catch {
       text = "";
     }
-    knownProviderNodes.clear();
-    for (const l of text.split(/\r?\n/)) {
-      const line = l.trim();
-      if (!line || line.startsWith("#")) continue;
-      const m = line.match(/#([^#/]+)$/);
-      if (m) knownProviderNodes.add(m[1].trim());
-    }
-    providerCacheLoaded = true;
-  }
-
-  // Ensure a candidate node is present in the proxy provider, refreshing live.
-  // `uris` is an array of provider URIs to append if the node is missing.
-  async function ensureNodesInProvider(nodeNames, urisByName = {}) {
-    loadKnownProviderNodes();
-    if (!providerPath) {
-      // No provider file configured; assume nodes already loaded. Just refresh.
-      await ctrl("PUT", `/providers/proxies/${providerName}`);
-      return { refreshed: true, added: 0 };
-    }
+    const existing = new Set(
+      text
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l && !l.startsWith("#"))
+        .map((l) => {
+          const m = l.match(/#([^#/]+)$/);
+          return m ? m[1].trim() : null;
+        })
+        .filter(Boolean)
+    );
     const toAdd = [];
     for (const name of nodeNames) {
-      if (!knownProviderNodes.has(name) && urisByName[name]) toAdd.push(urisByName[name]);
+      if (!existing.has(name) && urisByName[name]) toAdd.push(urisByName[name]);
     }
     if (toAdd.length > 0) {
       fs.appendFileSync(providerPath, toAdd.join("\n") + "\n");
-      for (const name of nodeNames) knownProviderNodes.add(name);
       const r = await ctrl("PUT", `/providers/proxies/${providerName}`);
       if (!r.ok) throw new Error(`provider refresh failed: HTTP ${r.status} ${r.text}`);
+      // A reload happened; the loaded-node cache is stale.
+      loadedCacheValid = false;
     }
-    // No append -> no reload needed. Refreshing on every claim (even when the
-    // node is already loaded) causes reload churn that makes concurrent binds
-    // fail with "proxy not exist".
     return { refreshed: toAdd.length > 0, added: toAdd.length };
   }
 
-  // Wait until a node is actually present in the loaded provider (mihomo loads
-  // a provider refresh asynchronously; binding before it finishes returns
-  // "proxy not exist"). If the node is already in the in-memory cache (the
-  // common case — the harvester pre-writes candidates), skip the expensive
-  // ?include=all poll entirely.
+  // Wait until a node is actually present in the provider mihomo LOADED. If the
+  // node is in the cached loaded set, skip the expensive ?include=all poll.
+  // The cache reflects mihomo's real loaded set (not the file), so a node mihomo
+  // could not parse is correctly treated as absent and the poll/timeout handles
+  // it instead of a false-positive bind that fails with "proxy not exist".
   async function waitForNodeInProvider(group, nodeName, timeoutMs = 4000) {
-    if (knownProviderNodes.has(nodeName)) return true;
+    if (loadedCacheValid && loadedProviderNodes.has(nodeName)) return true;
     const deadline = Date.now() + timeoutMs;
     for (; ;) {
       const r = await ctrl("GET", `/proxies/${group}?include=all`);
@@ -181,7 +203,8 @@ export function createListenerManager(options = {}) {
           const data = JSON.parse(r.text);
           const all = data.allCandidates ?? data.all ?? [];
           if (Array.isArray(all)) {
-            for (const n of all) knownProviderNodes.add(n);
+            for (const n of all) loadedProviderNodes.add(n);
+            loadedCacheValid = true;
             if (all.includes(nodeName)) return true;
           }
         } catch { /* fall through to retry */ }
