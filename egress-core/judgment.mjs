@@ -26,6 +26,15 @@
 import { createCandidateManager } from "./candidate-mihomo.mjs";
 import { planPool, ROLES, DEFAULTS } from "./pool-scaler.mjs";
 
+let lastOrchestrator = null;
+
+// Status of the most recently created orchestrator (null if none was created in
+// this process). Used by monitors/debuggers to read judgment pool counts.
+export function getJudgmentStatus() {
+  if (!lastOrchestrator) return null;
+  return lastOrchestrator.status();
+}
+
 export function createJudgmentOrchestrator(options = {}) {
   const manager =
     options.candidateManager ??
@@ -209,9 +218,26 @@ export function createJudgmentOrchestrator(options = {}) {
     return results;
   }
 
+  // Per-pool member detail (idx/exitIp/protocol only). Never includes the
+  // candidate secret, uri, spec, or throne probe data — safe to persist and
+  // read by external monitors.
+  function poolDetail() {
+    return Object.fromEntries(
+      ROLES.map((role) => [
+        role,
+        pools[role].map((rec) => ({
+          idx: rec.idx,
+          exitIp: rec.exitIp ?? null,
+          protocol: rec.protocol ?? null,
+        })),
+      ])
+    );
+  }
+
   function status() {
     return {
       pools: Object.fromEntries(ROLES.map((r) => [r, pools[r].length])),
+      poolDetail: poolDetail(),
       total: ROLES.reduce((n, r) => n + pools[r].length, 0),
       warmTotal: manager.warmSize(),
       nextIdx,
@@ -227,7 +253,7 @@ export function createJudgmentOrchestrator(options = {}) {
     idleCycles = 0;
   }
 
-  return {
+  const instance = {
     reconcile,
     judgeCandidate,
     judgeBatch,
@@ -243,6 +269,8 @@ export function createJudgmentOrchestrator(options = {}) {
     _pools: pools,
     _manager: manager,
   };
+  lastOrchestrator = instance;
+  return instance;
 }
 
 export { ROLES, DEFAULTS };

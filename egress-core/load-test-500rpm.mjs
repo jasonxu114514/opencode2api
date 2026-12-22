@@ -74,19 +74,33 @@ const metricsSamples = [];
 
 function startMetricsSampling() {
   metricsSamples.length = 0;
-  const mpstat = spawn("mpstat", ["1", String(TOTAL_MINUTES * 60 + 10)], {
+  // mpstat lives in /usr/sbin, which is not on the non-root user's PATH.
+  // Resolve it explicitly so CPU sampling works regardless of invocation PATH.
+  const mpstatPath =
+    process.env.MPSTAT_BIN ||
+    ["/usr/sbin/mpstat", "/usr/bin/mpstat", "/sbin/mpstat"].find((p) => fs.existsSync(p)) ||
+    "mpstat";
+  const mpstat = spawn(mpstatPath, ["1", String(TOTAL_MINUTES * 60 + 10)], {
     stdio: ["ignore", "pipe", "pipe"],
   });
+  let buffer = "";
   mpstat.stdout.on("data", (d) => {
-    const text = d.toString();
-    const lines = text.split(/\r?\n/);
+    buffer += d.toString();
+    // Parse only complete newline-terminated lines; a chunk split mid-line
+    // (especially at SIGTERM) would otherwise yield a partial column set whose
+    // last field is %guest/%gnice (0.00), misread as %idle -> cpuUsed=100.
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() ?? "";
     for (const line of lines) {
-      const m = line.match(/all\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)/);
-      if (m) {
-        const idle = parseFloat(m[11]);
-        if (!Number.isNaN(idle)) {
-          metricsSamples.push({ ts: Date.now(), cpuIdle: idle, cpuUsed: 100 - idle });
-        }
+      const m = line.match(/all\s+([\d.]+(?:\s+[\d.]+){1,})/);
+      if (!m) continue;
+      const cols = m[1].trim().split(/\s+/).map(Number);
+      // mpstat "all" rows have 10 columns; require the full set before
+      // treating the last as %idle.
+      if (cols.length < 10) continue;
+      const idle = cols[cols.length - 1];
+      if (!Number.isNaN(idle)) {
+        metricsSamples.push({ ts: Date.now(), cpuIdle: idle, cpuUsed: 100 - idle });
       }
     }
   });

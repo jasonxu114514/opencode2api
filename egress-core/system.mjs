@@ -13,7 +13,7 @@ import {
 import { createJudgmentOrchestrator } from "./judgment.mjs";
 
 const DEFAULT_JUDGMENT_POOL_OPTIONS = Object.freeze({
-  floor: 1,
+  floor: 3,
   cap: 50,
   totalCap: 150,
   mihomoRamMb: 60,

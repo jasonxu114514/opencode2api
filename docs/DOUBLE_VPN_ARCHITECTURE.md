@@ -62,17 +62,16 @@ node egress-core/pool-scaler.mjs --demand '{"liveness":0,"quota":0,"router":0}' 
 
 ---
 
-## Component 4: Broker `main.go` ✅ FIXED
+## Component 4: Broker `main.go` ⚠️ NOT APPLIED
 
-**Path:** `tools/native-free/main.go`
+**Path:** `providers/opencode/native-free/main.go`
 
-**Changes:**
+**Status:** The `--router-proxy` flag documented here as "✅ Fixed" is **NOT in the current main.go** (grep for `router-proxy`/`routerProxy` → 0 matches). Marked as not done in PLAN.md.
+
+**Changes claimed (never applied):**
 - Added `routerProxy` field to `config` struct
 - Added `--router-proxy` flag (env: `NATIVE_FREE_ROUTER_PROXY`)
 - `chatCompletions()`: when no per-request `X-Native-Proxy` header, falls back to `routerProxy`
-- `runSQLiteCredential()`: falls back to `/usr/sbin/sqlite3` when `sqlite3` not in PATH
-- All upstream traffic: broker → router mihomo → throne-tun → internet (zero host ISP IP egress)
-- Compiles successfully: `go build ./tools/native-free/`
 
 ---
 
@@ -106,7 +105,7 @@ node egress-core/pool-scaler.mjs --demand '{"liveness":0,"quota":0,"router":0}' 
 | `pool-scaler.mjs` | ✅ Fixed | floor=3, daemon entry point, return statement fixed |
 | `candidate-mihomo.mjs` | ✅ Fixed | throne egress verification, warm pool |
 | `judgment.mjs` | ✅ Fixed | wires pool-scaler + warm pools + router role |
-| `main.go` | ✅ Fixed | `--router-proxy` flag, sqlite3 path fallback, compiles |
+| `main.go` | ❌ NOT APPLIED | `--router-proxy` flag never landed (grep confirms 0 matches) |
 | `refill-loop.mjs` | ✅ Created | continuous refill |
 | `lib.mjs` | ✅ Fixed | burned TTL 48h→1h, constraint reversed |
 | `pool.go` | ✅ Fixed | BurnUntil→Cooldown 1h |

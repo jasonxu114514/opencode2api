@@ -120,6 +120,7 @@ export function createCandidateManager(options = {}) {
 
   function buildCandidateSpec(idx, options = {}) {
     if (!Number.isInteger(idx) || idx < 0) throw new RangeError("candidate idx must be a non-negative integer");
+    if (idx >= 254) throw new RangeError("candidate idx must be < 254 (subnet scheme bound)");
     const octet = ((subnetOctetBase + idx) % 254) + 1;
     const suffix = String(idx).padStart(3, "0");
     const basePort = 21000 + idx * 2;

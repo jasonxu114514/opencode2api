@@ -526,6 +526,7 @@ async function main() {
     const configCachePath = path.join(stateDir, "config-cache.json");
     const liveCachePath = path.join(stateDir, "live-cache.json");
     const statusPath = path.join(stateDir, "pipeline-status.json");
+    const judgmentStatusPath = path.join(stateDir, "judgment-status.json");
     const exitListPath = cfg.exit_list || cfg.exitList || runManager.exitListDefaultPath();
     const configCache = ConfigCache.load(configCachePath, { ttlMs: configTtlMs });
     const liveCache = LiveCache.load(liveCachePath, { ttlMs: liveTtlMs });
@@ -550,6 +551,14 @@ async function main() {
         configCache.save(configCachePath);
         liveCache.save(liveCachePath);
         runManager.writePrivateFile(statusPath, `${JSON.stringify(snap, null, 2)}\n`);
+        try {
+          if (runSystem?.judgment?.status) {
+            runManager.writePrivateFile(
+              judgmentStatusPath,
+              `${JSON.stringify({ t: new Date().toISOString(), ...runSystem.judgment.status() }, null, 2)}\n`
+            );
+          }
+        } catch { }
       } catch { }
       console.log(
         JSON.stringify({
