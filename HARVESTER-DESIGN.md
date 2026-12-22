@@ -37,6 +37,19 @@ IPs is a supplement, never the primary source.
 | Q7 | Concurrent judge cap | **64** per-judge mihomos (RAM/headroom check required) |
 | Q8 | Feed sources | **Both** — existing egress-provider.yaml (15,761) now + GitHub feed ingestion next |
 | Q9 | Session distinctness | **Strict** — every concurrent session gets a unique node (≥500 distinct clean ready) |
+| Q10 | Auto-scale | **Watermark-driven** — harvest/judge concurrency scales to ~0 at idle, ramps fast on demand, hysteresis around the pool watermark (see §3.9) |
+| Q11 | Throne VPN + RAM model | **One Throne VPN (host throne-tun), constant-RAM listener model** — single host-netns mihomo with N listener ports (each a distinct node/exit-IP), NOT N×M per-candidate netns mihomos. User: "constant MB ram usage seams way cleaner that N*M" and "we must use one throne VPN." |
+
+> **Q11 supersedes Q1/Q7's per-candidate-netns judge.** The harvest judge also
+> uses the listener model (one host-netns mihomo, routing-mark 8227, listener per
+> candidate) instead of per-candidate netns mihomos. Rationale: (a) constant RAM
+> (~350MB for thousands of listeners) vs N×60MB growing; (b) only ONE stable
+> Throne VPN exists (host throne-tun) and the whole system must egress through
+> it; (c) the netns path's `verifyThroneEgress` is broken (checks a host-only
+> iface from inside the netns) and its egress was actually fine — the listener
+> model's Throne egress is already proven (broker uses it). Listeners do NOT
+> fight over a port: each listener owns a distinct port (proof: vpntest/deploy
+> runs 2,702 listeners on ports 52000–52999 in one 351MB mihomo).
 
 ---
 
@@ -106,17 +119,18 @@ the single source of truth for config identity, exit-IP memory, and verdicts.
   exit-IP stage (3.4) collapses same-exit-IP configs later.
 
 ### 3.3 TCP SCREEN (per-candidate — fixes the global-pre-filter bug)
-- Each candidate is judged through its **own per-candidate mihomo** (Q1, locked:
-  per-judge mihomo — NO lightweight-proxy alternative). TCP CONNECT to
-  `api.ipify.org:443` **through that candidate's own mihomo endpoint**, in
-  parallel across candidates.
+- Each candidate is judged through its **own listener** on the shared host-netns
+  serving mihomo (Q11: listener model, NOT per-candidate netns). The judge dials
+  `127.0.0.1:<candidate-listener-port>`; TCP CONNECT to `api.ipify.org:443`
+  through that listener, in parallel across candidates.
 - Culls unreachable candidates before any quota spend.
-- **Requires:** per-candidate mihomo provisioning (3.6) and a per-candidate
-  pre-filter that dials that candidate's mihomo (replaces today's global
-  `preFilterConnect`, which probes the single shared exit and cannot cull).
-- NOTE: this TCP screen + exit-IP probe + quota judge all run through the SAME
-  per-candidate mihomo instance (3.5), which is torn down after the verdict. This
-  is the HARVEST path only — it is NOT the serving path (see 3.7a).
+- **Requires:** per-candidate listener provisioning (3.6) and a per-candidate
+  pre-filter that dials that listener (replaces today's global `preFilterConnect`,
+  which probes the single shared exit and cannot cull).
+- NOTE: TCP screen + exit-IP probe + quota judge all run through the SAME
+  candidate listener (3.5). When the candidate is judged clean, its listener is
+  KEPT (it becomes a serving listener); when burned/unknown, the listener is
+  released. This is the HARVEST path — it converges into the serving pool (3.7a).
 
 ### 3.4 EXIT-IP PROBE (measure real exit IP, before quota)
 - Through the candidate's endpoint, request a Cloudflare/ipify-style echo to read
@@ -125,32 +139,38 @@ the single source of truth for config identity, exit-IP memory, and verdicts.
 - **Same-exit-IP collapse:** if `exit_ip` already present (any class), the config
   adds nothing → drop it (do not spend quota on a duplicate exit IP).
 
-### 3.5 QUOTA JUDGE — HARVEST PATH (per-judge mihomo — Q1)
-- **One mihomo per candidate, reused across harvest stages:** provision the
-  candidate's mihomo ONCE (netns + veth + Throne mark via `candidate-mihomo.mjs`)
-  and reuse the SAME instance for TCP screen (3.3) → exit-IP probe (3.4) → quota
-  judge, then **tear it down**. We do NOT spin three separate mihomos.
-- Send ONE real inference through that instance. Verdict:
-  - `200 + text` → **clean** (record exit_ip + node; the node is registered into
-    the SERVING mihomo's listener table — see 3.7a — NOT kept as a live mihomo).
-  - `429/quota` → **burned** (record `exit_ip` + `retry_after`; do-not-reuse until
-    TTL; harvester moves to a FRESH candidate immediately — never blocks).
-  - transport fail → **unknown** (15min TTL, retry later).
-- Because each judge has its own mihomo, there is **no global selector and no
-  race**; concurrency scales with available CPU/RAM. Q7 caps concurrent judges at
-  **64** (RAM benchmark: `egress-core/bench-candidate-ram.mjs`).
-- **CRITICAL:** the harvest mihomo is torn down after the verdict. It is NEVER
-  the serving endpoint. Serving uses the listener model (3.7a). A clean node's
-  identity for serving is its `(uri, exit_ip)` registered as a listener/proxy in
-  a long-lived serving mihomo — not a live per-node process.
+### 3.5 QUOTA JUDGE — HARVEST PATH (listener model — Q11)
+- **One shared host-netns mihomo, one listener per candidate:** the candidate is
+  registered as a proxy + listener port on the single serving mihomo (Q11), and
+  the judge dials `127.0.0.1:<port>`. NO per-candidate netns mihomo (that path's
+  `verifyThroneEgress` is broken and it costs N×60MB; the listener model is
+  ~constant RAM and its Throne egress is already proven via the broker).
+- Reuse the SAME listener for TCP screen (3.3) → exit-IP probe (3.4) → quota
+  judge. Send ONE real inference through it. Verdict:
+  - `200 + text` → **clean** (KEEP the listener; register node into the serving
+    pool with its `exit_ip` + `listener_port`).
+  - `429/quota` → **burned** (RELEASE the listener; record `exit_ip` +
+    `retry_after`; do-not-reuse until TTL; harvester moves to a FRESH candidate
+    immediately — never blocks).
+  - transport fail → **unknown** (RELEASE the listener; 15min TTL, retry later).
+- Because each candidate has its OWN listener (not a shared global selector),
+  there is **no selector race**; concurrency scales with the auto-scale controller
+  (3.9), capped by `MAX_WORKERS` (start 64, cheap to raise under listener model).
+- **Convergence:** a clean candidate's listener IS its serving endpoint — harvest
+  and serving share the same mihomo + listener table. No separate tear-down.
 
-### 3.6 Per-candidate harvest mihomo provisioning (Q1 enabler, harvest only)
-- Reuse `candidate-mihomo.mjs` to spin a per-candidate mihomo with its own
-  `mixedPort` reachable by the judge. Torn down after verdict.
+### 3.6 Per-candidate listener provisioning (Q11 enabler)
+- Register each candidate as a **proxy + listener** on the single shared
+  host-netns serving mihomo (via its controller / config reload), giving it a
+  distinct `listener_port`. The judge dials `127.0.0.1:<listener_port>`.
 - **Fix required:** stop stripping `proxy` in `lib.mjs canonicalEntry` so the
-  DB/pool can carry each candidate's `uri` + measured `exit_ip` (for serving
-  registration), even though the harvest mihomo itself is transient.
-- Isolation: each judge mihomo egresses Throne-forced in its own namespace.
+  DB/pool can carry each candidate's `uri` + measured `exit_ip` + `listener_port`
+  (for serving registration).
+- Throne egress: the shared mihomo sets `routing-mark: 8227` (0x2023) so all
+  listener egress is Throne-forced via host `ip rule 9001 → table 2022 →
+  throne-tun` (the single Throne VPN, Q11). No per-candidate netns needed.
+- `candidate-mihomo.mjs` (per-candidate netns) is **retired** for both harvest
+  and serving; its `verifyThroneEgress` bug is moot under the listener model.
 
 ### 3.7a SERVING PATH — mihomo `listeners` model (NEW, replaces per-node netns)
 **Problem solved:** the broker dials `lease.node.Proxy` per request
@@ -213,6 +233,54 @@ Q7 (64 concurrent mihomos) applies ONLY to the harvest/judge path.
 - Recycled (TTL-returned) IPs are a supplement; primary source is fresh harvest.
 - Watermark control: when `clean < 1000`, ramp harvester to max parallelism until
   `clean >= 3000`, then throttle to steady-state production rate.
+
+### 3.9 Auto-scale controller (Q10 — watermark-driven, idle scale-to-zero)
+User requirement: "auto scales so it doesnt waste resources at idle and it
+doesnt be slow [when] it [has] work." The controller drives **concurrency**
+(worker + listener count), not just pool size.
+
+**Inputs (sampled every tick, e.g. 5s — reuse `egress-core/monitor.mjs` data):**
+- `clean` = ready clean nodes in pool
+- `burn_rate` = recent exits consumed/hour (from broker verdicts)
+- `inflight` = judges currently running
+
+**Watermarks (Q4):** `LOW = 1000`, `HIGH = 3000`.
+
+**Concurrency control law:**
+```
+deficit = LOW - clean                      # how far below the floor
+if clean >= HIGH:
+    target_workers = steady_state           # just enough to replace burn (burn_rate/headroom)
+elif clean >= LOW:
+    target_workers = steady_state + ramp    # topping up toward HIGH
+else:  # clean < LOW
+    target_workers = min(MAX_WORKERS, steady_state + deficit * K)   # burst hard
+if clean == 0 and no demand:
+    target_workers = 0                      # IDLE: scale to zero, no RAM/CPU spent
+```
+- `MAX_WORKERS` = listener/judge concurrency cap (start 64; listener model makes
+  this cheap — raise as needed since RAM is ~constant).
+- `K` = burst aggressiveness (how fast to climb when below the floor).
+- `steady_state` = `burn_rate / headroom_factor` workers (keeps production ≥ burn).
+
+**Hysteresis (avoid oscillation):**
+- Scale-UP triggers when `clean < LOW` (or projected `clean - burn_rate×lag < LOW`).
+- Scale-DOWN triggers only when `clean > HIGH` sustained for N ticks.
+- Never flap between LOW/HIGH: once ramping to HIGH, stay ramped until HIGH reached.
+
+**Idle behavior:** when the broker serves no traffic AND `clean >= HIGH`,
+`target_workers → steady_state` (or 0 if pool is full and stable). Listeners for
+idle nodes are released; RAM returns to baseline. No fixed concurrency is ever
+held at idle.
+
+**Burst behavior:** on a traffic spike (burn_rate jumps), the controller ramps
+workers up within one tick (5s) toward `burn_rate × headroom`, so the pool never
+drains before harvest catches up. This is the "not slow when it works" guarantee.
+
+**Listener-model fit:** because serving+judging share ONE host-netns mihomo with
+per-node listeners (Q11), "scaling workers" = adding/removing listeners + judge
+tasks against that one process. RAM stays ~constant (hundreds of MB) whether 10
+or 1000 listeners are active — the auto-scale is about *work*, not memory churn.
 
 ---
 
