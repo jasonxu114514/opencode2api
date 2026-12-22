@@ -116,37 +116,47 @@ export function createListenerManager(options = {}) {
     return { version: JSON.parse(v.text || "{}").meta ? "mihomo" : "unknown", slots };
   }
 
-  // Ensure a candidate node is present in the proxy provider, refreshing live.
-  // `uris` is an array of provider URIs to append if the node is missing.
-  async function ensureNodesInProvider(nodeNames, urisByName = {}) {
-    if (!providerPath) {
-      // No provider file configured; assume nodes already loaded. Just refresh.
-      await ctrl("PUT", `/providers/proxies/${providerName}`);
-      return { refreshed: true, added: 0 };
-    }
+  // In-memory cache of node names known to be in the provider file. The
+  // harvester pre-writes all run candidates into the provider, so after the
+  // initial load most binds are for already-known nodes and can skip the
+  // expensive ?include=all poll (272KB / ~45ms each). invalidated on refresh.
+  const knownProviderNodes = new Set();
+  let providerCacheLoaded = false;
+
+  function loadKnownProviderNodes() {
+    if (providerCacheLoaded || !providerPath) return;
     let text = "";
     try {
       text = fs.readFileSync(providerPath, "utf8");
     } catch {
       text = "";
     }
-    const existing = new Set(
-      text
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .filter((l) => l && !l.startsWith("#"))
-        .map((l) => {
-          const m = l.match(/#([^#/]+)$/);
-          return m ? m[1].trim() : null;
-        })
-        .filter(Boolean)
-    );
+    knownProviderNodes.clear();
+    for (const l of text.split(/\r?\n/)) {
+      const line = l.trim();
+      if (!line || line.startsWith("#")) continue;
+      const m = line.match(/#([^#/]+)$/);
+      if (m) knownProviderNodes.add(m[1].trim());
+    }
+    providerCacheLoaded = true;
+  }
+
+  // Ensure a candidate node is present in the proxy provider, refreshing live.
+  // `uris` is an array of provider URIs to append if the node is missing.
+  async function ensureNodesInProvider(nodeNames, urisByName = {}) {
+    loadKnownProviderNodes();
+    if (!providerPath) {
+      // No provider file configured; assume nodes already loaded. Just refresh.
+      await ctrl("PUT", `/providers/proxies/${providerName}`);
+      return { refreshed: true, added: 0 };
+    }
     const toAdd = [];
     for (const name of nodeNames) {
-      if (!existing.has(name) && urisByName[name]) toAdd.push(urisByName[name]);
+      if (!knownProviderNodes.has(name) && urisByName[name]) toAdd.push(urisByName[name]);
     }
     if (toAdd.length > 0) {
       fs.appendFileSync(providerPath, toAdd.join("\n") + "\n");
+      for (const name of nodeNames) knownProviderNodes.add(name);
       const r = await ctrl("PUT", `/providers/proxies/${providerName}`);
       if (!r.ok) throw new Error(`provider refresh failed: HTTP ${r.status} ${r.text}`);
     }
@@ -158,9 +168,11 @@ export function createListenerManager(options = {}) {
 
   // Wait until a node is actually present in the loaded provider (mihomo loads
   // a provider refresh asynchronously; binding before it finishes returns
-  // "proxy not exist"). Polls /proxies/{group} allCandidates until the node
-  // appears or the deadline passes.
+  // "proxy not exist"). If the node is already in the in-memory cache (the
+  // common case — the harvester pre-writes candidates), skip the expensive
+  // ?include=all poll entirely.
   async function waitForNodeInProvider(group, nodeName, timeoutMs = 4000) {
+    if (knownProviderNodes.has(nodeName)) return true;
     const deadline = Date.now() + timeoutMs;
     for (; ;) {
       const r = await ctrl("GET", `/proxies/${group}?include=all`);
@@ -168,7 +180,10 @@ export function createListenerManager(options = {}) {
         try {
           const data = JSON.parse(r.text);
           const all = data.allCandidates ?? data.all ?? [];
-          if (Array.isArray(all) && all.includes(nodeName)) return true;
+          if (Array.isArray(all)) {
+            for (const n of all) knownProviderNodes.add(n);
+            if (all.includes(nodeName)) return true;
+          }
         } catch { /* fall through to retry */ }
       }
       if (Date.now() >= deadline) return false;
