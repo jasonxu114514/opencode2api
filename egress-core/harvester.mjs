@@ -338,7 +338,7 @@ async function main() {
       persist();
       return;
     }
-    await runWorkers(args.continuous ? Math.max(decision.target, args.maxWorkers) : decision.target);
+    await runWorkers(args.continuous ? Math.min(Math.max(decision.target, args.maxWorkers), args.slots) : decision.target);
     persist();
     log(`saved pool: clean=${countClean(pool)} total=${Object.keys(pool.nodes).length} cleanThisRun=${cleanThisRun}`);
     // Continuous mode: when the whole candidate pool has been screened, wrap the

@@ -24,6 +24,9 @@ const DEFAULT_MODEL = "deepseek-v4.1-flash-free";
 const IP_ECHO_URL = "https://api.ipify.org";
 const NATIVE_PROBE_TIMEOUT_MS = 20_000;
 const IP_PROBE_TIMEOUT_MS = 10_000;
+// Short re-test window for an IP whose quota probe was inconclusive (timeout /
+// fetch error). A definitive clean/burned uses the full pool TTL instead.
+const UNKNOWN_SEEN_TTL_MS = 5 * 60 * 1000;
 const PROMPT = "Reply exactly: OK";
 
 function socksUrlFor(port) {
@@ -118,13 +121,22 @@ export function createHarvestJudge(options = {}) {
     }
     return seenExitIps.has(ip);
   }
-  function markSeen(ip) {
-    if (seenExitIps instanceof Map) seenExitIps.set(ip, Date.now() + seenTtlMs);
+  function markSeen(ip, ttlMs = seenTtlMs) {
+    if (seenExitIps instanceof Map) seenExitIps.set(ip, Date.now() + ttlMs);
     else seenExitIps.add(ip);
   }
+  // Purge only EXPIRED entries on a cursor wrap. A blanket clear would wipe
+  // clean/burned IPs whose TTL has not lapsed, forcing the wrapped pass to
+  // re-judge them — and each quotaJudge is a real inference that consumes that
+  // IP's free quota. Expired entries are already treated as unseen by isSeen,
+  // so this is just memory hygiene; live TTLs are preserved.
   function resetSeen() {
-    if (seenExitIps instanceof Map) seenExitIps.clear();
-    else if (typeof seenExitIps.clear === "function") seenExitIps.clear();
+    if (seenExitIps instanceof Map) {
+      const now = Date.now();
+      for (const [ip, exp] of seenExitIps) {
+        if (now >= exp) seenExitIps.delete(ip);
+      }
+    }
   }
 
   if (!lm || typeof lm.claim !== "function") {
@@ -145,9 +157,13 @@ export function createHarvestJudge(options = {}) {
       if (isSeen(ip.ip)) {
         return { name, verdict: "duplicate-ip", stage: "exit-ip", exitIp: ip.ip, slot: slot.index };
       }
-      markSeen(ip.ip);
-      // 3. quota judge.
+      // 3. quota judge. Mark the IP seen only AFTER a verdict: an `unknown`
+      // (timeout/fetch error, common on live slow proxies) gets a SHORT TTL so
+      // it is re-tested soon, while a definitive clean/burned gets the full
+      // pool TTL. Marking before the probe would burn a live quota-bearing IP
+      // for 6h on a transient error.
       const q = await quotaJudge(slot.port, model, brokerUrl);
+      markSeen(ip.ip, q.verdict === "unknown" ? UNKNOWN_SEEN_TTL_MS : seenTtlMs);
       return {
         name,
         verdict: q.verdict,
