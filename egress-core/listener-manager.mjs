@@ -89,8 +89,11 @@ export function createListenerManager(options = {}) {
     }
   }
 
-  // Verify the controller is reachable and the provider group exists.
-  async function ensureReady() {
+  // Verify the controller is reachable and the provider group exists. Also
+  // wait for the proxy provider to finish its initial load so the first binds
+  // do not race it ("proxy not exist").
+  async function ensureReady(opts = {}) {
+    const waitProviderMs = opts.waitProviderMs ?? 0;
     const v = await ctrl("GET", "/version");
     if (!v.ok) throw new Error(`mihomo controller not reachable at ${controller}: HTTP ${v.status}`);
     const g = await ctrl("GET", `/proxies/${groupName(0)}`);
@@ -101,6 +104,15 @@ export function createListenerManager(options = {}) {
       );
     }
     initSlots();
+    if (waitProviderMs > 0) {
+      const deadline = Date.now() + waitProviderMs;
+      for (; ;) {
+        const p = await ctrl("GET", `/providers/proxies/${providerName}`);
+        if (p.ok && !/"proxy\s+not\s+exist"/i.test(p.text)) break;
+        if (Date.now() >= deadline) break;
+        await new Promise((r) => setTimeout(r, 200));
+      }
+    }
     return { version: JSON.parse(v.text || "{}").meta ? "mihomo" : "unknown", slots };
   }
 
@@ -172,7 +184,8 @@ export function createListenerManager(options = {}) {
     if (nodeName && nodeToSlot.has(nodeName)) {
       return slotState.get(nodeToSlot.get(nodeName));
     }
-    // Find a free slot.
+    // Find a free slot and RESERVE IT SYNCHRONOUSLY before any await, so
+    // concurrent claimers cannot all pick the same slot and race the binds.
     let slot = null;
     for (let i = 0; i < slots; i++) {
       const s = slotState.get(i);
@@ -182,17 +195,28 @@ export function createListenerManager(options = {}) {
       }
     }
     if (!slot) throw new Error(`no free slot (pool size ${slots}); resize or release slots`);
+    slot.status = "claimed";
     // Build the name->uri map. A single `uri` + `nodeName` is the common case.
     const map = { ...(urisByName ?? {}) };
     const names = nodeNames ?? (nodeName ? [nodeName] : []);
     if (uri && nodeName && !map[nodeName]) {
       map[nodeName] = uriWithFragment(uri, nodeName);
     }
-    if (names.length > 0) {
-      await ensureNodesInProvider(names, map);
-    }
-    if (nodeName) {
-      await bindSlotNode(slot.index, nodeName);
+    try {
+      if (names.length > 0) {
+        await ensureNodesInProvider(names, map);
+      }
+      if (nodeName) {
+        await bindSlotNode(slot.index, nodeName);
+        slot.node = nodeName;
+        nodeToSlot.set(nodeName, slot.index);
+      }
+    } catch (e) {
+      // Revert the reservation so the slot is reusable after a failed bind.
+      if (nodeName && nodeToSlot.get(nodeName) === slot.index) nodeToSlot.delete(nodeName);
+      slot.node = null;
+      slot.status = "free";
+      throw e;
     }
     return slot;
   }
@@ -408,6 +432,7 @@ export function createListenerManager(options = {}) {
     _slots: slotState,
     groupName,
     slotPort,
+    uriWithFragment,
   };
 }
 

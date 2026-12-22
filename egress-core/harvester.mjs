@@ -137,10 +137,13 @@ async function main() {
   const harvestCtrl = args.harvestController ?? "http://127.0.0.1:19930";
   const harvestSecret = args.harvestSecret ?? "egressharvest1234567890ab";
   // mihomo restricts the proxy-provider path to its home dir (-d) / SAFE_PATHS.
-  // Copy the source provider into the harvest dir and reference it relatively.
+  // Write ONLY this run's candidates into a small dedicated provider (NOT the
+  // 15k-proxy broker provider): per-claim provider reloads stay fast (<50ms),
+  // which is what lets many workers run concurrently without timeout aborts.
+  // Each URI carries its #name fragment so mihomo loads it under the exact name
+  // bindSlotNode selects against.
   const harvestProviderRel = "egress-provider.yaml";
   const harvestProviderAbs = `${harvestDir}/${harvestProviderRel}`;
-  fs.copyFileSync(args.sources[0], harvestProviderAbs);
   const lm = createListenerManager({
     controller: harvestCtrl,
     secret: harvestSecret,
@@ -150,6 +153,10 @@ async function main() {
     configPath: harvestConfig,
     mihomoDir: harvestDir,
   });
+  fs.writeFileSync(
+    harvestProviderAbs,
+    ing.candidates.map((c) => lm.uriWithFragment(c.uri, c.name)).join("\n") + "\n",
+  );
   // Provision the slot-pool config and (re)start the dedicated mihomo.
   fs.writeFileSync(harvestConfig, lm.renderSlotPoolConfig({ providerPath: harvestProviderRel }));
   log(`starting dedicated harvester mihomo (${args.slots} slots, ctrl ${harvestCtrl})...`);
@@ -167,7 +174,7 @@ async function main() {
       await new Promise((r) => setTimeout(r, 500));
     }
   }
-  const ready = await lm.ensureReady();
+  const ready = await lm.ensureReady({ waitProviderMs: 8000 });
   log(`listener manager ready: ${JSON.stringify(ready)}`);
 
   const seenExitIps = new Set();
@@ -219,7 +226,8 @@ async function main() {
           const v = await judge.judge(cand);
           recordVerdict(v);
           if (v.verdict !== "duplicate-ip") {
-            log(`verdict ${v.verdict} ${v.name} exit=${v.exitIp ?? "?"} stage=${v.stage}`);
+            const err = v.error ? ` err=${String(v.error).slice(0, 120)}` : "";
+            log(`verdict ${v.verdict} ${v.name} exit=${v.exitIp ?? "?"} stage=${v.stage}${err}`);
           }
         } catch (e) {
           log(`judge error ${cand.name}: ${String(e?.message || e)}`);

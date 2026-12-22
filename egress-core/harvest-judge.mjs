@@ -30,27 +30,24 @@ function socksUrlFor(port) {
   return `socks5h://127.0.0.1:${port}`;
 }
 
-// Read the real exit IP through a socks listener.
+// Read the real exit IP through a socks listener. Uses ASYNC execFile so many
+// workers probe concurrently (a synchronous curl would block the event loop and
+// serialize all probes, starving the pool).
 async function probeExitIp(port, timeoutMs = IP_PROBE_TIMEOUT_MS) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const { execFile } = await import("node:child_process");
+  const { promisify } = await import("node:util");
+  const run = promisify(execFile);
   try {
-    // Node fetch does not support socks proxy natively; use an HTTP CONNECT
-    // tunnel through the socks listener via a raw socket is complex. Instead we
-    // shell out to curl with --socks5-hostname, which is reliable and present.
-    const { execFileSync } = await import("node:child_process");
-    const out = execFileSync(
+    const { stdout } = await run(
       "curl",
       ["-s", "-m", String(Math.ceil(timeoutMs / 1000)), "-x", socksUrlFor(port), IP_ECHO_URL],
-      { encoding: "utf8", timeout: timeoutMs + 2000 }
+      { timeout: timeoutMs + 2000, encoding: "utf8" },
     );
-    const ip = String(out).trim();
+    const ip = String(stdout).trim();
     if (/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) return { ok: true, ip };
     return { ok: false, error: `non-IP response: ${ip.slice(0, 60)}` };
   } catch (e) {
     return { ok: false, error: String(e?.message || e) };
-  } finally {
-    clearTimeout(timer);
   }
 }
 
