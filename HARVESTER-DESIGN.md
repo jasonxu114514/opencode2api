@@ -106,12 +106,17 @@ the single source of truth for config identity, exit-IP memory, and verdicts.
   exit-IP stage (3.4) collapses same-exit-IP configs later.
 
 ### 3.3 TCP SCREEN (per-candidate — fixes the global-pre-filter bug)
-- Each candidate gets its **own local proxy endpoint** (Q1: per-judge mihomo, or
-  a lightweight per-candidate proxy for the cheap screen). TCP CONNECT to
-  `api.ipify.org:443` **through that candidate's own endpoint**, in parallel.
+- Each candidate is judged through its **own per-candidate mihomo** (Q1, locked:
+  per-judge mihomo — NO lightweight-proxy alternative). TCP CONNECT to
+  `api.ipify.org:443` **through that candidate's own mihomo endpoint**, in
+  parallel across candidates.
 - Culls unreachable candidates before any quota spend.
-- **Requires:** per-candidate endpoint provisioning (3.6) and a per-candidate
-  pre-filter that dials that endpoint (replaces today's global `preFilterConnect`).
+- **Requires:** per-candidate mihomo provisioning (3.6) and a per-candidate
+  pre-filter that dials that candidate's mihomo (replaces today's global
+  `preFilterConnect`, which probes the single shared exit and cannot cull).
+- NOTE: this TCP screen + exit-IP probe + quota judge all run through the SAME
+  per-candidate mihomo instance (3.5), which is torn down after the verdict. This
+  is the HARVEST path only — it is NOT the serving path (see 3.7a).
 
 ### 3.4 EXIT-IP PROBE (measure real exit IP, before quota)
 - Through the candidate's endpoint, request a Cloudflare/ipify-style echo to read
@@ -120,43 +125,85 @@ the single source of truth for config identity, exit-IP memory, and verdicts.
 - **Same-exit-IP collapse:** if `exit_ip` already present (any class), the config
   adds nothing → drop it (do not spend quota on a duplicate exit IP).
 
-### 3.5 QUOTA JUDGE (per-judge mihomo — Q1)
-- **One mihomo per candidate, reused across all stages:** provision the
+### 3.5 QUOTA JUDGE — HARVEST PATH (per-judge mihomo — Q1)
+- **One mihomo per candidate, reused across harvest stages:** provision the
   candidate's mihomo ONCE (netns + veth + Throne mark via `candidate-mihomo.mjs`)
   and reuse the SAME instance for TCP screen (3.3) → exit-IP probe (3.4) → quota
-  judge (3.5), then tear it down. We do NOT spin three separate mihomos.
+  judge, then **tear it down**. We do NOT spin three separate mihomos.
 - Send ONE real inference through that instance. Verdict:
-  - `200 + text` → **clean** (add to ready pool, bind session-eligible).
+  - `200 + text` → **clean** (record exit_ip + node; the node is registered into
+    the SERVING mihomo's listener table — see 3.7a — NOT kept as a live mihomo).
   - `429/quota` → **burned** (record `exit_ip` + `retry_after`; do-not-reuse until
     TTL; harvester moves to a FRESH candidate immediately — never blocks).
   - transport fail → **unknown** (15min TTL, retry later).
 - Because each judge has its own mihomo, there is **no global selector and no
   race**; concurrency scales with available CPU/RAM. Q7 caps concurrent judges at
-  **64** (RAM/headroom must be checked before raising).
+  **64** (RAM benchmark: `egress-core/bench-candidate-ram.mjs`).
+- **CRITICAL:** the harvest mihomo is torn down after the verdict. It is NEVER
+  the serving endpoint. Serving uses the listener model (3.7a). A clean node's
+  identity for serving is its `(uri, exit_ip)` registered as a listener/proxy in
+  a long-lived serving mihomo — not a live per-node process.
 
-### 3.6 Per-candidate endpoint provisioning (the Q1 enabler)
+### 3.6 Per-candidate harvest mihomo provisioning (Q1 enabler, harvest only)
 - Reuse `candidate-mihomo.mjs` to spin a per-candidate mihomo with its own
-  `mixedPort` bound reachable by the judge.
+  `mixedPort` reachable by the judge. Torn down after verdict.
 - **Fix required:** stop stripping `proxy` in `lib.mjs canonicalEntry` so the
-  pool/DB can carry each candidate's local proxy URL for the broker/judge.
-- Isolation: each judge mihomo egresses Throne-forced in its own namespace
-  (matches the double-VPN mandate).
+  DB/pool can carry each candidate's `uri` + measured `exit_ip` (for serving
+  registration), even though the harvest mihomo itself is transient.
+- Isolation: each judge mihomo egresses Throne-forced in its own namespace.
+
+### 3.7a SERVING PATH — mihomo `listeners` model (NEW, replaces per-node netns)
+**Problem solved:** the broker dials `lease.node.Proxy` per request
+(`main.go:2375, 2899 transportFor`). Keeping 500–3000 live per-node netns mihomos
+is INFEASIBLE: ~60MB each = ~30GB @500, 60–180GB @1K–3K vs ~12GB free; and
+`candidate-mihomo.mjs:123` caps idx < 254 (subnet scheme).
+
+**Solution (verified on this box):** mihomo `listeners` — ONE long-lived mihomo
+process exposing N listeners, each a socks/http port bound to a specific proxy
+(node or per-node group). The broker dials `127.0.0.1:<port>` per node; mihomo
+routes that listener's traffic through the bound node, Throne-forced via
+`routing-mark`. N distinct dialable endpoints in ~60–350MB TOTAL.
+
+**Proof (existing on this host):** `/home/gfardad/vpntest/deploy/mihomo.yaml`
+runs ONE mihomo (pid 1423, RSS **351MB**) with **2,702 `listeners`** (ports
+52000+), each `proxy: gN` bound to a distinct select group over **5,404 proxies**.
+Controller `127.0.0.1:55460`. mihomo 1.19.35 supports `listeners` (multi inbound,
+each with own `proxy`), `dialer-proxy` (chaining), and `routing-mark`.
+
+**Serving mihomo requirements:**
+- Long-lived (one process, or a small shard set), `routing-mark: 8227` (0x2023)
+  so all listener egress is Throne-forced (the deploy example lacks this — must
+  be added).
+- Each clean node from the harvest is registered as a proxy + a listener port
+  (or a per-node single-member group) via the mihomo controller / config reload.
+- Port budget: 1000–3000 listeners = 1000–3000 local ports (e.g. 52000–55000).
+  Verify `net.ipv4.ip_local_port_range` / ephemeral range does not collide.
+- RAM budget: ~350MB for 2702 listeners (measured); 3000 listeners ≈ ~400MB.
+  Fits easily. This is the key win vs 30–180GB for per-node netns.
+- The broker's `lease.node.Proxy` becomes `http://127.0.0.1:<listener_port>` (or
+  `socks5://...`), which `validateNativeProxy` already accepts.
+
+**Why this also fixes Q7/Q9 tension:** Q9 (500+ distinct concurrent nodes) no
+longer needs 500+ live mihomos — it needs 500+ listeners in the serving mihomo.
+Q7 (64 concurrent mihomos) applies ONLY to the harvest/judge path.
 
 ### 3.7 READY POOL + session→node map (broker side)
-- Hold **1000 clean** ready; harvest to **3000** (Q4).
+- Hold **1000 clean** ready; harvest to **3000** (Q4). "Ready" = the node is
+  registered as a live listener in the serving mihomo (3.7a) and unexpired.
 - **Session-ID mapping (user Q5):** the coding harness sends an OpenAI-compatible
   request with a session identifier (`X-Session-Id` / `session_id` / body
   `session_id`). The broker maps that INBOUND session ID to:
     1. a **distinct clean node** (strict: every concurrent session gets a unique
-       node — Q9), and
+       node — Q9), resolved to that node's serving listener port, and
     2. an **OpenCode session ID** (a different, still-valid OpenCode session id —
        NOT the inbound one).
   This lets the broker prefill the new part and compute cache-miss rate against
   the mapped OpenCode session, keeping each inbound session's cache separated.
 - **On per-IP 429 (rate-limit):** the broker **changes the mapped OpenCode
-  session ID AND the node** for that inbound session, so the next request bypasses
-  the 429 by moving to a fresh node + fresh OpenCode session. (Existing partial
-  support: `sessionPinTTL=1h`, `maxSessionPins` LRU at `main.go:2483`.)
+  session ID AND the node** (→ a different listener port) for that inbound
+  session, so the next request bypasses the 429 by moving to a fresh exit +
+  fresh OpenCode session. (Existing partial support: `sessionPinTTL=1h`,
+  `maxSessionPins` LRU at `main.go:2483`.)
 - Ready-pool depth is a TTFT guard; it does NOT solve throughput.
 
 ### 3.8 Continuous harvester with headroom (NOTE 5)
@@ -171,10 +218,8 @@ the single source of truth for config identity, exit-IP memory, and verdicts.
 
 ## 4. Database (Q2) — schema sketch
 
-Rationale: millions of configs + multiple keys + multi-writer → a real DB, not a
-JSON file. SQLite (WAL, single-file, multi-reader/serialized-writer) is the
-boring default; Postgres if true multi-writer concurrency across hosts is needed.
-**Decision needed:** SQLite vs Postgres (see open questions).
+Rationale: millions of configs + multiple keys + multi-writer → a real DB. Q2
+locked: **PostgreSQL** (true multi-writer across concurrent judges/harvester).
 
 Tables:
 - `configs(config_hash PK, uri, node_name, source, first_seen, last_seen)`
@@ -183,12 +228,17 @@ Tables:
   config with a covered exit IP is dropped.
 - `verdicts(config_hash, exit_ip, status, retry_after, judged_at)` — clean /
   burned / unknown.
-- `pool(status, node_name, exit_ip, proxy_url, model, expires_at)` — the ready
-  pool projection (clean, unexpired) the broker reads.
-- `session_pins(session_id PK, node_name, expires_at)` — session→node map.
+- `pool(node_name PK, uri, exit_ip, listener_port, model, status, expires_at)` —
+  the ready pool the broker reads. `listener_port` is the serving mihomo listener
+  (3.7a) the broker dials for this node; `status` ∈ {ready, in_use, burned}.
+  NOTE: there is NO per-node `proxy_url` to a live mihomo — serving is via the
+  shared serving-mihomo listener port, not a transient harvest endpoint.
+- `session_pins(inbound_session_id PK, node_name, listener_port, opencode_session_id, expires_at)` —
+  inbound session → (distinct node + listener port + mapped OpenCode session id).
+  On per-IP 429 the broker updates `node_name`/`listener_port`/`opencode_session_id`.
 
 Indexes: `exit_ips(ttl_expires)`, `pool(status, expires_at)`,
-`verdicts(config_hash)`.
+`verdicts(config_hash)`, `session_pins(node_name)`.
 
 ---
 
