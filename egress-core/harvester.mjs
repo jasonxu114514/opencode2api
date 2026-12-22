@@ -1,0 +1,260 @@
+#!/usr/bin/env node
+// Harvester orchestrator — ties ingest → listener-manager → judge → auto-scale.
+//
+// Continuous producer (HARVESTER-DESIGN.md §3.8/§3.9). Each tick:
+//   1. Read pool state (clean count) + burn rate (from a metrics source).
+//   2. Ask the auto-scale controller for the target worker count.
+//   3. Run up to `target` judge workers concurrently, each claiming a listener
+//      slot, screening a candidate (exit-IP + quota), and keeping/releasing the
+//      slot by verdict.
+//   4. Record clean verdicts into the ready pool (DB/file) and burned/unknown
+//      into the exit-IP refusal memory.
+//
+// Builtins only for the pool file; Postgres (§4) is a later swap-in. This is the
+// runnable integration of the pieces built so far.
+//
+// Usage:
+//   node egress-core/harvester.mjs --source <provider.yaml> [--source ...]
+//        [--controller URL] [--secret S] [--slots N] [--port-base P]
+//        [--broker URL] [--model M] [--out pool.json] [--interval ms]
+//        [--max-workers N] [--once] [--limit N]
+
+import fs from "node:fs";
+import { createListenerManager } from "./listener-manager.mjs";
+import { createHarvestJudge } from "./harvest-judge.mjs";
+import { ingestSources } from "./harvest-ingest.mjs";
+import { createAutoScaler } from "./auto-scale.mjs";
+
+const DEFAULT_PROVIDER = "/home/gfardad/.local/state/native-free/mihomo-broker/egress-provider.yaml";
+const DEFAULT_BROKER = "http://127.0.0.1:18790";
+const DEFAULT_MODEL = "deepseek-v4.1-flash-free";
+const DEFAULT_OUT = "/tmp/harvest-pool.json";
+const DEFAULT_INTERVAL_MS = 5000;
+
+function nowIso() {
+  return new Date().toISOString();
+}
+function log(...a) {
+  console.error(`[${nowIso()}]`, ...a);
+}
+
+function parseArgs(argv) {
+  const args = {
+    sources: [DEFAULT_PROVIDER],
+    controller: "http://127.0.0.1:18893",
+    secret: "",
+    harvestDir: "/tmp/egress-harvester",
+    harvestController: "http://127.0.0.1:19930",
+    harvestSecret: "egressharvest1234567890ab",
+    slots: 64,
+    portBase: 52000,
+    broker: DEFAULT_BROKER,
+    model: DEFAULT_MODEL,
+    out: DEFAULT_OUT,
+    interval: DEFAULT_INTERVAL_MS,
+    maxWorkers: 64,
+    once: false,
+    limit: 0,
+    low: 1000,
+    high: 3000,
+    headroom: 2,
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--source") args.sources.push(argv[++i]);
+    else if (a === "--controller") args.controller = argv[++i];
+    else if (a === "--secret") args.secret = argv[++i];
+    else if (a === "--slots") args.slots = Number(argv[++i]);
+    else if (a === "--port-base") args.portBase = Number(argv[++i]);
+    else if (a === "--broker") args.broker = argv[++i];
+    else if (a === "--model") args.model = argv[++i];
+    else if (a === "--out") args.out = argv[++i];
+    else if (a === "--interval") args.interval = Number(argv[++i]);
+    else if (a === "--max-workers") args.maxWorkers = Number(argv[++i]);
+    else if (a === "--once") args.once = true;
+    else if (a === "--limit") args.limit = Number(argv[++i]);
+    else if (a === "--low") args.low = Number(argv[++i]);
+    else if (a === "--high") args.high = Number(argv[++i]);
+    else if (a === "--headroom") args.headroom = Number(argv[++i]);
+    else if (a === "--harvest-dir") args.harvestDir = argv[++i];
+    else if (a === "--harvest-controller") args.harvestController = argv[++i];
+    else if (a === "--harvest-secret") args.harvestSecret = argv[++i];
+    else throw new Error("unknown arg " + a);
+  }
+  return args;
+}
+
+// Minimal file-backed pool (Postgres swap-in later, §4). Shape mirrors
+// clean-exit.json: { version, updatedAt, nodes: { "<ip>|<model>": entry } }.
+function loadPool(path) {
+  try {
+    const d = JSON.parse(fs.readFileSync(path, "utf8"));
+    if (d && typeof d === "object" && d.nodes) return d;
+  } catch {
+    // fall through
+  }
+  return { version: 1, updatedAt: nowIso(), nodes: {} };
+}
+
+function savePool(path, pool) {
+  pool.updatedAt = nowIso();
+  const tmp = `${path}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(pool, null, 2) + "\n");
+  fs.renameSync(tmp, path);
+}
+
+function countClean(pool) {
+  const now = Date.now();
+  let n = 0;
+  for (const e of Object.values(pool.nodes)) {
+    if (e.status !== "clean") continue;
+    const at = Date.parse(e.verifiedAt);
+    if (Number.isNaN(at)) continue;
+    if (at + (e.ttlMs ?? 0) > now) n++;
+  }
+  return n;
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+
+  // 1. Ingest + dedupe candidates.
+  log(`ingesting sources: ${args.sources.join(", ")}`);
+  const ing = ingestSources(args.sources, { limit: args.limit || undefined });
+  log(`ingest: total=${ing.total} duplicates=${ing.duplicates} unique=${ing.candidates.length}`);
+  if (ing.candidates.length === 0) {
+    log("no candidates; nothing to harvest");
+    return;
+  }
+
+  // 2. Dedicated harvester mihomo (slot pool). The harvester runs its OWN
+  // mihomo with N listener slots — NOT the broker's mihomo (which has no
+  // pre-provisioned g0..gN groups). Bootstrap: render config, start mihomo,
+  // then attach the listener manager.
+  const harvestDir = args.harvestDir ?? "/tmp/egress-harvester";
+  fs.mkdirSync(harvestDir, { recursive: true });
+  const harvestConfig = `${harvestDir}/mihomo.yaml`;
+  const harvestCtrl = args.harvestController ?? "http://127.0.0.1:19930";
+  const harvestSecret = args.harvestSecret ?? "egressharvest1234567890ab";
+  // mihomo restricts the proxy-provider path to its home dir (-d) / SAFE_PATHS.
+  // Copy the source provider into the harvest dir and reference it relatively.
+  const harvestProviderRel = "egress-provider.yaml";
+  const harvestProviderAbs = `${harvestDir}/${harvestProviderRel}`;
+  fs.copyFileSync(args.sources[0], harvestProviderAbs);
+  const lm = createListenerManager({
+    controller: harvestCtrl,
+    secret: harvestSecret,
+    slots: args.slots,
+    portBase: args.portBase,
+    providerPath: harvestProviderRel,
+    configPath: harvestConfig,
+    mihomoDir: harvestDir,
+  });
+  // Provision the slot-pool config and (re)start the dedicated mihomo.
+  fs.writeFileSync(harvestConfig, lm.renderSlotPoolConfig({ providerPath: harvestProviderRel }));
+  log(`starting dedicated harvester mihomo (${args.slots} slots, ctrl ${harvestCtrl})...`);
+  try {
+    await lm.resize(args.slots); // writes config + restarts mihomo + inits slots
+  } catch (e) {
+    // resize restarts; if mihomo was not running, start it directly.
+    log(`resize/bootstrap note: ${String(e?.message || e)} — attempting direct start`);
+    const { spawn } = await import("node:child_process");
+    const useSudo = typeof process.getuid === "function" && process.getuid() !== 0;
+    const p = spawn(useSudo ? "sudo" : "/usr/bin/mihomo", useSudo ? ["-n", "/usr/bin/mihomo", "-d", harvestDir, "-f", harvestConfig] : ["-d", harvestDir, "-f", harvestConfig], { stdio: "ignore", detached: true });
+    p.unref();
+    for (let i = 0; i < 60; i++) {
+      try { const r = await fetch(`${harvestCtrl}/version`, { headers: { authorization: `Bearer ${harvestSecret}` } }); if (r.ok) break; } catch { }
+      await new Promise((r) => setTimeout(r, 500));
+    }
+  }
+  const ready = await lm.ensureReady();
+  log(`listener manager ready: ${JSON.stringify(ready)}`);
+
+  const seenExitIps = new Set();
+  const judge = createHarvestJudge({
+    listenerManager: lm,
+    model: args.model,
+    brokerUrl: args.broker,
+    seenExitIps,
+  });
+
+  // 3. Auto-scale controller.
+  const scaler = createAutoScaler({
+    low: args.low,
+    high: args.high,
+    headroom: args.headroom,
+    maxWorkers: Math.min(args.maxWorkers, args.slots),
+  });
+
+  // 4. Pool state.
+  const pool = loadPool(args.out);
+  // Seed seenExitIps from existing pool entries so we do not re-add covered IPs.
+  for (const e of Object.values(pool.nodes)) if (e.ip) seenExitIps.add(e.ip);
+
+  let cursor = 0;
+  const burnedIps = new Map(); // exit_ip -> refuseUntil (retry_after memory)
+
+  function recordVerdict(v) {
+    if (v.verdict === "clean" && v.exitIp) {
+      const key = `${v.exitIp}|${args.model}`;
+      pool.nodes[key] = {
+        ip: v.exitIp,
+        node: v.name,
+        status: "clean",
+        verifiedAt: nowIso(),
+        ttlMs: 6 * 60 * 60 * 1000,
+        model: args.model,
+      };
+    } else if (v.verdict === "burned" && v.exitIp) {
+      const refuseMs = v.retryAfter ? Number(v.retryAfter) * 1000 : 60 * 60 * 1000;
+      burnedIps.set(v.exitIp, Date.now() + refuseMs);
+    }
+  }
+
+  async function runWorkers(n) {
+    const workers = Array.from({ length: Math.min(n, ing.candidates.length - cursor) }, async () => {
+      while (cursor < ing.candidates.length) {
+        const cand = ing.candidates[cursor++];
+        try {
+          const v = await judge.judge(cand);
+          recordVerdict(v);
+          if (v.verdict !== "duplicate-ip") {
+            log(`verdict ${v.verdict} ${v.name} exit=${v.exitIp ?? "?"} stage=${v.stage}`);
+          }
+        } catch (e) {
+          log(`judge error ${cand.name}: ${String(e?.message || e)}`);
+        }
+      }
+    });
+    await Promise.all(workers);
+  }
+
+  // Control loop.
+  const tick = async () => {
+    const clean = countClean(pool);
+    // burnRate/demand are 0 in this standalone harness (no broker traffic yet);
+    // a real deployment feeds these from broker metrics.
+    const decision = scaler.tick({ clean, burnRatePerHour: 0, demand: clean < args.low ? 1 : 0 });
+    log(`tick: clean=${clean} target=${decision.target} (${decision.reason})`);
+    if (decision.target === 0) {
+      log("idle: scaling to zero");
+      savePool(args.out, pool);
+      return;
+    }
+    await runWorkers(decision.target);
+    savePool(args.out, pool);
+    log(`saved pool: clean=${countClean(pool)} total=${Object.keys(pool.nodes).length}`);
+  };
+
+  if (args.once) {
+    await tick();
+    return;
+  }
+  await tick();
+  setInterval(tick, args.interval);
+}
+
+main().catch((e) => {
+  log("fatal:", String(e?.stack || e));
+  process.exit(1);
+});
