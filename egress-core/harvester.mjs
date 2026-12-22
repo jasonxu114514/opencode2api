@@ -329,12 +329,16 @@ async function main() {
     // a real deployment feeds these from broker metrics.
     const decision = scaler.tick({ clean, burnRatePerHour: 0, demand: clean < args.low ? 1 : 0 });
     log(`tick: clean=${clean} target=${decision.target} cursor=${cursor}/${ing.candidates.length} (${decision.reason})`);
-    if (decision.target === 0) {
+    // Continuous mode keeps hunting for clean IPs even when the pool looks full:
+    // clean exits burn within minutes (egress-scoped quota), so "idle" would
+    // stall production. Only the legacy one-shot path scales to zero.
+    const idle = decision.target === 0 && !args.continuous;
+    if (idle) {
       log("idle: scaling to zero");
       persist();
       return;
     }
-    await runWorkers(decision.target);
+    await runWorkers(args.continuous ? Math.max(decision.target, args.maxWorkers) : decision.target);
     persist();
     log(`saved pool: clean=${countClean(pool)} total=${Object.keys(pool.nodes).length} cleanThisRun=${cleanThisRun}`);
     // Continuous mode: when the whole candidate pool has been screened, wrap the
@@ -355,12 +359,12 @@ async function main() {
     await tick();
     return;
   }
-  // Continuous mode runs ticks back-to-back (no idle gap) so it keeps hunting
-  // for clean IPs; the interval only paces the legacy non-continuous loop.
+  // Continuous mode runs ticks back-to-back with NO idle gap so it keeps
+  // hunting for clean IPs at full throughput. (An earlier version slept
+  // args.interval between ticks, which halved the screening rate.)
   if (args.continuous) {
     for (; ;) {
       await tick();
-      await new Promise((r) => setTimeout(r, args.interval));
     }
   }
   await tick();
