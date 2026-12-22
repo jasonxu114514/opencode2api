@@ -55,6 +55,7 @@ function parseArgs(argv) {
     maxWorkers: 64,
     once: false,
     limit: 0,
+    mergePool: "",
     low: 1000,
     high: 3000,
     headroom: 2,
@@ -69,6 +70,7 @@ function parseArgs(argv) {
     else if (a === "--broker") args.broker = argv[++i];
     else if (a === "--model") args.model = argv[++i];
     else if (a === "--out") args.out = argv[++i];
+    else if (a === "--merge-pool") args.mergePool = argv[++i];
     else if (a === "--interval") args.interval = Number(argv[++i]);
     else if (a === "--max-workers") args.maxWorkers = Number(argv[++i]);
     else if (a === "--once") args.once = true;
@@ -101,6 +103,32 @@ function savePool(path, pool) {
   const tmp = `${path}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(pool, null, 2) + "\n");
   fs.renameSync(tmp, path);
+}
+
+// Merge freshly-cleaned exits from the local pool into the broker's live
+// clean-exit.json (v2). The broker reloads on mtime change, so this makes new
+// clean exits available to serving without a restart. Idempotent: re-merging
+// the same exit IP just refreshes verifiedAt.
+function mergeCleanInto(targetPath, localPool) {
+  let target;
+  try {
+    target = JSON.parse(fs.readFileSync(targetPath, "utf8"));
+    if (!target || typeof target !== "object" || !target.nodes) target = { version: 2, nodes: {} };
+  } catch {
+    target = { version: 2, nodes: {} };
+  }
+  let merged = 0;
+  for (const [key, entry] of Object.entries(localPool.nodes || {})) {
+    if (entry.status !== "clean") continue;
+    target.nodes[key] = { ...entry };
+    merged++;
+  }
+  target.version = 2;
+  target.updatedAt = nowIso();
+  const tmp = `${targetPath}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(target, null, 2) + "\n");
+  fs.renameSync(tmp, targetPath);
+  return merged;
 }
 
 function countClean(pool) {
@@ -247,11 +275,19 @@ async function main() {
     if (decision.target === 0) {
       log("idle: scaling to zero");
       savePool(args.out, pool);
+      if (args.mergePool) {
+        const m = mergeCleanInto(args.mergePool, pool);
+        log(`merged ${m} clean exits into broker pool ${args.mergePool}`);
+      }
       return;
     }
     await runWorkers(decision.target);
     savePool(args.out, pool);
     log(`saved pool: clean=${countClean(pool)} total=${Object.keys(pool.nodes).length}`);
+    if (args.mergePool) {
+      const m = mergeCleanInto(args.mergePool, pool);
+      if (m > 0) log(`merged ${m} clean exits into broker pool ${args.mergePool}`);
+    }
   };
 
   if (args.once) {
