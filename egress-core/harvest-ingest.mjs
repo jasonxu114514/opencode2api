@@ -43,12 +43,15 @@ export function configHash(uri) {
 }
 
 // Extract the display node name from a URI fragment, or derive a stable name.
+// Fragments that are not safe ASCII identifiers (emoji, spaces, control chars —
+// common in harvested subscription configs like "#🔒") are rejected in favour of
+// a stable hash-derived name, so mihomo selector matching stays reliable.
 export function nodeNameFor(uri, index) {
   if (typeof uri !== "string") return `cand-${index}`;
   const hashIdx = uri.indexOf("#");
   if (hashIdx !== -1) {
     const frag = uri.slice(hashIdx + 1).trim();
-    if (frag) return frag;
+    if (frag && /^[\x21-\x7E]+$/.test(frag) && !/\s/.test(frag)) return frag;
   }
   // Derive a stable name from the hash so re-ingest is idempotent.
   const h = configHash(uri);
@@ -61,7 +64,9 @@ export function nodeNameFor(uri, index) {
 const UNSUPPORTED_SCHEMES = new Set(["ss"]);
 
 // Parse a source file into { uri, name } candidates, deduped by config hash.
-export function ingestSource(filePath, { seenHashes } = {}) {
+// `limit` caps how many candidates are collected (early-stop), so a huge source
+// (e.g. a 1.9M-line harvest) does not have to be fully materialized.
+export function ingestSource(filePath, { seenHashes, limit } = {}) {
   const seen = seenHashes ?? new Set();
   const out = [];
   let text = "";
@@ -93,6 +98,7 @@ export function ingestSource(filePath, { seenHashes } = {}) {
     seen.add(h);
     out.push({ uri: line, name: nodeNameFor(line, index), hash: h });
     index++;
+    if (limit && out.length >= limit) break;
   }
   return { candidates: out, duplicates, total, unsupported };
 }
@@ -104,13 +110,17 @@ export function ingestSources(filePaths, options = {}) {
   let duplicates = 0;
   let total = 0;
   let unsupported = 0;
+  // Cap: enough candidates to satisfy skip + limit across all sources.
+  const need = (options.skip || 0) + (options.limit || 0);
   for (const p of filePaths) {
-    const r = ingestSource(p, { seenHashes: seen });
+    const perSourceLimit = need > 0 ? need - all.length : undefined;
+    const r = ingestSource(p, { seenHashes: seen, limit: perSourceLimit });
     duplicates += r.duplicates;
     total += r.total;
     unsupported += r.unsupported ?? 0;
-    all.push(...r.candidates);
-    if (options.limit && all.length >= options.skip + options.limit) break;
+    // Append without spread (a huge candidate array would overflow the stack).
+    for (const c of r.candidates) all.push(c);
+    if (need > 0 && all.length >= need) break;
   }
   // Apply skip offset: advance past the first `skip` candidates so a run can
   // scan a fresh slice of the pool instead of re-screening the same head.
