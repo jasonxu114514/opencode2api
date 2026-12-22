@@ -1,0 +1,334 @@
+#!/usr/bin/env node
+// Listener manager — pre-provisioned slot pool over a single host-netns mihomo.
+//
+// Model (verified on mihomo 1.19.35, see HARVESTER-DESIGN.md §3.6):
+//   - Listeners are STATIC config: N slots, listener l<i> (socks port P+i) bound
+//     to select group g<i> (use: [egress]). Loaded at mihomo start; resizing N
+//     requires a restart.
+//   - The NODE behind a slot is switchable LIVE: PUT /proxies/g<i> {name}.
+//   - The proxy provider is refreshable LIVE: PUT /providers/proxies/egress.
+//   => No restart per candidate; in-flight sessions stay alive.
+//
+// This module manages the slot pool: claim/release slots, ensure candidate nodes
+// are loaded into the provider, and (optionally) resize by regenerating config +
+// restarting mihomo. Builtins only.
+//
+// Usage (library):
+//   import { createListenerManager } from "./listener-manager.mjs";
+//   const lm = createListenerManager({ controller, secret, portBase, slots, providerPath });
+//   await lm.ensureReady();          // verify controller, list slots
+//   const slot = await lm.claim({ uri, nodeName });   // load node + bind a slot
+//   // dial 127.0.0.1:slot.port ... use it ...
+//   await lm.release(slot);          // free the slot for reuse
+//   await lm.resize(newSlotCount);   // regenerate config + restart mihomo
+
+import fs from "node:fs";
+import path from "node:path";
+import { spawn } from "node:child_process";
+
+const DEFAULT_CONTROLLER = "http://127.0.0.1:18893";
+const DEFAULT_SECRET = "";
+const DEFAULT_PORT_BASE = 52000;
+const DEFAULT_SLOTS = 64;
+const DEFAULT_GROUP_PREFIX = "g";
+const DEFAULT_PROVIDER_NAME = "egress";
+const READY_POLL_MS = 250;
+const READY_TIMEOUT_MS = 60_000;
+
+function nowIso() {
+  return new Date().toISOString();
+}
+
+export function createListenerManager(options = {}) {
+  const controller = (options.controller ?? DEFAULT_CONTROLLER).replace(/\/$/, "");
+  const secret = options.secret ?? DEFAULT_SECRET;
+  const portBase = options.portBase ?? DEFAULT_PORT_BASE;
+  const slots = options.slots ?? DEFAULT_SLOTS;
+  const groupPrefix = options.groupPrefix ?? DEFAULT_GROUP_PREFIX;
+  const providerName = options.providerName ?? DEFAULT_PROVIDER_NAME;
+  const providerPath = options.providerPath ?? null;
+  const configPath = options.configPath ?? null;
+  const mihomoBin = options.mihomoBin ?? "/usr/bin/mihomo";
+  const mihomoDir = options.mihomoDir ?? null;
+  const routingMark = options.routingMark ?? 8227;
+  const log = options.log ?? (() => { });
+
+  // slot index -> { index, group, port, node|null, status: free|claimed }
+  const slotState = new Map();
+  // nodeName -> slot index (so we can reuse a slot already bound to a node)
+  const nodeToSlot = new Map();
+  let nextFreeSlot = 0;
+
+  function groupName(i) {
+    return `${groupPrefix}${i}`;
+  }
+  function slotPort(i) {
+    return portBase + i;
+  }
+
+  async function ctrl(method, endpoint, body) {
+    const headers = { authorization: `Bearer ${secret}` };
+    if (body !== undefined) headers["content-type"] = "application/json";
+    const res = await fetch(controller + endpoint, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      redirect: "error",
+      signal: AbortSignal.timeout(15_000),
+    });
+    const text = await res.text();
+    return { status: res.status, ok: res.ok, text };
+  }
+
+  function initSlots() {
+    slotState.clear();
+    nodeToSlot.clear();
+    nextFreeSlot = 0;
+    for (let i = 0; i < slots; i++) {
+      slotState.set(i, { index: i, group: groupName(i), port: slotPort(i), node: null, status: "free" });
+    }
+  }
+
+  // Verify the controller is reachable and the provider group exists.
+  async function ensureReady() {
+    const v = await ctrl("GET", "/version");
+    if (!v.ok) throw new Error(`mihomo controller not reachable at ${controller}: HTTP ${v.status}`);
+    const g = await ctrl("GET", `/proxies/${groupName(0)}`);
+    if (!g.ok) {
+      throw new Error(
+        `slot group ${groupName(0)} not found — mihomo config has no pre-provisioned slots. ` +
+        `Provision ${slots} listeners/groups first (see renderSlotPoolConfig).`
+      );
+    }
+    initSlots();
+    return { version: JSON.parse(v.text || "{}").meta ? "mihomo" : "unknown", slots };
+  }
+
+  // Ensure a candidate node is present in the proxy provider, refreshing live.
+  // `uris` is an array of provider URIs to append if the node is missing.
+  async function ensureNodesInProvider(nodeNames, urisByName = {}) {
+    if (!providerPath) {
+      // No provider file configured; assume nodes already loaded. Just refresh.
+      await ctrl("PUT", `/providers/proxies/${providerName}`);
+      return { refreshed: true, added: 0 };
+    }
+    let text = "";
+    try {
+      text = fs.readFileSync(providerPath, "utf8");
+    } catch {
+      text = "";
+    }
+    const existing = new Set(
+      text
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l && !l.startsWith("#"))
+        .map((l) => {
+          const m = l.match(/#([^#/]+)$/);
+          return m ? m[1].trim() : null;
+        })
+        .filter(Boolean)
+    );
+    const toAdd = [];
+    for (const name of nodeNames) {
+      if (!existing.has(name) && urisByName[name]) toAdd.push(urisByName[name]);
+    }
+    if (toAdd.length > 0) {
+      fs.appendFileSync(providerPath, toAdd.join("\n") + "\n");
+    }
+    const r = await ctrl("PUT", `/providers/proxies/${providerName}`);
+    if (!r.ok) throw new Error(`provider refresh failed: HTTP ${r.status} ${r.text}`);
+    return { refreshed: true, added: toAdd.length };
+  }
+
+  // Bind a node to a specific slot group (live, no restart).
+  async function bindSlotNode(index, nodeName) {
+    const slot = slotState.get(index);
+    if (!slot) throw new Error(`slot ${index} out of range (0..${slots - 1})`);
+    const r = await ctrl("PUT", `/proxies/${slot.group}`, { name: nodeName });
+    if (!r.ok) throw new Error(`bind slot ${index} (${slot.group}) to ${nodeName} failed: HTTP ${r.status} ${r.text}`);
+    slot.node = nodeName;
+    slot.status = "claimed";
+    nodeToSlot.set(nodeName, index);
+    return slot;
+  }
+
+  // Claim a free slot and bind it to a candidate node. Returns the slot.
+  async function claim({ uri, nodeName, nodeNames, urisByName }) {
+    // Reuse a slot already bound to this node, if any.
+    if (nodeName && nodeToSlot.has(nodeName)) {
+      return slotState.get(nodeToSlot.get(nodeName));
+    }
+    // Find a free slot.
+    let slot = null;
+    for (let i = 0; i < slots; i++) {
+      const s = slotState.get(i);
+      if (s.status === "free") {
+        slot = s;
+        break;
+      }
+    }
+    if (!slot) throw new Error(`no free slot (pool size ${slots}); resize or release slots`);
+    const names = nodeNames ?? (nodeName ? [nodeName] : []);
+    if (names.length > 0) {
+      await ensureNodesInProvider(names, urisByName);
+    }
+    if (nodeName) {
+      await bindSlotNode(slot.index, nodeName);
+    }
+    return slot;
+  }
+
+  // Release a slot (free it for reuse). Does not unbind the node from the group
+  // (harmless); just marks the slot free so it can be reassigned.
+  async function release(slotOrIndex) {
+    const index = typeof slotOrIndex === "number" ? slotOrIndex : slotOrIndex?.index;
+    const slot = slotState.get(index);
+    if (!slot) return;
+    if (slot.node) nodeToSlot.delete(slot.node);
+    slot.node = null;
+    slot.status = "free";
+  }
+
+  // Current pool occupancy.
+  function status() {
+    let free = 0;
+    let claimed = 0;
+    for (const s of slotState.values()) {
+      if (s.status === "free") free++;
+      else claimed++;
+    }
+    return { slots, free, claimed, portBase, portEnd: portBase + slots - 1 };
+  }
+
+  // Render a slot-pool mihomo config (N listeners l<i> -> g<i> select over the
+  // egress provider). Used by resize() and by provisioning a fresh mihomo.
+  function renderSlotPoolConfig(opts = {}) {
+    const n = opts.slots ?? slots;
+    const pb = opts.portBase ?? portBase;
+    const providerPathResolved = opts.providerPath ?? providerPath;
+    const lines = [
+      `mixed-port: 0`,
+      `bind-address: 127.0.0.1`,
+      `allow-lan: false`,
+      `mode: rule`,
+      `log-level: warning`,
+      `routing-mark: ${routingMark}`,
+      `external-controller: ${controller.replace(/^https?:\/\//, "")}`,
+      `secret: ${secret}`,
+      `dns:`,
+      `  enable: false`,
+      `proxy-providers:`,
+      `  ${providerName}:`,
+      `    type: file`,
+      `    path: "${providerPathResolved}"`,
+      `    health-check:`,
+      `      enable: false`,
+      `proxy-groups:`,
+    ];
+    for (let i = 0; i < n; i++) {
+      lines.push(
+        `  - name: ${groupName(i)}`,
+        `    type: select`,
+        `    use:`,
+        `      - ${providerName}`
+      );
+    }
+    lines.push(`listeners:`);
+    for (let i = 0; i < n; i++) {
+      lines.push(
+        `  - name: l${i}`,
+        `    type: socks`,
+        `    listen: 127.0.0.1`,
+        `    port: ${pb + i}`,
+        `    proxy: ${groupName(i)}`
+      );
+    }
+    lines.push(`rules:`, `  - MATCH,${groupName(0)}`);
+    return lines.join("\n") + "\n";
+  }
+
+  // Resize the pool: regenerate config + restart mihomo. This is the ONLY
+  // operation that restarts mihomo (drops in-flight connections). Batch resizes.
+  async function resize(newSlotCount, opts = {}) {
+    if (!configPath || !mihomoDir) {
+      throw new Error("resize requires configPath and mihomoDir (to rewrite config + restart)");
+    }
+    const cfg = renderSlotPoolConfig({ ...opts, slots: newSlotCount });
+    fs.writeFileSync(configPath, cfg);
+    // restart mihomo
+    await restartMihomo();
+    initSlots();
+    // re-init for the new count
+    for (let i = slots; i < newSlotCount; i++) {
+      slotState.set(i, { index: i, group: groupName(i), port: slotPort(i), node: null, status: "free" });
+    }
+    options.slots = newSlotCount;
+    return status();
+  }
+
+  function restartMihomo() {
+    return new Promise((resolve, reject) => {
+      // kill existing mihomo for this dir
+      const kill = spawn("pkill", ["-9", "-f", `mihomo -d ${mihomoDir}`]);
+      kill.on("close", async () => {
+        await new Promise((r) => setTimeout(r, 1000));
+        const proc = spawn(mihomoBin, ["-d", mihomoDir, "-f", configPath], {
+          stdio: "ignore",
+          detached: true,
+        });
+        proc.unref();
+        // poll /version until ready
+        const deadline = Date.now() + READY_TIMEOUT_MS;
+        const poll = async () => {
+          try {
+            const r = await ctrl("GET", "/version");
+            if (r.ok) return resolve();
+          } catch {
+            // not up yet
+          }
+          if (Date.now() > deadline) return reject(new Error("mihomo did not become ready after restart"));
+          setTimeout(poll, READY_POLL_MS);
+        };
+        poll();
+      });
+    });
+  }
+
+  return {
+    ensureReady,
+    claim,
+    release,
+    bindSlotNode,
+    ensureNodesInProvider,
+    status,
+    renderSlotPoolConfig,
+    resize,
+    // exposed for testing / advanced use
+    _ctrl: ctrl,
+    _slots: slotState,
+    groupName,
+    slotPort,
+  };
+}
+
+// CLI: status / provision helpers
+if (process.argv[1] && import.meta.url === new URL(`file://${process.argv[1]}`).href) {
+  const args = process.argv.slice(2);
+  const cmd = args[0] || "status";
+  const opts = {};
+  for (let i = 1; i < args.length; i++) {
+    if (args[i] === "--controller") opts.controller = args[++i];
+    else if (args[i] === "--secret") opts.secret = args[++i];
+    else if (args[i] === "--slots") opts.slots = Number(args[++i]);
+    else if (args[i] === "--port-base") opts.portBase = Number(args[++i]);
+    else if (args[i] === "--provider") opts.providerPath = args[++i];
+  }
+  const lm = createListenerManager(opts);
+  if (cmd === "status") {
+    lm.ensureReady().then(() => console.log(JSON.stringify(lm.status(), null, 2))).catch((e) => { console.error(String(e)); process.exit(1); });
+  } else {
+    console.error("usage: listener-manager.mjs status [--controller URL] [--secret S] [--slots N] [--port-base P] [--provider PATH]");
+    process.exit(2);
+  }
+}

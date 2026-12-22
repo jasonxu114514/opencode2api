@@ -159,16 +159,37 @@ the single source of truth for config identity, exit-IP memory, and verdicts.
 - **Convergence:** a clean candidate's listener IS its serving endpoint — harvest
   and serving share the same mihomo + listener table. No separate tear-down.
 
-### 3.6 Per-candidate listener provisioning (Q11 enabler)
-- Register each candidate as a **proxy + listener** on the single shared
-  host-netns serving mihomo (via its controller / config reload), giving it a
-  distinct `listener_port`. The judge dials `127.0.0.1:<listener_port>`.
+### 3.6 Listener manager — pre-provisioned slot pool (Q11 enabler, VERIFIED)
+mihomo `listeners` are **static config** (defined in `mihomo.yaml`), so adding/
+removing a listener requires a mihomo **restart**. But the **node behind a
+listener is switchable live**, and the **proxy provider is refreshable live** —
+all verified on mihomo 1.19.35 (broker controller 127.0.0.1:18893):
+
+| Action | Endpoint | Restart? | Verified |
+|--------|----------|----------|----------|
+| Assign node to a slot | `PUT /proxies/g<i> {name}` | No | ✅ 204 |
+| Refresh proxy provider (add nodes) | `PUT /providers/proxies/egress` | No | ✅ 204, 15761 nodes |
+| Full config reload | `PATCH /configs?force=true` | No | ✅ 204 |
+| Add/remove listeners (resize pool) | rewrite `mihomo.yaml` + restart | **Yes** | (vpntest pattern) |
+
+**Design — fixed slot pool (proven by vpntest `build_fleets.py:407-430`,
+`sweep_pool.py:45-120`):**
+- Pre-provision **N slots**: listener `l<i>` (socks port `P+i`) bound to select
+  group `g<i>` (`type: select`, `use: [egress]`). One mihomo, `routing-mark: 8227`
+  (Throne-forced via host `ip rule 9001 → table 2022 → throne-tun`, the single
+  Throne VPN, Q11).
+- **Claim a slot for a candidate:** (1) ensure its node is in the provider file,
+  `PUT /providers/proxies/egress` to load it live; (2) `PUT /proxies/g<i> {node}`
+  to bind slot i to that node; (3) dial `127.0.0.1:P<i>`.
+- **Release a slot:** rebind `g<i>` to a placeholder / leave for reuse. No restart.
+- **Resize (N changes):** rewrite `mihomo.yaml` listeners + restart mihomo ONCE.
+  This is the ONLY restart, and the auto-scale controller (3.9) batches resizes.
+- **No restart per candidate** → in-flight sessions stay alive during normal
+  harvest/serving.
+
 - **Fix required:** stop stripping `proxy` in `lib.mjs canonicalEntry` so the
-  DB/pool can carry each candidate's `uri` + measured `exit_ip` + `listener_port`
-  (for serving registration).
-- Throne egress: the shared mihomo sets `routing-mark: 8227` (0x2023) so all
-  listener egress is Throne-forced via host `ip rule 9001 → table 2022 →
-  throne-tun` (the single Throne VPN, Q11). No per-candidate netns needed.
+  DB/pool can carry each candidate's `uri` + measured `exit_ip` + `slot` (for
+  serving registration).
 - `candidate-mihomo.mjs` (per-candidate netns) is **retired** for both harvest
   and serving; its `verifyThroneEgress` bug is moot under the listener model.
 
@@ -249,29 +270,37 @@ doesnt be slow [when] it [has] work." The controller drives **concurrency**
 **Concurrency control law:**
 ```
 deficit = LOW - clean                      # how far below the floor
+# steady_state must PRODUCE >= burn × headroom (per §3.8/Q6), so workers scale
+# with burn × headroom, NOT burn / headroom (which would be half the burn and
+# drain the pool).
+steady_state_workers = ceil(burn_rate_per_hour × headroom_factor / ip_yield_per_worker_per_hour)
 if clean >= HIGH:
-    target_workers = steady_state           # just enough to replace burn (burn_rate/headroom)
+    target_workers = steady_state_workers   # replace burn at headroom rate
 elif clean >= LOW:
-    target_workers = steady_state + ramp    # topping up toward HIGH
+    target_workers = steady_state_workers + ramp   # topping up toward HIGH
 else:  # clean < LOW
-    target_workers = min(MAX_WORKERS, steady_state + deficit * K)   # burst hard
-if clean == 0 and no demand:
-    target_workers = 0                      # IDLE: scale to zero, no RAM/CPU spent
+    target_workers = min(MAX_WORKERS, steady_state_workers + deficit * K)  # burst hard
+# IDLE scale-to-zero ONLY when the pool is FULL and there is no demand.
+# Never stop harvesting when clean == 0 — that is exactly when refill is needed.
+if clean >= HIGH and no_demand:
+    target_workers = 0                      # IDLE: pool full + no traffic → scale to zero
 ```
 - `MAX_WORKERS` = listener/judge concurrency cap (start 64; listener model makes
   this cheap — raise as needed since RAM is ~constant).
 - `K` = burst aggressiveness (how fast to climb when below the floor).
-- `steady_state` = `burn_rate / headroom_factor` workers (keeps production ≥ burn).
+- `steady_state_workers` = `burn_rate × headroom_factor` converted to workers via
+  per-worker IP yield (keeps production ≥ burn × headroom; ≈1200 IPs/hour at Q6).
 
 **Hysteresis (avoid oscillation):**
 - Scale-UP triggers when `clean < LOW` (or projected `clean - burn_rate×lag < LOW`).
 - Scale-DOWN triggers only when `clean > HIGH` sustained for N ticks.
 - Never flap between LOW/HIGH: once ramping to HIGH, stay ramped until HIGH reached.
 
-**Idle behavior:** when the broker serves no traffic AND `clean >= HIGH`,
-`target_workers → steady_state` (or 0 if pool is full and stable). Listeners for
-idle nodes are released; RAM returns to baseline. No fixed concurrency is ever
-held at idle.
+**Idle behavior:** scale to zero ONLY when the broker serves no traffic AND
+`clean >= HIGH` (pool full + no demand). Listeners for idle nodes are released;
+RAM returns to baseline. No fixed concurrency is ever held at idle. When
+`clean < LOW` (pool draining or empty), harvesting MUST run — never scale to zero
+while the pool needs refilling.
 
 **Burst behavior:** on a traffic spike (burn_rate jumps), the controller ramps
 workers up within one tick (5s) toward `burn_rate × headroom`, so the pool never
