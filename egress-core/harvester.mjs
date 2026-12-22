@@ -151,7 +151,7 @@ async function main() {
   // 1. Ingest + dedupe candidates.
   log(`ingesting sources: ${args.sources.join(", ")}`);
   const ing = ingestSources(args.sources, { limit: args.limit || undefined, skip: args.skip || 0 });
-  log(`ingest: total=${ing.total} duplicates=${ing.duplicates} unique=${ing.candidates.length}`);
+  log(`ingest: total=${ing.total} duplicates=${ing.duplicates} unsupported(ss)=${ing.unsupported} unique=${ing.candidates.length}`);
   if (ing.candidates.length === 0) {
     log("no candidates; nothing to harvest");
     return;

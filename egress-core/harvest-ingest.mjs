@@ -55,6 +55,11 @@ export function nodeNameFor(uri, index) {
   return h ? `cand-${h.slice(0, 16)}` : `cand-${index}`;
 }
 
+// mihomo cannot load ss:// (Shadowsocks 2022) URIs from a file provider — it
+// silently drops them, so they can never be screened. Skip them at ingest and
+// count them separately so the live/quota ratios reflect only loadable configs.
+const UNSUPPORTED_SCHEMES = new Set(["ss"]);
+
 // Parse a source file into { uri, name } candidates, deduped by config hash.
 export function ingestSource(filePath, { seenHashes } = {}) {
   const seen = seenHashes ?? new Set();
@@ -63,16 +68,22 @@ export function ingestSource(filePath, { seenHashes } = {}) {
   try {
     text = fs.readFileSync(filePath, "utf8");
   } catch (e) {
-    return { candidates: out, error: String(e), duplicates: 0, total: 0 };
+    return { candidates: out, error: String(e), duplicates: 0, total: 0, unsupported: 0 };
   }
   const lines = text.split(/\r?\n/);
   let duplicates = 0;
   let total = 0;
+  let unsupported = 0;
   let index = 0;
   for (const raw of lines) {
     const line = raw.trim();
     if (!line || line.startsWith("#")) continue;
     total++;
+    const schemeMatch = line.match(/^([a-z0-9]+):\/\//i);
+    if (schemeMatch && UNSUPPORTED_SCHEMES.has(schemeMatch[1].toLowerCase())) {
+      unsupported++;
+      continue;
+    }
     const h = configHash(line);
     if (!h) continue;
     if (seen.has(h)) {
@@ -83,7 +94,7 @@ export function ingestSource(filePath, { seenHashes } = {}) {
     out.push({ uri: line, name: nodeNameFor(line, index), hash: h });
     index++;
   }
-  return { candidates: out, duplicates, total };
+  return { candidates: out, duplicates, total, unsupported };
 }
 
 // Ingest multiple sources, deduped across all of them by config hash.
@@ -92,10 +103,12 @@ export function ingestSources(filePaths, options = {}) {
   const all = [];
   let duplicates = 0;
   let total = 0;
+  let unsupported = 0;
   for (const p of filePaths) {
     const r = ingestSource(p, { seenHashes: seen });
     duplicates += r.duplicates;
     total += r.total;
+    unsupported += r.unsupported ?? 0;
     all.push(...r.candidates);
     if (options.limit && all.length >= options.skip + options.limit) break;
   }
@@ -103,7 +116,7 @@ export function ingestSources(filePaths, options = {}) {
   // scan a fresh slice of the pool instead of re-screening the same head.
   const sliced = options.skip ? all.slice(options.skip) : all;
   if (options.limit) sliced.length = Math.min(sliced.length, options.limit);
-  return { candidates: sliced, duplicates, total, skip: options.skip ?? 0 };
+  return { candidates: sliced, duplicates, total, unsupported, skip: options.skip ?? 0 };
 }
 
 function parseArgs(argv) {

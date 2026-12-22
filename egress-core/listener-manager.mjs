@@ -147,16 +147,45 @@ export function createListenerManager(options = {}) {
     }
     if (toAdd.length > 0) {
       fs.appendFileSync(providerPath, toAdd.join("\n") + "\n");
+      const r = await ctrl("PUT", `/providers/proxies/${providerName}`);
+      if (!r.ok) throw new Error(`provider refresh failed: HTTP ${r.status} ${r.text}`);
     }
-    const r = await ctrl("PUT", `/providers/proxies/${providerName}`);
-    if (!r.ok) throw new Error(`provider refresh failed: HTTP ${r.status} ${r.text}`);
-    return { refreshed: true, added: toAdd.length };
+    // No append -> no reload needed. Refreshing on every claim (even when the
+    // node is already loaded) causes reload churn that makes concurrent binds
+    // fail with "proxy not exist".
+    return { refreshed: toAdd.length > 0, added: toAdd.length };
+  }
+
+  // Wait until a node is actually present in the loaded provider (mihomo loads
+  // a provider refresh asynchronously; binding before it finishes returns
+  // "proxy not exist"). Polls /proxies/{group} allCandidates until the node
+  // appears or the deadline passes.
+  async function waitForNodeInProvider(group, nodeName, timeoutMs = 4000) {
+    const deadline = Date.now() + timeoutMs;
+    for (; ;) {
+      const r = await ctrl("GET", `/proxies/${group}?include=all`);
+      if (r.ok) {
+        try {
+          const data = JSON.parse(r.text);
+          const all = data.allCandidates ?? data.all ?? [];
+          if (Array.isArray(all) && all.includes(nodeName)) return true;
+        } catch { /* fall through to retry */ }
+      }
+      if (Date.now() >= deadline) return false;
+      await new Promise((res) => setTimeout(res, 100));
+    }
   }
 
   // Bind a node to a specific slot group (live, no restart).
   async function bindSlotNode(index, nodeName) {
     const slot = slotState.get(index);
     if (!slot) throw new Error(`slot ${index} out of range (0..${slots - 1})`);
+    // Wait for the provider reload to surface the node before binding, so a
+    // concurrent/async mihomo load cannot make the selector return "proxy not exist".
+    const present = await waitForNodeInProvider(slot.group, nodeName);
+    if (!present) {
+      throw new Error(`node ${nodeName} not present in provider ${providerName} after refresh (group ${slot.group})`);
+    }
     const r = await ctrl("PUT", `/proxies/${slot.group}`, { name: nodeName });
     if (!r.ok) throw new Error(`bind slot ${index} (${slot.group}) to ${nodeName} failed: HTTP ${r.status} ${r.text}`);
     slot.node = nodeName;
