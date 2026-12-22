@@ -24,10 +24,14 @@ socket mihomo dials is marked and forced through throne-tun.
 proxy (scan.mjs:54-58 preFilterConnect uses options.proxy; judge.mjs:503 sends
 x-native-proxy). The broker mihomo (18892/18893) is the one with routing-mark,
 so candidate connections egress via Throne's IP.
-IMPLICATION: the "~95% dead" candidates are dead DESPITE the Throne path, so
-they are genuinely dead configs, not ISP drops. The ISP-drop concern is already
-handled by the Throne first-hop design. Any future non-mihomo dialer (e.g. a
-direct-dial judge) MUST also route via Throne or it will see false deaths.
+IMPLICATION: Throne path is CONFIRMED (candidate connections egress via the
+Throne exit IP, not the ISP IP), so the ISP-drop concern is already handled by
+the Throne first-hop design. HOWEVER the dead-rate is NOT yet measured per
+candidate: preFilterConnect has no node arg and probes the single globally
+selected exit (see NOTE 4), so "failed=81/100" cannot prove configs are
+genuinely dead. Dead-rate stays UNMEASURED until each candidate has its own
+endpoint. Any future non-mihomo dialer MUST also route via Throne or it will
+see false deaths.
 
 --------------------------------------------------------------------------------
 NOTE 2 — Selector race is a design problem, concurrency is the key
@@ -164,17 +168,63 @@ CORRECTIONS TO MY EARLIER CLAIMS (recorded so they are not repeated)
    treated as PER-IP. Design toward per-IP burn + harvester volume, NOT a
    shared-credential ceiling.
 2. "~0 clean IPs/min fill rate" — measured from batches #16-21, which all ran
-   AFTER the 00:38:55Z quota event; NOT a healthy fill rate. Healthy pre-quota
-   rate from batch #1: [VERIFIED] 00:37:20->00:38:29, judged=19 clean=16
-   burned=0 failed=81 selected=100 => ~16 clean / ~69s ~= 14 clean IPs/min at
-   concurrency 1 (and that is with the broken per-candidate pre-filter). Batches
-   #2-#7 show clean=0-5 as the credential began to exhaust. A true steady-state
-   fill rate needs a post-reset run at high concurrency.
+   AFTER the 00:38:55Z quota event; NOT a healthy fill rate. The only pre-quota
+   datapoint is batch #1 [VERIFIED]: 00:37:20->00:38:29, judged=19 clean=16
+   burned=0 failed=81 selected=100 => ~16 clean / ~69s ~= 14 clean IPs/min.
+   NOTE: batch #1 ran under the --concurrency 8 restart (limit=100); the
+   earlier concurrency-1 log (00:33-00:37, limit=50) was overwritten, so NO
+   concurrency-1 fill rate is [VERIFIED]. Batches #2-#7 show clean=0-5, but the
+   cause is NOT "credential exhaust" (quota is per-IP, see Correction #1) — it
+   is unmeasured until per-candidate endpoints exist. A true steady-state fill
+   rate needs a post-reset run at high concurrency.
 3. "Direct-dial via bare node endpoint" — WRONG (see NOTE 3): endpoints are not
    HTTP proxies; the per-candidate path is a local proxy endpoint per candidate.
 4. "Lean on parallel pre-filter to cull dead" — WRONG as-is: pre-filter probes
    the single global exit, not per-candidate (see NOTE 4). Must be per-candidate
    endpoint first.
+
+--------------------------------------------------------------------------------
+NOTE 5 — Buffer is not throughput; harvest headroom is mandatory
+--------------------------------------------------------------------------------
+USER: "an quick note, we shouldt relys on big storage of clean IPs, the 1K-3K
+is good, but system must make more that what 500 RPM neededs, i mean this 1K
+3K is just to make sure we have IPs in the hand ready for use so we dont make
+ttft high for scaping an node when that session id is now. but it dont mean that
+an buffer can solve the throughput, no matter of how much we buffer they
+sometimes slowly decays and most importantly if we use more that what gets into
+the pool, pool getts empty (so now we are talking about constant 500 rpms,
+nearly 600 clean IPs an hour, i know at the end of that hour the old thing that
+got 429 will came back and we can use them and its like an loop, but becuase of
+decay its essential to have an system that can make harvest these IPs not just
+loop them, i mean loop helps (thing that got 429 will become useable again) us
+so much, but on a system that constantly must answers 500 RPM things like
+downtime and throttling and... arent allowed at all, so having headroom (on both
+buffers and headroom on rates, because in real usecase usually everything
+happens as worst they can) is way better that getting into problem"
+
+ANSWER: AGREED — this reframes the target from "stockpile" to "sustainable
+production rate + headroom." Facts that shape it:
+
+  * Burn math: [VERIFIED] constant 500 RPM with per-IP quota means ~500 exits
+    consumed per hour worst-case (1 request each before 429). The user's "~600
+    clean IPs/hour" matches this order. A 1K-3K buffer therefore covers only
+    ~1.5-5 hours of worst-case burn — a buffer, NOT a solution.
+  * Decay/loop: [VERIFIED] burned entries return via TTL (burned TTL 1h,
+    lib.mjs DEFAULT_TTLS), so 429'd IPs do come back — but ONLY after TTL, and
+    decay means some never return cleanly. Looping alone cannot guarantee zero
+    downtime; the harvester must OUT-PRODUCE the burn continuously.
+  * Headroom requirement: production rate must exceed consumption rate with
+    margin (worst-case assumption), on BOTH buffer depth AND rate. If
+    harvest_rate < burn_rate, the pool drains regardless of buffer size.
+  * TTFT guard: the 1K-3K ready pool exists so a session never waits to scrape
+    a fresh node (keeps TTFT low); it is a latency buffer, not a throughput
+    fix. These are two separate subsystems: (a) ready-pool latency buffer,
+    (b) continuous harvester with rate headroom.
+
+  IMPLICATION FOR DESIGN: the harvester is a first-class continuous producer,
+  not a backfill-on-empty job. Sizing must be: harvest_rate >= burn_rate *
+  headroom_factor (headroom_factor > 1, worst-case). Buffer depth (1K-3K) is
+  chosen separately for TTFT, not for throughput survival.
 
 --------------------------------------------------------------------------------
 TARGET (user's stated goal)
