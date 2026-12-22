@@ -54,8 +54,10 @@ function parseArgs(argv) {
     interval: DEFAULT_INTERVAL_MS,
     maxWorkers: 64,
     once: false,
+    continuous: false,
     limit: 0,
     skip: 0,
+    stateFile: "",
     mergePool: "",
     low: 1000,
     high: 3000,
@@ -75,6 +77,8 @@ function parseArgs(argv) {
     else if (a === "--interval") args.interval = Number(argv[++i]);
     else if (a === "--max-workers") args.maxWorkers = Number(argv[++i]);
     else if (a === "--once") args.once = true;
+    else if (a === "--continuous") args.continuous = true;
+    else if (a === "--state-file") args.stateFile = argv[++i];
     else if (a === "--limit") args.limit = Number(argv[++i]);
     else if (a === "--skip") args.skip = Number(argv[++i]);
     else if (a === "--low") args.low = Number(argv[++i]);
@@ -104,6 +108,25 @@ function savePool(path, pool) {
   pool.updatedAt = nowIso();
   const tmp = `${path}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(pool, null, 2) + "\n");
+  fs.renameSync(tmp, path);
+}
+
+// Persistent cursor state so a continuous run resumes where it left off
+// instead of re-screening the same head. Shape: { cursor, updatedAt }.
+function loadState(path) {
+  try {
+    const d = JSON.parse(fs.readFileSync(path, "utf8"));
+    if (d && typeof d === "object" && Number.isFinite(d.cursor)) return d;
+  } catch {
+    // fall through
+  }
+  return { cursor: 0, updatedAt: nowIso() };
+}
+
+function saveState(path, state) {
+  state.updatedAt = nowIso();
+  const tmp = `${path}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(state) + "\n");
   fs.renameSync(tmp, path);
 }
 
@@ -148,9 +171,13 @@ function countClean(pool) {
 async function main() {
   const args = parseArgs(process.argv.slice(2));
 
-  // 1. Ingest + dedupe candidates.
+  // 1. Ingest + dedupe candidates. Continuous mode ingests the FULL loadable
+  // pool (ss excluded) and advances a persisted cursor across it; one-shot mode
+  // uses --limit/--skip for a single slice.
   log(`ingesting sources: ${args.sources.join(", ")}`);
-  const ing = ingestSources(args.sources, { limit: args.limit || undefined, skip: args.skip || 0 });
+  const ing = args.continuous
+    ? ingestSources(args.sources, {})
+    : ingestSources(args.sources, { limit: args.limit || undefined, skip: args.skip || 0 });
   log(`ingest: total=${ing.total} duplicates=${ing.duplicates} unsupported(ss)=${ing.unsupported} unique=${ing.candidates.length}`);
   if (ing.candidates.length === 0) {
     log("no candidates; nothing to harvest");
@@ -223,13 +250,16 @@ async function main() {
     maxWorkers: Math.min(args.maxWorkers, args.slots),
   });
 
-  // 4. Pool state.
+  // 4. Pool state + cursor. Continuous mode persists the cursor in a state
+  // file so a restart resumes where it left off; one-shot starts at --skip.
   const pool = loadPool(args.out);
   // Seed seenExitIps from existing pool entries so we do not re-add covered IPs.
   for (const e of Object.values(pool.nodes)) if (e.ip) seenExitIps.add(e.ip);
 
-  let cursor = 0;
+  const state = args.continuous && args.stateFile ? loadState(args.stateFile) : { cursor: args.skip || 0 };
+  let cursor = Math.min(state.cursor, ing.candidates.length);
   const burnedIps = new Map(); // exit_ip -> refuseUntil (retry_after memory)
+  let cleanThisRun = 0;
 
   function recordVerdict(v) {
     if (v.verdict === "clean" && v.exitIp) {
@@ -242,15 +272,20 @@ async function main() {
         ttlMs: 6 * 60 * 60 * 1000,
         model: args.model,
       };
+      cleanThisRun++;
     } else if (v.verdict === "burned" && v.exitIp) {
       const refuseMs = v.retryAfter ? Number(v.retryAfter) * 1000 : 60 * 60 * 1000;
       burnedIps.set(v.exitIp, Date.now() + refuseMs);
     }
   }
 
+  // Screen UP TO n candidates this tick (not the whole pool). Bounding the
+  // batch is what lets clean IPs persist + merge into the broker promptly
+  // instead of sitting unsaved until a full-pool pass completes.
   async function runWorkers(n) {
-    const workers = Array.from({ length: Math.min(n, ing.candidates.length - cursor) }, async () => {
-      while (cursor < ing.candidates.length) {
+    const limit = Math.min(cursor + n, ing.candidates.length);
+    const workers = Array.from({ length: Math.min(n, limit - cursor) }, async () => {
+      while (cursor < limit) {
         const cand = ing.candidates[cursor++];
         try {
           const v = await judge.judge(cand);
@@ -267,34 +302,55 @@ async function main() {
     await Promise.all(workers);
   }
 
-  // Control loop.
+  // Persist the cursor and flush the pool + broker merge. Returns true when the
+  // whole candidate pool has been screened (caller decides whether to wrap).
+  function persist() {
+    savePool(args.out, pool);
+    if (args.continuous && args.stateFile) saveState(args.stateFile, { cursor });
+    if (args.mergePool) {
+      const m = mergeCleanInto(args.mergePool, pool);
+      if (m > 0) log(`merged ${m} clean exits into broker pool ${args.mergePool}`);
+    }
+  }
+
+  // Control loop. One tick screens up to `target` candidates, persists the
+  // cursor, and merges clean exits into the broker pool.
   const tick = async () => {
     const clean = countClean(pool);
     // burnRate/demand are 0 in this standalone harness (no broker traffic yet);
     // a real deployment feeds these from broker metrics.
     const decision = scaler.tick({ clean, burnRatePerHour: 0, demand: clean < args.low ? 1 : 0 });
-    log(`tick: clean=${clean} target=${decision.target} (${decision.reason})`);
+    log(`tick: clean=${clean} target=${decision.target} cursor=${cursor}/${ing.candidates.length} (${decision.reason})`);
     if (decision.target === 0) {
       log("idle: scaling to zero");
-      savePool(args.out, pool);
-      if (args.mergePool) {
-        const m = mergeCleanInto(args.mergePool, pool);
-        log(`merged ${m} clean exits into broker pool ${args.mergePool}`);
-      }
+      persist();
       return;
     }
     await runWorkers(decision.target);
-    savePool(args.out, pool);
-    log(`saved pool: clean=${countClean(pool)} total=${Object.keys(pool.nodes).length}`);
-    if (args.mergePool) {
-      const m = mergeCleanInto(args.mergePool, pool);
-      if (m > 0) log(`merged ${m} clean exits into broker pool ${args.mergePool}`);
+    persist();
+    log(`saved pool: clean=${countClean(pool)} total=${Object.keys(pool.nodes).length} cleanThisRun=${cleanThisRun}`);
+    // Continuous mode: when the whole candidate pool has been screened, wrap the
+    // cursor back to 0 so the run keeps producing (fresh proxies rotate in over
+    // time; a wrapped pass can surface IPs that recovered or were misjudged).
+    if (args.continuous && cursor >= ing.candidates.length) {
+      log(`pool exhausted (${ing.candidates.length} screened, ${cleanThisRun} clean) — wrapping cursor to 0`);
+      cursor = 0;
+      cleanThisRun = 0;
+      if (args.stateFile) saveState(args.stateFile, { cursor });
     }
   };
 
   if (args.once) {
     await tick();
     return;
+  }
+  // Continuous mode runs ticks back-to-back (no idle gap) so it keeps hunting
+  // for clean IPs; the interval only paces the legacy non-continuous loop.
+  if (args.continuous) {
+    for (; ;) {
+      await tick();
+      await new Promise((r) => setTimeout(r, args.interval));
+    }
   }
   await tick();
   setInterval(tick, args.interval);
