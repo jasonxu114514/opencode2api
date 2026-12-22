@@ -205,10 +205,11 @@ happens as worst they can) is way better that getting into problem"
 ANSWER: AGREED — this reframes the target from "stockpile" to "sustainable
 production rate + headroom." Facts that shape it:
 
-  * Burn math: [VERIFIED] constant 500 RPM with per-IP quota means ~500 exits
-    consumed per hour worst-case (1 request each before 429). The user's "~600
-    clean IPs/hour" matches this order. A 1K-3K buffer therefore covers only
-    ~1.5-5 hours of worst-case burn — a buffer, NOT a solution.
+  * Burn math: [ARITHMETIC] 500 RPM = 30,000 req/hour. At the observed ~40-50
+    req/IP before per-IP 429 (500 RPM run: ~450 attempts / 11 exits ~= 41),
+    that is ~600-750 exits burned/hour. A 1K-3K buffer therefore covers only
+    ~1.3-5 hours of burn — a buffer, NOT a solution. (Not [VERIFIED]: this is
+    arithmetic from observed req/IP, not source-verified.)
   * Decay/loop: [VERIFIED] burned entries return via TTL (burned TTL 1h,
     lib.mjs DEFAULT_TTLS), so 429'd IPs do come back — but ONLY after TTL, and
     decay means some never return cleanly. Looping alone cannot guarantee zero
