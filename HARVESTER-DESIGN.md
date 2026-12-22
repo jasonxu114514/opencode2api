@@ -311,6 +311,24 @@ per-node listeners (Q11), "scaling workers" = adding/removing listeners + judge
 tasks against that one process. RAM stays ~constant (hundreds of MB) whether 10
 or 1000 listeners are active — the auto-scale is about *work*, not memory churn.
 
+**Implementation (BUILT + VERIFIED, `egress-core/auto-scale.mjs`):** pure module,
+no I/O. `createAutoScaler({low,high,headroom,maxWorkers,k,ramp,yieldPerWorkerPerHour,
+scaleDownSustainTicks,idleScaleToZero}).tick({clean,burnRatePerHour,demand})` returns
+`{target, reason, steady, deficit}`. Verified control law:
+- idle + pool full + no demand → **target 0** (scale to zero). ✅
+- serving + pool full → steady-state replacement. ✅
+- below floor → burst proportional to deficit (capped at maxWorkers). ✅
+- hysteresis holds the previous target on recovery (no flapping). ✅
+- `projectedClean(clean, burnRate, seconds)` for predictive scale-up. ✅
+
+**CALIBRATION NEEDED:** `yieldPerWorkerPerHour` (default 20) is a placeholder —
+it sets `steady = burn × headroom / yield`. At burn=650/hr, headroom=2, yield=20 →
+steady=65 (hits the 64 cap). The real per-worker clean-IP yield MUST be measured
+from actual harvest throughput (clean IPs produced per worker-hour) before the
+steady-state sizing is meaningful. Until then, steady-state saturates the cap,
+which is safe (over-produces) but not minimal. Calibrate after the harvest
+pipeline runs at scale.
+
 ---
 
 ## 4. Database (Q2) — schema sketch
