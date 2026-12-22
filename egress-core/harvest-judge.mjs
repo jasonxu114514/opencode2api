@@ -99,12 +99,37 @@ export function createHarvestJudge(options = {}) {
   if (!lm) throw new Error("listenerManager is required");
   const model = options.model ?? DEFAULT_MODEL;
   const brokerUrl = options.brokerUrl ?? "http://127.0.0.1:18790";
-  const seenExitIps = options.seenExitIps ?? new Set();
+  // seenExitIps may be a Set (legacy) or a Map<ip, expiresAtMs> (TTL-aware).
+  // A TTL map lets an exit IP age out so a wrapped continuous run can re-test
+  // it after its pool TTL lapses (quota can recover; a stale "seen" must not
+  // block re-detection forever).
+  const seenExitIps = options.seenExitIps ?? new Map();
+  const seenTtlMs = options.seenTtlMs ?? 6 * 60 * 60 * 1000;
+
+  function isSeen(ip) {
+    if (seenExitIps instanceof Map) {
+      const exp = seenExitIps.get(ip);
+      if (exp === undefined) return false;
+      if (Date.now() >= exp) {
+        seenExitIps.delete(ip); // aged out -> no longer seen
+        return false;
+      }
+      return true;
+    }
+    return seenExitIps.has(ip);
+  }
+  function markSeen(ip) {
+    if (seenExitIps instanceof Map) seenExitIps.set(ip, Date.now() + seenTtlMs);
+    else seenExitIps.add(ip);
+  }
+  function resetSeen() {
+    if (seenExitIps instanceof Map) seenExitIps.clear();
+    else if (typeof seenExitIps.clear === "function") seenExitIps.clear();
+  }
 
   if (!lm || typeof lm.claim !== "function") {
     throw new Error("listenerManager.claim is required");
   }
-
   // Judge one candidate through a freshly claimed slot. Returns a verdict record.
   async function judge({ uri, name }) {
     let slot = null;
@@ -116,10 +141,11 @@ export function createHarvestJudge(options = {}) {
         return { name, verdict: "unknown", stage: "exit-ip", error: ip.error, slot: slot.index };
       }
       // Same-exit-IP collapse: a duplicate exit IP adds nothing to the pool.
-      if (seenExitIps.has(ip.ip)) {
+      // TTL-aware: an aged-out IP is re-testable (quota can recover).
+      if (isSeen(ip.ip)) {
         return { name, verdict: "duplicate-ip", stage: "exit-ip", exitIp: ip.ip, slot: slot.index };
       }
-      seenExitIps.add(ip.ip);
+      markSeen(ip.ip);
       // 3. quota judge.
       const q = await quotaJudge(slot.port, model, brokerUrl);
       return {
@@ -161,5 +187,5 @@ export function createHarvestJudge(options = {}) {
     return results;
   }
 
-  return { judge, judgeBatch, probeExitIp, quotaJudge };
+  return { judge, judgeBatch, probeExitIp, quotaJudge, resetSeen };
 }

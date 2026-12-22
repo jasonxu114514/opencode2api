@@ -234,7 +234,9 @@ async function main() {
   const ready = await lm.ensureReady({ waitProviderMs: 8000 });
   log(`listener manager ready: ${JSON.stringify(ready)}`);
 
-  const seenExitIps = new Set();
+  // TTL-aware seen set (Map<ip, expiresAtMs>) so an exit IP ages out and a
+  // wrapped continuous run can re-test it after its pool TTL lapses.
+  const seenExitIps = new Map();
   const judge = createHarvestJudge({
     listenerManager: lm,
     model: args.model,
@@ -254,7 +256,13 @@ async function main() {
   // file so a restart resumes where it left off; one-shot starts at --skip.
   const pool = loadPool(args.out);
   // Seed seenExitIps from existing pool entries so we do not re-add covered IPs.
-  for (const e of Object.values(pool.nodes)) if (e.ip) seenExitIps.add(e.ip);
+  // Seed the TTL expiry from each entry's verifiedAt + ttlMs so already-expired
+  // pool entries do not permanently block re-detection.
+  for (const e of Object.values(pool.nodes)) {
+    if (!e.ip) continue;
+    const exp = Date.parse(e.verifiedAt || "") + (e.ttlMs ?? 0);
+    seenExitIps.set(e.ip, Number.isFinite(exp) ? exp : Date.now() + 6 * 60 * 60 * 1000);
+  }
 
   const state = args.continuous && args.stateFile ? loadState(args.stateFile) : { cursor: args.skip || 0 };
   let cursor = Math.min(state.cursor, ing.candidates.length);
@@ -336,6 +344,9 @@ async function main() {
       log(`pool exhausted (${ing.candidates.length} screened, ${cleanThisRun} clean) — wrapping cursor to 0`);
       cursor = 0;
       cleanThisRun = 0;
+      // Reset the seen set so a wrapped pass can re-test IPs whose quota may
+      // have recovered (the TTL map also ages entries out on its own).
+      judge.resetSeen();
       if (args.stateFile) saveState(args.stateFile, { cursor });
     }
   };
