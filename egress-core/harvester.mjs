@@ -55,6 +55,7 @@ function parseArgs(argv) {
     maxWorkers: 64,
     once: false,
     limit: 0,
+    skip: 0,
     mergePool: "",
     low: 1000,
     high: 3000,
@@ -75,6 +76,7 @@ function parseArgs(argv) {
     else if (a === "--max-workers") args.maxWorkers = Number(argv[++i]);
     else if (a === "--once") args.once = true;
     else if (a === "--limit") args.limit = Number(argv[++i]);
+    else if (a === "--skip") args.skip = Number(argv[++i]);
     else if (a === "--low") args.low = Number(argv[++i]);
     else if (a === "--high") args.high = Number(argv[++i]);
     else if (a === "--headroom") args.headroom = Number(argv[++i]);
@@ -148,7 +150,7 @@ async function main() {
 
   // 1. Ingest + dedupe candidates.
   log(`ingesting sources: ${args.sources.join(", ")}`);
-  const ing = ingestSources(args.sources, { limit: args.limit || undefined });
+  const ing = ingestSources(args.sources, { limit: args.limit || undefined, skip: args.skip || 0 });
   log(`ingest: total=${ing.total} duplicates=${ing.duplicates} unique=${ing.candidates.length}`);
   if (ing.candidates.length === 0) {
     log("no candidates; nothing to harvest");

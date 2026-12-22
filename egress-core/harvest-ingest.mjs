@@ -97,10 +97,13 @@ export function ingestSources(filePaths, options = {}) {
     duplicates += r.duplicates;
     total += r.total;
     all.push(...r.candidates);
-    if (options.limit && all.length >= options.limit) break;
+    if (options.limit && all.length >= options.skip + options.limit) break;
   }
-  if (options.limit) all.length = Math.min(all.length, options.limit);
-  return { candidates: all, duplicates, total };
+  // Apply skip offset: advance past the first `skip` candidates so a run can
+  // scan a fresh slice of the pool instead of re-screening the same head.
+  const sliced = options.skip ? all.slice(options.skip) : all;
+  if (options.limit) sliced.length = Math.min(sliced.length, options.limit);
+  return { candidates: sliced, duplicates, total, skip: options.skip ?? 0 };
 }
 
 function parseArgs(argv) {
