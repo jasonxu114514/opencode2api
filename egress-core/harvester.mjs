@@ -111,16 +111,21 @@ function savePool(path, pool) {
   fs.renameSync(tmp, path);
 }
 
-// Persistent cursor state so a continuous run resumes where it left off
-// instead of re-screening the same head. Shape: { cursor, updatedAt }.
+// Persistent cursor + burned-IP state so a continuous run resumes where it
+// left off AND does not re-judge exit IPs whose free quota is already
+// exhausted. Re-judging a burned IP sends a real inference that wastes that
+// IP's remaining quota and time. Shape: { cursor, burned: {ip: expireMs}, updatedAt }.
 function loadState(path) {
   try {
     const d = JSON.parse(fs.readFileSync(path, "utf8"));
-    if (d && typeof d === "object" && Number.isFinite(d.cursor)) return d;
+    if (d && typeof d === "object" && Number.isFinite(d.cursor)) {
+      if (!d.burned || typeof d.burned !== "object") d.burned = {};
+      return d;
+    }
   } catch {
     // fall through
   }
-  return { cursor: 0, updatedAt: nowIso() };
+  return { cursor: 0, burned: {}, updatedAt: nowIso() };
 }
 
 function saveState(path, state) {
@@ -264,9 +269,19 @@ async function main() {
     seenExitIps.set(e.ip, Number.isFinite(exp) ? exp : Date.now() + 6 * 60 * 60 * 1000);
   }
 
-  const state = args.continuous && args.stateFile ? loadState(args.stateFile) : { cursor: args.skip || 0 };
+  const state = args.continuous && args.stateFile ? loadState(args.stateFile) : { cursor: args.skip || 0, burned: {} };
   let cursor = Math.min(state.cursor, ing.candidates.length);
-  const burnedIps = new Map(); // exit_ip -> refuseUntil (retry_after memory)
+  // exit_ip -> refuseUntil. Seeded from persisted state so a restart does not
+  // re-judge IPs whose free quota is already exhausted (each re-judge is a real
+  // inference that wastes quota + time).
+  const burnedIps = new Map();
+  const nowMs = Date.now();
+  for (const [ip, exp] of Object.entries(state.burned || {})) {
+    if (Number.isFinite(exp) && exp > nowMs) burnedIps.set(ip, exp);
+  }
+  // Seed the seen set with still-burned IPs so the judge collapses them without
+  // spending a quota probe.
+  for (const ip of burnedIps.keys()) seenExitIps.set(ip, burnedIps.get(ip));
   let cleanThisRun = 0;
 
   function recordVerdict(v) {
@@ -314,7 +329,13 @@ async function main() {
   // whole candidate pool has been screened (caller decides whether to wrap).
   function persist() {
     savePool(args.out, pool);
-    if (args.continuous && args.stateFile) saveState(args.stateFile, { cursor });
+    if (args.continuous && args.stateFile) {
+      // Persist still-valid burned IPs so a restart does not re-judge them.
+      const now = Date.now();
+      const burned = {};
+      for (const [ip, exp] of burnedIps) if (exp > now) burned[ip] = exp;
+      saveState(args.stateFile, { cursor, burned });
+    }
     if (args.mergePool) {
       const m = mergeCleanInto(args.mergePool, pool);
       if (m > 0) log(`merged ${m} clean exits into broker pool ${args.mergePool}`);
