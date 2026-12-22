@@ -2824,8 +2824,9 @@ type upstreamStatusError struct {
 	ContentType string
 	RetryAfter  string
 	// QuotaExhausted marks a 429 caused by the credential's usage quota or
-	// billing state: every clean exit shares it, so the broker fails fast
-	// instead of burning exits. RateLimited marks a transient 429 that
+	// billing state. Contract: burn the exit until it gives nothing — each
+	// such 429 burns the lease's node for the reported retry window and
+	// rotates to the next exit. RateLimited marks a transient 429 that
 	// warrants bounded rotation.
 	QuotaExhausted bool
 	RateLimited    bool
