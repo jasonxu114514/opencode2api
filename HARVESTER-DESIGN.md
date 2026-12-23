@@ -411,3 +411,128 @@ All five original open questions are resolved (see §1 table Q1–Q9):
 - Not changing the broker's core routing beyond session→node rotation.
 - Not implementing yet — approval required first (Q5).
 - Not assuming a shared-credential quota ceiling (quota is per-IP).
+
+---
+
+## 9. Implementation status (updated 2026-12-23)
+
+The spec above is now **built and running**. What exists in `egress-core/`:
+
+| File | Role |
+|------|------|
+| `harvest-ingest.mjs` | INGEST + dedupe (exact config hash) + scheme allowlist (vless/vmess/trojan/hysteria2/hy2) + mihomo-poisonous filter |
+| `listener-manager.mjs` | Slot-pool over a single host-netns mihomo (claim/release/resize, batch-split provider load) |
+| `harvest-judge.mjs` | Per-candidate screen: exit-IP probe → same-IP collapse → quota judge |
+| `auto-scale.mjs` | Watermark-driven concurrency, idle scale-to-zero |
+| `harvester.mjs` | Orchestrator: ingest → listener-manager → judge → auto-scale loop; `--continuous`, `--merge-pool`, persisted cursor + burned-IP state |
+| `fetch-subscriptions.mjs` | Subscription-link fetcher (plain-text/base64/clash-yaml → deduped URIs) |
+| `subscription-pipeline.mjs` | Fetch subscriptions → harvest them (rich source path) |
+| `monitor.mjs` | 5-second egress debugger (see §10) |
+
+### Key verified facts
+- **Quota is egress-scoped (per exit IP), not account-wide.** Repo proof:
+  `internal/warp/pool.go:148`, `internal/config/config.go:91`. The remedy for a
+  burned exit is harvesting a fresh one, not waiting or subscribing.
+- **The broker is anonymous-only** (`Bearer public`); no account credential is
+  used to reach opencode.
+- **mihomo rejects the ENTIRE provider refresh (503) on any single unparseable
+  URI**, so the harvester batch-splits (bisect) around malformed configs instead
+  of letting one bad line kill the batch.
+- **~99% of static-harvest configs are dead** at the exit-IP probe; **~48% of
+  subscription links are alive** (~9 configs each), making subscriptions the
+  richer source.
+
+## 10. Harvester monitor
+
+`egress-core/monitor.mjs` is the live debugger. It samples every 5s (default)
+and prints a human-readable OVERVIEW plus a full JSON record.
+
+```sh
+# Live overview on stdout + JSONL record:
+node egress-core/monitor.mjs --interval 5000 --out /tmp/egress-monitor.jsonl
+
+# One-shot sample:
+node egress-core/monitor.mjs --once
+```
+
+### What it samples each tick
+| Collector | Source | Fields |
+|-----------|--------|--------|
+| `cleanExit` | clean-exit pool JSON | `clean`, `total`, `dead`, file age |
+| `judgment` | judgment-status.json | warm-pool counts (liveness/quota/router) |
+| `slots` | listener CLI | running/total slots |
+| `broker` | broker `/healthz` + `/v1/models` | reachable, model count |
+| `processes` | `pgrep` | mihomo count, native-free count |
+| `system` | `/proc/loadavg`, `/proc/meminfo` | load1, memAvailableKb |
+
+### Overview block (stdout)
+```
+=== EGRESS OVERVIEW <ts> (seq N) ===
+clean-exit : <clean>/<total> clean, <dead> dead (file age Ns)
+judgment   : <total> total (liveness=..., quota=..., router=...)
+slots      : <running>/<total> running
+broker     : UP (N models) | DOWN | unknown
+processes  : mihomo=N native-free=N
+system     : load1=N memAvailKB=N
+errors     : <collector: error>; ... | none
+```
+
+### Reading the monitor for harvester health
+- **`clean-exit` count rising** → the harvester is producing clean exits faster
+  than they burn. Target: keep `clean` above the broker's `--rate-rpm` demand.
+- **`clean-exit` file age** growing → the harvester stalled or the broker is not
+  merging; check the harvester log.
+- **`broker: DOWN`** → the engine is not serving; restart it (anonymous mode).
+- **`mihomo=N`** → each harvester run owns one mihomo; N should match the number
+  of active harvester processes (plus the broker's).
+- **`errors`** non-empty → a collector failed; the listed collector tells you
+  which subsystem is unhealthy.
+
+### Harvester run log (companion to the monitor)
+The harvester logs a funnel per tick to its log file:
+```
+ingest: total=N duplicates=N unsupported(ss)=N unique=N
+provider batch-load: N/N accepted (N malformed dropped; wave capped at N of N)
+screening N loadable candidates
+tick: clean=N target=N cursor=N/N (reason)
+verdict clean|burned|unknown <name> exit=<ip> stage=<stage> [err=...]
+saved pool: clean=N total=N cleanThisRun=N
+merged N clean exits into broker pool <path>
+```
+The `stage=` field is the funnel: `claim` (bind failed), `exit-ip` (dead proxy or
+duplicate IP), `quota` (reached the upstream judge). A healthy run has most
+candidates at `exit-ip` (dead) and a small tail at `quota` (live), with `clean`
+verdicts merging into the broker pool.
+
+## 11. Running the harvester (operations)
+
+### Static harvest (the 1.9M-config pool)
+```sh
+sudo node egress-core/harvester.mjs \
+  --source /home/gfardad/projects/great-proxy/harvest/discovered-20261217/configs.txt \
+  --continuous --slots 256 --max-workers 256 --batch-load-cap 4000 \
+  --broker http://127.0.0.1:18790 \
+  --out /tmp/harvest-pool.json \
+  --merge-pool /home/gfardad/.local/state/native-free/clean-exit.json \
+  --state-file /tmp/harvest-state.json
+```
+
+### Subscription harvest (richer source)
+```sh
+node egress-core/subscription-pipeline.mjs \
+  --links /home/gfardad/projects/great-proxy/harvest/discovered-20261217/subscriptions.txt \
+  --link-limit 2000 --slots 256 \
+  --broker http://127.0.0.1:18790 \
+  --merge-pool /home/gfardad/.local/state/native-free/clean-exit.json \
+  --continuous
+```
+
+### Notes
+- The harvester runs its OWN mihomo (controller `127.0.0.1:19930`, listener ports
+  `56800+`) — it does NOT touch the broker's mihomo or any user mihomo instance.
+- `--merge-pool` writes clean exits straight into the broker's live
+  `clean-exit.json`; the broker reloads on mtime change (no restart).
+- Burned exit IPs persist in `--state-file` so a restart does not re-judge them
+  (each re-judge is a real inference that wastes that IP's free quota).
+- Port safety: never use listener ports `52000-56702` (vpntest) or the broker's
+  controller/proxy ports.
