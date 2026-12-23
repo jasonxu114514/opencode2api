@@ -38,6 +38,40 @@ function log(...a) {
   console.error(`[${nowIso()}]`, ...a);
 }
 
+// Load a list of candidate URIs into the mihomo provider, using BATCH-SPLITTING
+// to survive malformed configs. mihomo rejects the ENTIRE provider refresh with
+// a 503 if ANY single URI is unparseable (one bad config kills the whole batch),
+// and harvested subscriptions always contain some. Instead of chasing every
+// poison class with regex filters, we bisect: write the batch, refresh, and if
+// it 503s, split in half and recurse — dropping only the lines that fail.
+// `lines` are provider file lines (URI with #name fragment).
+// Returns { accepted: string[] (lines mihomo loaded), dropped: number }.
+// The provider file is left holding exactly the accepted lines.
+async function loadProviderBatched(lm, providerName, lines) {
+  const accepted = [];
+  let dropped = 0;
+  async function tryLoad(batch) {
+    if (batch.length === 0) return;
+    lm.writeProvider(batch.join("\n") + "\n");
+    const r = await lm._ctrl("PUT", `/providers/proxies/${providerName}`);
+    if (r.ok) {
+      for (const l of batch) accepted.push(l);
+      return;
+    }
+    if (batch.length === 1) {
+      dropped++; // single poison line: drop it
+      return;
+    }
+    const mid = Math.floor(batch.length / 2);
+    await tryLoad(batch.slice(0, mid));
+    await tryLoad(batch.slice(mid));
+  }
+  await tryLoad(lines);
+  // Leave the provider file holding exactly the accepted set so binds resolve.
+  lm.writeProvider(accepted.length ? accepted.join("\n") + "\n" : "");
+  return { accepted, dropped };
+}
+
 function parseArgs(argv) {
   const args = {
     sources: [],
@@ -218,10 +252,10 @@ async function main() {
     configPath: harvestConfig,
     mihomoDir: harvestDir,
   });
-  fs.writeFileSync(
-    harvestProviderAbs,
-    ing.candidates.map((c) => lm.uriWithFragment(c.uri, c.name)).join("\n") + "\n",
-  );
+  // Start mihomo with an EMPTY provider, then batch-load candidates with
+  // bisecting (see loadProviderBatched). Writing all candidates up front would
+  // let ONE malformed URI 503 the entire initial provider load and stall startup.
+  lm.writeProvider("");
   // Provision the slot-pool config and (re)start the dedicated mihomo.
   fs.writeFileSync(harvestConfig, lm.renderSlotPoolConfig({ providerPath: harvestProviderRel }));
   log(`starting dedicated harvester mihomo (${args.slots} slots, ctrl ${harvestCtrl})...`);
@@ -241,6 +275,18 @@ async function main() {
   }
   const ready = await lm.ensureReady({ waitProviderMs: 8000 });
   log(`listener manager ready: ${JSON.stringify(ready)}`);
+
+  // Batch-load candidates into the provider, bisecting around malformed configs
+  // (mihomo 503s the whole batch on any single unparseable URI). Keep only the
+  // candidates mihomo actually accepted.
+  const candidateLines = ing.candidates.map((c) => lm.uriWithFragment(c.uri, c.name));
+  const { accepted, dropped } = await loadProviderBatched(lm, "egress", candidateLines);
+  log(`provider batch-load: ${accepted.length}/${candidateLines.length} accepted (${dropped} malformed dropped)`);
+  // Filter ing.candidates to those whose line was accepted, so workers only
+  // judge loadable configs.
+  const acceptedSet = new Set(accepted);
+  ing.candidates = ing.candidates.filter((c) => acceptedSet.has(lm.uriWithFragment(c.uri, c.name)));
+  log(`screening ${ing.candidates.length} loadable candidates`);
 
   // TTL-aware seen set (Map<ip, expiresAtMs>) so an exit IP ages out and a
   // wrapped continuous run can re-test it after its pool TTL lapses.

@@ -500,6 +500,15 @@ export function createListenerManager(options = {}) {
     groupName,
     slotPort,
     uriWithFragment,
+    // Write the provider file directly (used by the harvester's batch-splitting
+    // loader to bisect around malformed configs). mihomo reads the provider from
+    // its home dir (mihomoDir), and providerPath is relative to that dir, so
+    // resolve against mihomoDir — NOT the process CWD.
+    writeProvider: (text) => {
+      if (!providerPath) throw new Error("no providerPath configured");
+      const abs = mihomoDir ? `${mihomoDir}/${providerPath}` : providerPath;
+      fs.writeFileSync(abs, text);
+    },
   };
 }
 
