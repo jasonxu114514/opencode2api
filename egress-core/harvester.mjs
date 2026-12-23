@@ -815,8 +815,54 @@ async function main() {
       return { confirmed, requeued };
     }
 
+    // A pinned clean slot can die (free proxies are short-lived). Probe each
+    // pinned slot through its listener (ipify, no opencode quota spent) and
+    // release dead pins + drop their pool entries so the broker stops dialing
+    // them. Called between batches/idle every ~30s.
+    let lastPinHealth = 0;
+    async function checkPinnedHealth() {
+      if (pinnedSlots.size === 0) return;
+      const { execFile } = await import("node:child_process");
+      const { promisify } = await import("node:util");
+      const run = promisify(execFile);
+      const checks = [];
+      for (const [name, info] of pinnedSlots) {
+        const port = args.portBase + info.slot;
+        checks.push(
+          (async () => {
+            let ok = false;
+            try {
+              const { stdout } = await run(
+                "curl",
+                ["-s", "-m", "5", "-x", `socks5h://127.0.0.1:${port}`, "https://api64.ipify.org"],
+                { timeout: 7000, encoding: "utf8" }
+              );
+              const out = String(stdout).trim();
+              ok = /^\d{1,3}(\.\d{1,3}){3}$/.test(out) || (out.includes(":") && /^[0-9a-fA-F:]+$/.test(out));
+            } catch {
+              ok = false;
+            }
+            return { name, info, ok };
+          })()
+        );
+      }
+      const results = await Promise.all(checks);
+      for (const r of results) {
+        if (r.ok) continue;
+        pinnedSlots.delete(r.name);
+        pinnedLines.delete(r.name);
+        try { lm.release(r.info.slot); } catch { /* ignore */ }
+        removePoolEntryEverywhere(r.info.key);
+        log(`pin health: released dead pin ${r.name} (slot ${r.info.slot})`);
+      }
+    }
+
     for (; ;) {
       if (stopping) break; // signal handler exits; safety
+      if (pinnedSlots.size > 0 && Date.now() - lastPinHealth >= 30_000) {
+        lastPinHealth = Date.now();
+        await checkPinnedHealth();
+      }
       const lines = tail.readNew({ limit: args.batchSize });
       const fresh = [];
       let skippedUnsupported = 0;

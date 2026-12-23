@@ -21,7 +21,10 @@
 
 
 const DEFAULT_MODEL = "deepseek-v4.1-flash-free";
-const IP_ECHO_URL = "https://api.ipify.org";
+// Dual-stack echo (A + AAAA): a proxy with IPv6 outbound prefers IPv6 and
+// reports an IPv6 exit; IPv4-only exits still report IPv4. api.ipify.org is
+// A-only and would make IPv6-exit proxies look dead.
+const IP_ECHO_URL = "https://api64.ipify.org";
 const NATIVE_PROBE_TIMEOUT_MS = 20_000;
 // Dead free proxies stall the SOCKS probe until this cap; live ones usually
 // respond in <4s, but some slow-but-live probes were measured at ~4.9s. 6s
@@ -53,7 +56,9 @@ async function probeExitIp(port, timeoutMs = IP_PROBE_TIMEOUT_MS) {
       { timeout: timeoutMs + 2000, encoding: "utf8" },
     );
     const ip = String(stdout).trim();
-    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) return { ok: true, ip };
+    const isV4 = /^\d{1,3}(\.\d{1,3}){3}$/.test(ip);
+    const isV6 = ip.includes(":") && /^[0-9a-fA-F:]+$/.test(ip);
+    if (isV4 || isV6) return { ok: true, ip };
     return { ok: false, error: `non-IP response: ${ip.slice(0, 60)}` };
   } catch (e) {
     return { ok: false, error: String(e?.message || e) };
