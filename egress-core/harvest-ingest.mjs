@@ -68,10 +68,11 @@ export function nodeNameFor(uri, index) {
   return h ? `cand-${h.slice(0, 16)}` : `cand-${index}`;
 }
 
-// Schemes mihomo cannot load from a file provider. ss:// (Shadowsocks 2022) is
-// silently dropped; ssr:// and tuic:// are not supported by this mihomo build.
-// They can never be screened, so skip them at ingest.
-const UNSUPPORTED_SCHEMES = new Set(["ss", "ssr", "tuic"]);
+// Schemes mihomo CAN load from a file provider (allowlist). Everything else —
+// ss:// (Shadowsocks 2022, silently dropped), ssr://, tuic://, and non-proxy
+// lines like https://, anytls://, wireguard://, socks:// that appear in fetched
+// subscription output — is skipped at ingest so it can never reach the provider.
+const MIHOMO_SCHEMES = new Set(["vless", "vmess", "trojan", "hysteria2", "hy2"]);
 
 // A config is "mihomo-poisonous" if it makes mihomo reject the ENTIRE provider
 // refresh with HTTP 503 (one bad URI kills the whole batch; mihomo Meta has no
@@ -146,7 +147,9 @@ export function ingestSource(filePath, { seenHashes, limit } = {}) {
     if (!line || line.startsWith("#")) continue;
     total++;
     const schemeMatch = line.match(/^([a-z0-9]+):\/\//i);
-    if (schemeMatch && UNSUPPORTED_SCHEMES.has(schemeMatch[1].toLowerCase())) {
+    // Allowlist: keep only mihomo-loadable proxy schemes; skip everything else
+    // (ss/ssr/tuic and non-proxy lines like https://, anytls://, wireguard://).
+    if (!schemeMatch || !MIHOMO_SCHEMES.has(schemeMatch[1].toLowerCase())) {
       unsupported++;
       continue;
     }
