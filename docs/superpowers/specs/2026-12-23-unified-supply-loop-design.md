@@ -361,3 +361,31 @@ Built and proven:
 - **Ports:** loop passes `--port-base 57000` and `--harvest-controller
   http://127.0.0.1:19931` to avoid the user's 52000–56702 range and the stale
   funnel mihomo on 56800–56895/19930.
+
+### Hardening (review follow-up, verified)
+
+- **Definitive-verdict hashing + bounded retry.** The stream loop no longer
+  hash-adds every freshly-read line. Only configs that were loaded AND reached a
+  real probe (stage ≠ `claim`) are marked screened. Load failures (transient
+  mihomo 503 or malformed) and claim-stage failures are re-queued to
+  `<harvestDir>/retry.txt` and retried up to `MAX_RETRIES=3` attempts, after
+  which they are hash-added (`retry-limit (n) — marking screened`). A transient
+  controller blip can no longer discard a 10K batch forever.
+  Verified: supply with 1 valid + `vless://bad` → `confirmed=1 requeued=1`, then
+  retry batch drops → attempt 2 → attempt 3 → `retry-limit (3)`; `screened.bin`
+  = 2 digests; `retry.txt` empty.
+- **Persist order + signal handler + committed offset.** `persist()` (pool +
+  state) now runs BEFORE `hashLog.persist()`; SIGTERM/SIGINT in stream mode
+  flushes pool/state + hash log then exits. State persists `committedOffset`
+  (advanced only after a batch's screening + hash-add completes), not the tail's
+  read offset — so an interrupted in-flight batch is re-read on restart instead
+  of being skipped forever. Verified: SIGTERM 2s into batch 1 → state offset 0,
+  0 hashes; restart → re-read from offset 0 → `confirmed=10` → next batch.
+- **Loop singleton + stray harvester cleanup.** `supply-loop.mjs` writes
+  `loop.pid` and refuses to start if another live loop holds the state dir; it
+  records `harvester.pid` on spawn, terminates a stray recorded harvester from a
+  crashed loop before spawning a new one, and removes both PID files on
+  graceful shutdown (after waiting up to 2.5s for the child to flush). Verified:
+  second loop exits 1 ("refusing to start: another supply-loop (pid …) holds …");
+  SIGTERM removes `loop.pid`; after `kill -9` of the loop, the next start logs
+  "terminating stray harvester pid …" and takes over.

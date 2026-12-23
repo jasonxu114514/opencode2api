@@ -41,6 +41,15 @@ const DEFAULT_MERGE_POOL = "/home/gfardad/.local/state/native-free/clean-exit.js
 function nowIso() {
   return new Date().toISOString();
 }
+function isAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
 function log(...a) {
   console.error(`[${nowIso()}]`, ...a);
 }
@@ -169,6 +178,21 @@ async function main() {
   const stateDir = args.stateDir;
   fs.mkdirSync(stateDir, { recursive: true });
 
+  const loopPidPath = path.join(stateDir, "loop.pid");
+  const harvesterPidPath = path.join(stateDir, "harvester.pid");
+
+  // --- singleton guard: one loop per state dir ------------------------------
+  // Two loops on the same state dir would spawn two harvesters racing on the
+  // same supply/hash-log/state files and the same mihomo controller ports.
+  if (fs.existsSync(loopPidPath)) {
+    const oldPid = Number(fs.readFileSync(loopPidPath, "utf8").trim());
+    if (oldPid && oldPid !== process.pid && isAlive(oldPid)) {
+      log(`refusing to start: another supply-loop (pid ${oldPid}) holds ${stateDir}`);
+      process.exit(1);
+    }
+  }
+  fs.writeFileSync(loopPidPath, `${process.pid}\n`);
+
   const linksPath = path.join(stateDir, "links.txt");
   const supplyPath = path.join(stateDir, "supply.txt");
   const snapshotPath = path.join(stateDir, "snapshot.txt");
@@ -228,6 +252,24 @@ async function main() {
   // --- consumer: spawn harvester ONCE as a long-running stream child --------
   let harvesterChild = null;
   let shuttingDown = false;
+
+  // A SIGKILLed/crashed loop leaves its detached harvester child alive on the
+  // same supply/state/ports. Terminate the recorded PID before spawning a new
+  // one so two harvesters never race on the same files.
+  const stopStrayHarvester = async () => {
+    if (!fs.existsSync(harvesterPidPath)) return;
+    const pid = Number(fs.readFileSync(harvesterPidPath, "utf8").trim());
+    if (isAlive(pid)) {
+      log(`terminating stray harvester pid ${pid} from a previous loop`);
+      try { process.kill(pid, "SIGTERM"); } catch { /* gone */ }
+      for (let i = 0; i < 30 && isAlive(pid); i++) await sleep(100);
+      if (isAlive(pid)) {
+        try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+      }
+    }
+    try { fs.rmSync(harvesterPidPath, { force: true }); } catch { /* ignore */ }
+  };
+
   const startHarvester = () => {
     const harvesterArgs = [
       "--stream-source", supplyPath,
@@ -252,9 +294,15 @@ async function main() {
       detached: true,
     });
     child._logFd = logFd;
+    fs.writeFileSync(harvesterPidPath, `${child.pid}\n`);
     child.on("exit", (code, signal) => {
       log(`harvester child exited (code=${code} signal=${signal})`);
       harvesterChild = null;
+      try {
+        if (Number(fs.readFileSync(harvesterPidPath, "utf8").trim()) === child.pid) {
+          fs.rmSync(harvesterPidPath, { force: true });
+        }
+      } catch { /* ignore */ }
       if (!shuttingDown && !args.once) {
         log("restarting harvester child in 2s...");
         setTimeout(() => {
@@ -265,6 +313,7 @@ async function main() {
     return child;
   };
   if (!args.noHarvester && !args.once) {
+    await stopStrayHarvester();
     harvesterChild = startHarvester();
     log(`spawned harvester (pid ${harvesterChild.pid}) streaming ${supplyPath}`);
   }
@@ -273,11 +322,17 @@ async function main() {
     if (shuttingDown) return;
     shuttingDown = true;
     saveJsonAtomic(loopJsonPath, loop);
-    if (harvesterChild && harvesterChild.pid) {
-      try {
-        process.kill(harvesterChild.pid, "SIGTERM");
-      } catch { /* already gone */ }
+    const childPid = harvesterChild && harvesterChild.pid;
+    if (childPid) {
+      try { process.kill(childPid, "SIGTERM"); } catch { /* gone */ }
+      // Give the harvester a moment to persist pool + hash log before exiting.
+      for (let i = 0; i < 25 && isAlive(childPid); i++) await sleep(100);
+      if (isAlive(childPid)) {
+        try { process.kill(childPid, "SIGKILL"); } catch { /* gone */ }
+      }
     }
+    try { fs.rmSync(harvesterPidPath, { force: true }); } catch { /* ignore */ }
+    try { fs.rmSync(loopPidPath, { force: true }); } catch { /* ignore */ }
     process.exit(0);
   };
   process.on("SIGINT", shutdown);
@@ -336,6 +391,8 @@ async function main() {
     if (args.once) break;
     await sleep(args.cycleInterval);
   }
+  // --once exits here; release the loop lock.
+  try { fs.rmSync(loopPidPath, { force: true }); } catch { /* ignore */ }
 }
 
 main().catch((e) => {

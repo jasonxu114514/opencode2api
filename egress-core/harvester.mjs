@@ -335,6 +335,13 @@ async function main() {
   const tail = args.streamSource
     ? createSupplyTail({ path: args.streamSource, offset: Number.isFinite(state.offset) ? state.offset : 0 })
     : null;
+  // Committed offset: only advances after a batch's screening + hash-add
+  // completes. The tail's read offset moves as soon as lines are read, so
+  // persisting it directly would, on a crash/SIGTERM mid-batch, skip the
+  // in-flight batch forever (offset past it, hashes never written). Keeping
+  // the committed offset at the batch boundary makes an interrupted batch be
+  // re-read on restart.
+  let committedOffset = tail ? tail.offset : 0;
 
   // Pool + seen/burned state (needed before the first wave so burned IPs are
   // seeded into the seen set and the judge collapses them without a probe).
@@ -485,7 +492,7 @@ async function main() {
     savePool(args.out, pool);
     if (persistState && args.stateFile) {
       const next = { cursor, waveOffset, burned: burnedSnapshot() };
-      if (tail) next.offset = tail.offset;
+      if (tail) next.offset = committedOffset;
       saveState(args.stateFile, next);
     }
     if (args.mergePool) {
@@ -552,12 +559,100 @@ async function main() {
     // to --batch-size fresh lines from the tail, dedupe by the screened-hash
     // log, load the batch into the mihomo provider (bisecting around malformed
     // configs), screen with the existing judge workers, persist + merge. When
-    // the supply has no fresh lines, idle (sleep) — the producer keeps
-    // appending, and we pick it up on the next poll without a restart.
+    // the supply has no fresh lines, try the retry queue, then idle (sleep) —
+    // the producer keeps appending and we pick it up on the next poll.
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     log(`hash-log: ${hashLogPath} (${hashLog.size} screened)`);
     const maxWorkers = Math.max(1, Math.min(args.maxWorkers, args.slots));
+    const retryPath = `${args.harvestDir}/retry.txt`;
+    const attempts = new Map(); // digest -> undefined-transient attempt count
+    const MAX_RETRIES = 3;
+    let stopping = false;
+
+    // Persist pool+offset BEFORE the hash log: a crash between them can only
+    // lose a hash (→ re-screen) and never a clean verdict (→ never re-screen,
+    // exit lost permanently). Signal-safe: flush then exit.
+    const onSignal = () => {
+      if (stopping) return;
+      stopping = true;
+      log("stream: signal received — persisting pool/offset + hash log, exiting");
+      try {
+        persist();
+        hashLog.persist();
+      } finally {
+        process.exit(0);
+      }
+    };
+    process.on("SIGTERM", onSignal);
+    process.on("SIGINT", onSignal);
+
+    // Load + screen one batch. Only configs with a DEFINITIVE attempt are
+    // hash-added (never re-screened): accepted AND judged past the claim stage
+    // (exit-ip / quota verdict, dead/burned/clean/dup-ip all count). Configs
+    // whose load failed (transient mihomo 503 or malformed) or whose claim
+    // failed are re-queued (bounded attempts) so a transient blip cannot
+    // silently discard a whole batch forever.
+    async function screenFresh(batch) {
+      const candidateLines = batch.map((c) => lm.uriWithFragment(c.uri, c.name));
+      const { accepted, dropped } = await loadProviderBatched(lm, "egress", candidateLines);
+      log(`stream provider batch-load: ${accepted.length}/${candidateLines.length} accepted (${dropped} malformed dropped)`);
+      const acceptedSet = new Set(accepted);
+      const acceptedBatch = batch.filter((c) => acceptedSet.has(lm.uriWithFragment(c.uri, c.name)));
+      const verdicts = new Map();
+      let idx = 0;
+      const workers = Array.from(
+        { length: Math.max(1, Math.min(maxWorkers, acceptedBatch.length)) },
+        async () => {
+          while (idx < acceptedBatch.length) {
+            const cand = acceptedBatch[idx++];
+            let v;
+            try {
+              v = await judge.judge({ uri: cand.uri, name: cand.name });
+            } catch (e) {
+              v = { verdict: "unknown", stage: "claim", name: cand.name, error: String(e?.message || e) };
+            }
+            recordVerdict(v);
+            verdicts.set(cand, v);
+          }
+        }
+      );
+      await Promise.all(workers);
+
+      let confirmed = 0;
+      let requeued = 0;
+      const requeueLines = [];
+      for (const c of batch) {
+        const line = lm.uriWithFragment(c.uri, c.name);
+        const v = acceptedSet.has(line) ? verdicts.get(c) : null;
+        // Definitive = we actually ran the exit-ip/quota path (not a claim or
+        // load failure). Any stage other than "claim" got a real probe.
+        const definitive = v && v.stage !== "claim";
+        if (definitive) {
+          hashLog.add(c.digest);
+          attempts.delete(c.digest);
+          confirmed++;
+          continue;
+        }
+        const n = (attempts.get(c.digest) || 0) + 1;
+        if (n >= MAX_RETRIES) {
+          log(`retry-limit (${n}) for ${c.name} — marking screened`);
+          hashLog.add(c.digest);
+          attempts.delete(c.digest);
+        } else {
+          attempts.set(c.digest, n);
+          requeueLines.push(c.uri);
+          requeued++;
+        }
+      }
+      if (requeueLines.length > 0) {
+        fs.mkdirSync(args.harvestDir, { recursive: true });
+        fs.appendFileSync(retryPath, requeueLines.join("\n") + "\n");
+      }
+      return { confirmed, requeued };
+    }
+
     for (; ;) {
+      if (stopping) break; // signal handler exits; safety
       const lines = tail.readNew({ limit: args.batchSize });
       const fresh = [];
       for (const line of lines) {
@@ -566,32 +661,61 @@ async function main() {
         if (hashLog.has(d)) continue;
         fresh.push({ uri: line, name: nodeNameFor(line, fresh.length), digest: d });
       }
-      if (fresh.length === 0) {
-        // No fresh candidates. Persist; only idle-sleep when there was no
-        // supply at all (a duplicate-only batch will have more to read next).
+      if (fresh.length > 0) {
+        log(`stream batch: ${fresh.length} fresh of ${lines.length} read (offset ${tail.offset})`);
+        const r = await screenFresh(fresh);
+        log(`stream batch result: confirmed=${r.confirmed} requeued=${r.requeued}`);
+        // Batch complete: commit the read offset, then persist pool/state and
+        // the hash log. Order matters: pool+state first (never lose a clean
+        // verdict), hashes second (a crash in between costs a re-screen at
+        // worst, never a lost clean exit).
+        committedOffset = tail.offset;
         persist();
-        if (lines.length === 0) await sleep(args.idleMs);
+        hashLog.persist();
+        logFunnel();
         continue;
       }
-      log(`stream batch: ${fresh.length} fresh of ${lines.length} read (offset ${tail.offset})`);
-      const candidateLines = fresh.map((c) => lm.uriWithFragment(c.uri, c.name));
-      const { accepted, dropped } = await loadProviderBatched(lm, "egress", candidateLines);
-      log(`stream provider batch-load: ${accepted.length}/${candidateLines.length} accepted (${dropped} malformed dropped)`);
-      const acceptedSet = new Set(accepted);
-      ing.candidates = fresh.filter((c) => acceptedSet.has(lm.uriWithFragment(c.uri, c.name)));
-      cursor = 0;
-      // Screen the batch in bounded-concurrency chunks (runWorkers(n) screens
-      // n candidates with at most n concurrent workers).
-      while (cursor < ing.candidates.length) {
-        const chunk = Math.min(maxWorkers, ing.candidates.length - cursor);
-        await runWorkers(chunk);
+      if (lines.length > 0) {
+        // Duplicate-only batch: all already screened; commit + persist.
+        committedOffset = tail.offset;
+        persist();
+        continue;
       }
-      // Mark every fresh config as screened (accepted or malformed-dropped) so
-      // it is never re-screened.
-      for (const c of fresh) hashLog.add(c.digest);
-      hashLog.persist();
+
+      // Supply empty for now: try the retry queue before idling.
+      let retryLines = [];
+      try {
+        if (fs.existsSync(retryPath)) {
+          retryLines = fs
+            .readFileSync(retryPath, "utf8")
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter(Boolean);
+          fs.writeFileSync(retryPath, "");
+        }
+      } catch {
+        retryLines = [];
+      }
+      const retryBatch = [];
+      for (const line of retryLines) {
+        const d = digestOf(line);
+        if (d === null || hashLog.has(d)) continue;
+        retryBatch.push({ uri: line, name: nodeNameFor(line, retryBatch.length), digest: d });
+        if (retryBatch.length >= args.batchSize) break;
+      }
+      if (retryBatch.length > 0) {
+        log(`retry batch: ${retryBatch.length} queued configs (offset ${tail.offset})`);
+        const r = await screenFresh(retryBatch);
+        log(`retry batch result: confirmed=${r.confirmed} requeued=${r.requeued}`);
+        persist();
+        hashLog.persist();
+        logFunnel();
+        continue;
+      }
+
       persist();
-      logFunnel();
+      hashLog.persist();
+      await sleep(args.idleMs);
     }
   }
 
