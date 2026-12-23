@@ -26,15 +26,15 @@ import { configHash } from "./harvest-ingest.mjs";
 
 const execFileP = promisify(execFile);
 const DEFAULT_TIMEOUT_MS = 8000;
-const DEFAULT_CONCURRENCY = 24;
+const DEFAULT_CONCURRENCY = 10;
 const DEFAULT_IFACE = "";
-const DEFAULT_RETRIES = 1;
+const DEFAULT_RETRIES = 0;
 // Bursting many concurrent fetches through the Throne tunnel can trip the
 // upstream proxy's stream limit ("too many open streams" in the Throne log):
 // every in-flight curl fails at once and the whole slice looks dead. A gentle
 // second pass at low concurrency recovers those links.
-const DEFAULT_RECOVERY_CONCURRENCY = 6;
-const DEFAULT_RECOVERY_TIMEOUT_MS = 10000;
+const DEFAULT_RECOVERY_CONCURRENCY = 4;
+const DEFAULT_RECOVERY_TIMEOUT_MS = 8000;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
