@@ -352,7 +352,8 @@ async function main() {
       log("discovery: running scrape.mjs --if-needed --emit-links ...");
       const code = await runNode(
         path.join(HERE, "discovery", "scrape.mjs"),
-        ["--out", discoveryOut, "--if-needed", "--emit-links", linksPath],
+        ["--out", discoveryOut, "--if-needed", "--emit-links", linksPath,
+          ...(args.fetchIface ? ["--iface", args.fetchIface] : [])],
         { stdio: ["ignore", "pipe", "pipe"] }
       ).catch(() => 1);
       loop.lastDiscovery = Date.now();

@@ -7,6 +7,12 @@
 import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const execFileP = promisify(execFile);
+// Interface/source-IP bind for curl-based fetches (see fetchText). Set by --iface.
+let SCRAPE_IFACE = '';
 import {
   BUILTIN_GITHUB_REPOS,
   BUILTIN_SUBSCRIPTION_URLS,
@@ -107,6 +113,7 @@ function parseArgs(argv) {
     user: 'free',
     password: '',
     emitLinks: '',
+    iface: '',
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -137,6 +144,9 @@ function parseArgs(argv) {
         break;
       case '--emit-links':
         opts.emitLinks = takeValue();
+        break;
+      case '--iface':
+        opts.iface = takeValue();
         break;
       case '--no-search':
         noValue();
@@ -253,6 +263,33 @@ async function fetchText(rawUrl, { timeoutMs, headers = {} } = {}) {
   if (!current) throw new Error('invalid URL');
   if (!isSafeRemoteUrl(current)) throw new Error('blocked unsafe URL');
   let requestHeaders = { 'user-agent': UA, accept: '*/*', ...headers };
+
+  // Optional interface bind (Throne tunnel IP): GitHub is ISP-blocked on this
+  // host, so discovery fetches go through curl bound to the tunnel address.
+  if (SCRAPE_IFACE) {
+    const secs = Math.max(1, Math.ceil(timeoutMs / 1000));
+    const argv = ['-s', '-m', String(secs), '-L', '--interface', SCRAPE_IFACE];
+    for (const [k, v] of Object.entries(requestHeaders)) argv.push('-H', `${k}: ${v}`);
+    argv.push('-w', '\n__HTTP__%{http_code}\n__URL__%{url_effective}', current);
+    try {
+      const { stdout } = await execFileP('curl', argv, {
+        timeout: timeoutMs + 2000,
+        maxBuffer: 32 * 1024 * 1024,
+        encoding: 'utf8',
+      });
+      const m = stdout.match(/\n__HTTP__(\d+)\n__URL__(.*)$/);
+      const text = m ? stdout.slice(0, m.index) : stdout;
+      const status = m ? Number(m[1]) : 0;
+      const finalUrl = normalizeHttpUrl(m ? m[2].trim() : current);
+      if (!finalUrl) throw new Error('invalid final URL');
+      if (!isSafeRemoteUrl(finalUrl)) throw new Error('blocked unsafe final URL');
+      if (status < 200 || status >= 300) throw new Error(`HTTP ${status}`);
+      return { text, url: finalUrl, contentType: '' };
+    } catch (error) {
+      if (error && error.name === 'AbortError') throw new Error(`timeout after ${timeoutMs}ms`);
+      throw error;
+    }
+  }
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
     if (!isSafeRemoteUrl(current)) throw new Error('blocked unsafe URL');
@@ -485,6 +522,7 @@ async function main() {
   }
 
   const opts = parseArgs(argv);
+  SCRAPE_IFACE = opts.iface || '';
   const outDir = resolve(opts.out);
   const authentication = `${opts.user}:${opts.password}`;
   const errors = [];
