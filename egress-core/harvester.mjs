@@ -80,6 +80,9 @@ async function loadProviderBatched(lm, providerName, lines, extraLines = []) {
   // resolve, and REFRESH mihomo so its loaded set matches the file.
   writeAll(accepted);
   await lm._ctrl("PUT", `/providers/proxies/${providerName}`);
+  // The provider now holds a new node set: refresh the loaded-node cache once
+  // (one ?include=all GET) so every subsequent claim takes the fast path.
+  if (typeof lm.refreshLoadedCache === "function") await lm.refreshLoadedCache();
   return { accepted, dropped };
 }
 

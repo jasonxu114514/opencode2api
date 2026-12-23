@@ -146,16 +146,35 @@ export function createListenerManager(options = {}) {
     }
   }
 
+  // Drop the cached loaded-node set and refetch mihomo's real loaded set once
+  // (used after the batch loader reloads the provider). Doing this before
+  // screening starts avoids a thundering herd of full provider-file parses and
+  // ?include=all polls from concurrent claims that see an invalid cache.
+  async function refreshLoadedCache() {
+    loadedProviderNodes.clear();
+    loadedCacheValid = false;
+    await ensureLoadedCache();
+  }
+
   // Ensure a candidate node is present in the proxy provider, refreshing live.
   // `uris` is an array of provider URIs to append if the node is missing.
   // The harvester pre-writes all run candidates into the provider file before
   // mihomo starts, so in the common case nothing is appended here and no reload
   // is triggered (reloading on every claim causes churn -> "proxy not exist").
+  //
+  // Fast path: when the batch loader already put every requested node into the
+  // provider and mihomo has loaded it (cache from ?include=all), skip the
+  // synchronous full-file read + per-line parse of the provider file. Without
+  // this, every claim re-read and re-parsed the whole ~3.5 MB provider file on
+  // the event loop (~9.5k full parses per batch), which halved screen throughput.
   async function ensureNodesInProvider(nodeNames, urisByName = {}) {
     if (!providerPath) {
       // No provider file configured; assume nodes already loaded. Just refresh.
       await ctrl("PUT", `/providers/proxies/${providerName}`);
       return { refreshed: true, added: 0 };
+    }
+    if (loadedCacheValid && nodeNames.length > 0 && nodeNames.every((n) => loadedProviderNodes.has(n))) {
+      return { refreshed: false, added: 0 };
     }
     // Resolve against mihomoDir (mihomo's home), NOT the process CWD — the
     // providerPath is relative to mihomoDir, and a CWD-relative read/write
@@ -198,6 +217,7 @@ export function createListenerManager(options = {}) {
       const r = await ctrl("PUT", `/providers/proxies/${providerName}`);
       if (!r.ok) throw new Error(`provider refresh failed: HTTP ${r.status} ${r.text}`);
       // A reload happened; the loaded-node cache is stale.
+      loadedProviderNodes.clear();
       loadedCacheValid = false;
     }
     return { refreshed: toAdd.length > 0, added: toAdd.length };
@@ -532,6 +552,7 @@ export function createListenerManager(options = {}) {
     release,
     bindSlotNode,
     ensureNodesInProvider,
+    refreshLoadedCache,
     status,
     renderSlotPoolConfig,
     resize,
