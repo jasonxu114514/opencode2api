@@ -67,6 +67,7 @@ function parseArgs(argv) {
     linkSlice: 2000,
     fetchConcurrency: 32,
     fetchTimeout: 8000,
+    fetchIface: "",
     slots: 64,
     portBase: 57000,
     harvestController: "http://127.0.0.1:19931",
@@ -91,6 +92,7 @@ function parseArgs(argv) {
     else if (a === "--link-slice") args.linkSlice = Number(argv[++i]);
     else if (a === "--fetch-concurrency") args.fetchConcurrency = Number(argv[++i]);
     else if (a === "--fetch-timeout") args.fetchTimeout = Number(argv[++i]);
+    else if (a === "--fetch-iface") args.fetchIface = argv[++i];
     else if (a === "--slots") args.slots = Number(argv[++i]);
     else if (a === "--port-base") args.portBase = Number(argv[++i]);
     else if (a === "--harvest-controller") args.harvestController = argv[++i];
@@ -375,6 +377,7 @@ async function main() {
           "--limit", String(slice.length),
           "--concurrency", String(args.fetchConcurrency),
           "--timeout", String(args.fetchTimeout),
+          ...(args.fetchIface ? ["--iface", args.fetchIface] : []),
         ],
         { stdio: ["ignore", "pipe", "pipe"] }
       ).catch(() => 1);

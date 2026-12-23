@@ -19,10 +19,42 @@
 //        --out fetched-configs.txt [--limit 500] [--concurrency 32] [--timeout 8000]
 
 import fs from "node:fs";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { configHash } from "./harvest-ingest.mjs";
 
+const execFileP = promisify(execFile);
 const DEFAULT_TIMEOUT_MS = 8000;
 const DEFAULT_CONCURRENCY = 32;
+const DEFAULT_IFACE = "";
+
+// Fetch a link via curl (used when --iface is given: bind the source address to
+// the Throne tunnel's IP so ISP-blocked hosts like raw.githubusercontent.com are
+// reachable). curl also gives a hard wall-clock timeout.
+async function fetchLinkViaCurl(url, timeoutMs, iface) {
+  const secs = Math.max(1, Math.ceil(timeoutMs / 1000));
+  const argv = [
+    "-s", "-m", String(secs), "-L",
+    "-H", "user-agent: Mozilla/5.0 (subscription-fetcher)",
+    "--interface", iface,
+    "-w", "\n__HTTP__%{http_code}",
+    url,
+  ];
+  try {
+    const { stdout } = await execFileP("curl", argv, {
+      timeout: timeoutMs + 2000,
+      maxBuffer: 64 * 1024 * 1024,
+      encoding: "utf8",
+    });
+    const idx = stdout.lastIndexOf("\n__HTTP__");
+    const body = idx >= 0 ? stdout.slice(0, idx) : stdout;
+    const status = idx >= 0 ? Number(stdout.slice(idx + 9)) : 0;
+    if (!status || status >= 400) return { url, uris: [], status };
+    return { url, uris: normalizeSubscriptionBody(body), status };
+  } catch (e) {
+    return { url, uris: [], status: "err:" + String(e?.message || e).slice(0, 40) };
+  }
+}
 
 
 function log(...a) {
@@ -36,6 +68,7 @@ function parseArgs(argv) {
     limit: 0,
     concurrency: DEFAULT_CONCURRENCY,
     timeout: DEFAULT_TIMEOUT_MS,
+    iface: DEFAULT_IFACE,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -44,6 +77,7 @@ function parseArgs(argv) {
     else if (a === "--limit") args.limit = Number(argv[++i]);
     else if (a === "--concurrency") args.concurrency = Number(argv[++i]);
     else if (a === "--timeout") args.timeout = Number(argv[++i]);
+    else if (a === "--iface") args.iface = argv[++i];
     else throw new Error("unknown arg " + a);
   }
   if (!args.links) throw new Error("--links is required");
@@ -159,16 +193,29 @@ export function normalizeSubscriptionBody(body) {
 // Fetch one link, normalize, return { url, uris, status }.
 async function fetchLink(url, timeoutMs) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let timer;
   try {
-    const res = await fetch(url, {
-      signal: controller.signal,
-      redirect: "follow",
-      headers: { "user-agent": "Mozilla/5.0 (subscription-fetcher)" },
+    // Hard wall-clock timeout: Promise.race guarantees we return at timeoutMs
+    // even if the underlying fetch's DNS lookup / socket stalls in a way the
+    // AbortController does not interrupt (a dead subscription parallel slice
+    // once took 17 minutes for 500 dead links because aborts did not fire).
+    const attempt = (async () => {
+      const res = await fetch(url, {
+        signal: controller.signal,
+        redirect: "follow",
+        headers: { "user-agent": "Mozilla/5.0 (subscription-fetcher)" },
+      });
+      if (!res.ok) return { url, uris: [], status: res.status };
+      const body = await res.text();
+      return { url, uris: normalizeSubscriptionBody(body), status: res.status };
+    })();
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        try { controller.abort(); } catch { /* ignore */ }
+        reject(new Error("timeout"));
+      }, timeoutMs);
     });
-    if (!res.ok) return { url, uris: [], status: res.status };
-    const body = await res.text();
-    return { url, uris: normalizeSubscriptionBody(body), status: res.status };
+    return await Promise.race([attempt, timeout]);
   } catch (e) {
     return { url, uris: [], status: "err:" + String(e?.message || e).slice(0, 40) };
   } finally {
@@ -195,7 +242,9 @@ async function main() {
   const workers = Array.from({ length: Math.min(args.concurrency, batch.length) }, async () => {
     while (cursor < batch.length) {
       const url = batch[cursor++];
-      const { uris, status } = await fetchLink(url, args.timeout);
+      const { uris, status } = args.iface
+        ? await fetchLinkViaCurl(url, args.timeout, args.iface)
+        : await fetchLink(url, args.timeout);
       if (uris.length > 0) {
         alive++;
         for (const u of uris) {

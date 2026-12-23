@@ -426,7 +426,7 @@ async function main() {
   // --slots (default min(24, slots/2)) and evict the oldest pin when full so
   // screening always has free slots; otherwise pins fill the pool and every
   // claim fails with "no free slot".
-  const maxPins = args.maxPins > 0 ? args.maxPins : Math.max(1, Math.min(24, Math.floor(args.slots / 2)));
+  const maxPins = args.maxPins > 0 ? args.maxPins : Math.max(1, Math.min(48, Math.floor(args.slots / 4)));
 
   // Remove a clean pool entry from the local pool AND the merged broker pool
   // (used on pin eviction / TTL expiry so the broker stops dialing a slot that
