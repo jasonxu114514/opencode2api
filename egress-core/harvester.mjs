@@ -67,8 +67,12 @@ async function loadProviderBatched(lm, providerName, lines) {
     await tryLoad(batch.slice(mid));
   }
   await tryLoad(lines);
-  // Leave the provider file holding exactly the accepted set so binds resolve.
+  // Leave the provider file holding exactly the accepted set so binds resolve,
+  // and REFRESH mihomo so its loaded set matches the file (otherwise mihomo
+  // still has the last sub-batch loaded and binds for accepted-but-unloaded
+  // nodes fail "proxy not exist").
   lm.writeProvider(accepted.length ? accepted.join("\n") + "\n" : "");
+  await lm._ctrl("PUT", `/providers/proxies/${providerName}`);
   return { accepted, dropped };
 }
 

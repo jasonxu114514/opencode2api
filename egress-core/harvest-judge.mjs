@@ -157,13 +157,24 @@ export function createHarvestJudge(options = {}) {
       if (isSeen(ip.ip)) {
         return { name, verdict: "duplicate-ip", stage: "exit-ip", exitIp: ip.ip, slot: slot.index };
       }
-      // 3. quota judge. Mark the IP seen only AFTER a verdict: an `unknown`
-      // (timeout/fetch error, common on live slow proxies) gets a SHORT TTL so
-      // it is re-tested soon, while a definitive clean/burned gets the full
-      // pool TTL. Marking before the probe would burn a live quota-bearing IP
-      // for 6h on a transient error.
+      // RESERVE the IP synchronously (short TTL) BEFORE awaiting quotaJudge.
+      // With many concurrent workers, configs sharing one exit IP would all
+      // pass isSeen before any quotaJudge completes, running ~N quota
+      // evaluations per IP and wasting the per-IP free quota. Reserving first
+      // collapses same-IP configs to a single probe; the verdict then
+      // overwrites with the right TTL (full for clean/burned, short for
+      // unknown) or clears it on unknown so the IP is re-testable soon.
+      markSeen(ip.ip, UNKNOWN_SEEN_TTL_MS);
+      // 3. quota judge.
       const q = await quotaJudge(slot.port, model, brokerUrl);
-      markSeen(ip.ip, q.verdict === "unknown" ? UNKNOWN_SEEN_TTL_MS : seenTtlMs);
+      if (q.verdict === "unknown") {
+        // Transient error: drop the reservation so the IP is re-tested soon.
+        if (seenExitIps instanceof Map && seenExitIps.get(ip.ip) !== undefined) {
+          seenExitIps.delete(ip.ip);
+        }
+      } else {
+        markSeen(ip.ip, seenTtlMs);
+      }
       return {
         name,
         verdict: q.verdict,

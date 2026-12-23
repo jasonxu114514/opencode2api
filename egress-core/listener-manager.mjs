@@ -157,9 +157,13 @@ export function createListenerManager(options = {}) {
       await ctrl("PUT", `/providers/proxies/${providerName}`);
       return { refreshed: true, added: 0 };
     }
+    // Resolve against mihomoDir (mihomo's home), NOT the process CWD — the
+    // providerPath is relative to mihomoDir, and a CWD-relative read/write
+    // would hit a stale file and trigger pointless reloads.
+    const providerAbs = mihomoDir ? `${mihomoDir}/${providerPath}` : providerPath;
     let text = "";
     try {
-      text = fs.readFileSync(providerPath, "utf8");
+      text = fs.readFileSync(providerAbs, "utf8");
     } catch {
       text = "";
     }
@@ -179,7 +183,7 @@ export function createListenerManager(options = {}) {
       if (!existing.has(name) && urisByName[name]) toAdd.push(urisByName[name]);
     }
     if (toAdd.length > 0) {
-      fs.appendFileSync(providerPath, toAdd.join("\n") + "\n");
+      fs.appendFileSync(providerAbs, toAdd.join("\n") + "\n");
       const r = await ctrl("PUT", `/providers/proxies/${providerName}`);
       if (!r.ok) throw new Error(`provider refresh failed: HTTP ${r.status} ${r.text}`);
       // A reload happened; the loaded-node cache is stale.
