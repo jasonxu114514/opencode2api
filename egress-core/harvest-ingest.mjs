@@ -43,25 +43,70 @@ export function configHash(uri) {
 }
 
 // Extract the display node name from a URI fragment, or derive a stable name.
-// Fragments that are not safe ASCII identifiers (emoji, spaces, control chars —
-// common in harvested subscription configs like "#🔒") are rejected in favour of
-// a stable hash-derived name, so mihomo selector matching stays reliable.
+// mihomo URL-DECODES the # fragment when it names a proxy (e.g.
+// "%F0%9F%87%AB%F0%9F%87%AEFI_12%7C3.7MB%2Fs" -> "🇫🇮FI_12|3.7MB/s"), so the
+// bind name must be the DECODED fragment or it never matches. Fragments that
+// decode to non-ASCII (emoji) or contain whitespace are rejected in favour of a
+// stable hash-derived name, so mihomo selector matching stays reliable.
 export function nodeNameFor(uri, index) {
   if (typeof uri !== "string") return `cand-${index}`;
   const hashIdx = uri.indexOf("#");
   if (hashIdx !== -1) {
-    const frag = uri.slice(hashIdx + 1).trim();
-    if (frag && /^[\x21-\x7E]+$/.test(frag) && !/\s/.test(frag)) return frag;
+    const rawFrag = uri.slice(hashIdx + 1).trim();
+    if (rawFrag) {
+      let frag = rawFrag;
+      try {
+        frag = decodeURIComponent(rawFrag);
+      } catch {
+        frag = rawFrag; // malformed percent-encoding; use as-is
+      }
+      if (frag && /^[\x21-\x7E]+$/.test(frag) && !/\s/.test(frag)) return frag;
+    }
   }
   // Derive a stable name from the hash so re-ingest is idempotent.
   const h = configHash(uri);
   return h ? `cand-${h.slice(0, 16)}` : `cand-${index}`;
 }
 
-// mihomo cannot load ss:// (Shadowsocks 2022) URIs from a file provider — it
-// silently drops them, so they can never be screened. Skip them at ingest and
-// count them separately so the live/quota ratios reflect only loadable configs.
-const UNSUPPORTED_SCHEMES = new Set(["ss"]);
+// Schemes mihomo cannot load from a file provider. ss:// (Shadowsocks 2022) is
+// silently dropped; ssr:// and tuic:// are not supported by this mihomo build.
+// They can never be screened, so skip them at ingest.
+const UNSUPPORTED_SCHEMES = new Set(["ss", "ssr", "tuic"]);
+
+// A config is "mihomo-poisonous" if it makes mihomo reject the ENTIRE provider
+// refresh with HTTP 503 (one bad URI kills the whole batch; mihomo Meta has no
+// skip-invalid option). Harvested subscriptions contain several poison classes:
+//   1. hysteria2/hy2 with obfs declared but no obfs-password.
+//   2. HTML-encoded ampersands (&amp;) — mihomo splits params on "&", so
+//      "&amp;obfs-password=x" parses as param "amp;obfs-password" -> password
+//      seen MISSING. (Handled by decoding before the check AND normalizing the
+//      stored URI.)
+//   3. Placeholder/example endpoints (example.com, hy2-secret@, peer.example)
+//      that are not real servers and fail to parse/dial.
+//   4. Invalid TLS fingerprint values (fp= must be a known browser id or hex).
+function decodeHtmlEntities(s) {
+  return s
+    .replace(/&amp;/gi, "&")
+    .replace(/&#38;/g, "&")
+    .replace(/&#x26;/gi, "&");
+}
+
+const VALID_FINGERPRINTS = /^(chrome|firefox|safari|edge|ios|android|random|\$random|qr|[0-9a-f]{64})$/i;
+
+function isMihomoPoisonous(line) {
+  const decoded = decodeHtmlEntities(line);
+  // 3. Placeholder/example endpoints are never real servers.
+  if (/example\.com|hy2-secret@|peer\.example/i.test(decoded)) return true;
+  const m = decoded.match(/^(hysteria2|hy2):\/\//i);
+  if (m) {
+    // 1. obfs declared but no obfs-password -> 503 "missing obfs password".
+    if (/obfs=/i.test(decoded) && !/obfs-password=/i.test(decoded)) return true;
+  }
+  // 4. Invalid TLS fingerprint (vless/vmess/trojan fp= param).
+  const fp = decoded.match(/[?&]fp=([^&]*)/);
+  if (fp && !VALID_FINGERPRINTS.test(fp[1])) return true;
+  return false;
+}
 
 // Parse a source file into { uri, name } candidates, deduped by config hash.
 // `limit` caps how many candidates are collected (early-stop), so a huge source
@@ -89,14 +134,25 @@ export function ingestSource(filePath, { seenHashes, limit } = {}) {
       unsupported++;
       continue;
     }
-    const h = configHash(line);
+    // Drop configs that make mihomo reject the whole provider refresh (503),
+    // e.g. hysteria2 with obfs declared but no obfs-password.
+    if (isMihomoPoisonous(line)) {
+      unsupported++;
+      continue;
+    }
+    // Normalize HTML-encoded ampersands from subscription feeds: mihomo splits
+    // query params on "&", so a stored "&amp;obfs-password=x" is parsed as param
+    // "amp;obfs-password" and the password is seen as MISSING (503). Decode so
+    // the written URI has real "&" separators.
+    const uri = decodeHtmlEntities(line);
+    const h = configHash(uri);
     if (!h) continue;
     if (seen.has(h)) {
       duplicates++;
       continue;
     }
     seen.add(h);
-    out.push({ uri: line, name: nodeNameFor(line, index), hash: h });
+    out.push({ uri, name: nodeNameFor(uri, index), hash: h });
     index++;
     if (limit && out.length >= limit) break;
   }
