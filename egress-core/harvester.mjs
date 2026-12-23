@@ -282,26 +282,47 @@ async function main() {
   log(`listener manager ready: ${JSON.stringify(ready)}`);
 
   // Batch-load candidates into the provider, bisecting around malformed configs
-  // (mihomo 503s the whole batch on any single unparseable URI). Keep only the
-  // candidates mihomo actually accepted.
+  // (mihomo 503s the whole batch on any single unparseable URI).
   //
-  // CAP the wave: bisecting is O(log n) refreshes per poison line, but loading
-  // hundreds of thousands of lines at once is still too slow (each refresh is a
-  // full provider parse). CRITICAL: the candidate list must be TRUNCATED to the
-  // accepted wave — keeping candidates mihomo never loaded makes every worker
-  // bind fail with ENOENT/"proxy not exist" (this caused 900k+ bogus claim
-  // errors). Later waves are loaded by subsequent runs / the continuous cursor.
+  // WAVES: bisecting is O(log n) refreshes per poison line, but loading hundreds
+  // of thousands of lines at once is too slow (each refresh is a full provider
+  // parse). So we screen in WAVES of --batch-load-cap. CRITICAL: the candidate
+  // list is truncated to the wave mihomo actually loaded — keeping unloaded
+  // candidates makes every worker bind fail with ENOENT. When a wave is fully
+  // screened, advanceWave() loads the NEXT slice (this is what was missing: the
+  // old code wrapped the cursor to 0 and re-screened the same wave forever,
+  // never touching the rest of the supply).
   const MAX_BATCH_LOAD = args.batchLoadCap || 4000;
-  const waveCandidates = ing.candidates.slice(0, MAX_BATCH_LOAD);
-  const candidateLines = waveCandidates.map((c) => lm.uriWithFragment(c.uri, c.name));
-  const { accepted, dropped } = await loadProviderBatched(lm, "egress", candidateLines);
-  log(`provider batch-load: ${accepted.length}/${candidateLines.length} accepted (${dropped} malformed dropped; wave capped at ${MAX_BATCH_LOAD} of ${ing.candidates.length})`);
-  // TRUNCATE to the accepted wave (preserving order), so workers only judge
-  // configs mihomo actually loaded. Candidates beyond the wave are not screened
-  // in this run.
-  const acceptedSet = new Set(accepted);
-  ing.candidates = waveCandidates.filter((c) => acceptedSet.has(lm.uriWithFragment(c.uri, c.name)));
-  log(`screening ${ing.candidates.length} loadable candidates (wave ${MAX_BATCH_LOAD} of ${ing.candidates.length + dropped})`);
+  // Full candidate list (continuous: all; one-shot: the --limit/--skip slice).
+  const allCandidates = ing.candidates;
+  let waveOffset = 0; // index into allCandidates where the current wave starts
+  let cursor = 0; // index into ing.candidates (the current wave's accepted slice)
+
+  // Load one wave into the provider and set ing.candidates to the accepted slice.
+  async function loadWave() {
+    const waveSlice = allCandidates.slice(waveOffset, waveOffset + MAX_BATCH_LOAD);
+    if (waveSlice.length === 0) return false;
+    const candidateLines = waveSlice.map((c) => lm.uriWithFragment(c.uri, c.name));
+    const { accepted, dropped } = await loadProviderBatched(lm, "egress", candidateLines);
+    log(`provider batch-load (wave @${waveOffset}): ${accepted.length}/${candidateLines.length} accepted (${dropped} malformed dropped)`);
+    const acceptedSet = new Set(accepted);
+    ing.candidates = waveSlice.filter((c) => acceptedSet.has(lm.uriWithFragment(c.uri, c.name)));
+    cursor = 0;
+    return ing.candidates.length > 0;
+  }
+
+  // Advance to the next wave. Returns false when the whole supply is exhausted.
+  function advanceWave() {
+    waveOffset += MAX_BATCH_LOAD;
+    return waveOffset < allCandidates.length;
+  }
+
+  const haveWave = await loadWave();
+  if (!haveWave) {
+    log("no loadable candidates in first wave; nothing to harvest");
+    return;
+  }
+  log(`screening wave of ${ing.candidates.length} loadable candidates (wave @${waveOffset}, supply ${allCandidates.length})`);
 
   // TTL-aware seen set (Map<ip, expiresAtMs>) so an exit IP ages out and a
   // wrapped continuous run can re-test it after its pool TTL lapses.
@@ -338,7 +359,7 @@ async function main() {
   // would double-skip and run zero workers. In continuous mode the persisted
   // cursor is an index into the full (un-sliced) candidate list.
   const state = args.continuous && args.stateFile ? loadState(args.stateFile) : { cursor: 0, burned: {} };
-  let cursor = Math.min(state.cursor, ing.candidates.length);
+  cursor = Math.min(state.cursor, ing.candidates.length);
   // exit_ip -> refuseUntil. Seeded from persisted state so a restart does not
   // re-judge IPs whose free quota is already exhausted (each re-judge is a real
   // inference that wastes quota + time).
@@ -430,17 +451,34 @@ async function main() {
     await runWorkers(args.continuous ? Math.min(Math.max(decision.target, args.maxWorkers), args.slots) : decision.target);
     persist();
     log(`saved pool: clean=${countClean(pool)} total=${Object.keys(pool.nodes).length} cleanThisRun=${cleanThisRun}`);
-    // Continuous mode: when the whole candidate pool has been screened, wrap the
-    // cursor back to 0 so the run keeps producing (fresh proxies rotate in over
-    // time; a wrapped pass can surface IPs that recovered or were misjudged).
+    // Continuous mode: when the current WAVE is fully screened, advance to the
+    // NEXT wave (load the next slice of the supply into the provider). This is
+    // the fix for the wave-cap trap: the old code wrapped the cursor to 0 and
+    // re-screened the same wave forever, never touching the rest of the supply.
+    // When the whole supply is exhausted, wrap back to wave 0 (fresh proxies
+    // rotate in over time; a wrapped pass can surface recovered quota).
     if (args.continuous && cursor >= ing.candidates.length) {
-      log(`pool exhausted (${ing.candidates.length} screened, ${cleanThisRun} clean) — wrapping cursor to 0`);
-      cursor = 0;
       cleanThisRun = 0;
-      // Reset the seen set so a wrapped pass can re-test IPs whose quota may
-      // have recovered (the TTL map also ages entries out on its own).
+      if (advanceWave()) {
+        log(`wave @${waveOffset - MAX_BATCH_LOAD} exhausted (${cleanThisRun} clean) — advancing to next wave`);
+        const ok = await loadWave();
+        if (!ok) {
+          // This wave had no loadable candidates; try the next one.
+          while (!ok && advanceWave()) ok = await loadWave();
+          if (!ok) {
+            log(`supply exhausted at wave @${waveOffset} — wrapping to wave 0`);
+            waveOffset = 0;
+            await loadWave();
+          }
+        }
+      } else {
+        log(`supply exhausted — wrapping to wave 0`);
+        waveOffset = 0;
+        await loadWave();
+      }
+      // Reset the seen set so a fresh pass can re-test IPs whose quota recovered.
       judge.resetSeen();
-      if (args.stateFile) saveState(args.stateFile, { cursor });
+      if (args.stateFile) saveState(args.stateFile, { cursor, waveOffset });
     }
   };
 
