@@ -287,18 +287,21 @@ async function main() {
   //
   // CAP the wave: bisecting is O(log n) refreshes per poison line, but loading
   // hundreds of thousands of lines at once is still too slow (each refresh is a
-  // full provider parse). The harvester screens incrementally via the cursor, so
-  // we only need a manageable wave loaded up front; later waves load on demand.
+  // full provider parse). CRITICAL: the candidate list must be TRUNCATED to the
+  // accepted wave — keeping candidates mihomo never loaded makes every worker
+  // bind fail with ENOENT/"proxy not exist" (this caused 900k+ bogus claim
+  // errors). Later waves are loaded by subsequent runs / the continuous cursor.
   const MAX_BATCH_LOAD = args.batchLoadCap || 4000;
   const waveCandidates = ing.candidates.slice(0, MAX_BATCH_LOAD);
   const candidateLines = waveCandidates.map((c) => lm.uriWithFragment(c.uri, c.name));
   const { accepted, dropped } = await loadProviderBatched(lm, "egress", candidateLines);
   log(`provider batch-load: ${accepted.length}/${candidateLines.length} accepted (${dropped} malformed dropped; wave capped at ${MAX_BATCH_LOAD} of ${ing.candidates.length})`);
-  // Filter the WAVE to those whose line was accepted, so workers only judge
-  // loadable configs. (Candidates beyond the wave load in later ticks.)
+  // TRUNCATE to the accepted wave (preserving order), so workers only judge
+  // configs mihomo actually loaded. Candidates beyond the wave are not screened
+  // in this run.
   const acceptedSet = new Set(accepted);
-  ing.candidates = ing.candidates.filter((c, i) => i >= MAX_BATCH_LOAD || acceptedSet.has(lm.uriWithFragment(c.uri, c.name)));
-  log(`screening ${ing.candidates.length} loadable candidates`);
+  ing.candidates = waveCandidates.filter((c) => acceptedSet.has(lm.uriWithFragment(c.uri, c.name)));
+  log(`screening ${ing.candidates.length} loadable candidates (wave ${MAX_BATCH_LOAD} of ${ing.candidates.length + dropped})`);
 
   // TTL-aware seen set (Map<ip, expiresAtMs>) so an exit IP ages out and a
   // wrapped continuous run can re-test it after its pool TTL lapses.
