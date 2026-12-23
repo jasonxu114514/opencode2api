@@ -23,7 +23,10 @@
 const DEFAULT_MODEL = "deepseek-v4.1-flash-free";
 const IP_ECHO_URL = "https://api.ipify.org";
 const NATIVE_PROBE_TIMEOUT_MS = 20_000;
-const IP_PROBE_TIMEOUT_MS = 10_000;
+// Dead free proxies stall the SOCKS probe until this cap; live ones respond in
+// <4s. 5s rejects dead proxies ~2x faster than 10s without losing live ones,
+// which roughly doubles screening throughput (the dominant cost is ~99% dead).
+const IP_PROBE_TIMEOUT_MS = 5_000;
 // Short re-test window for an IP whose quota probe was inconclusive (timeout /
 // fetch error). A definitive clean/burned uses the full pool TTL instead.
 const UNKNOWN_SEEN_TTL_MS = 5 * 60 * 1000;
@@ -32,6 +35,8 @@ const PROMPT = "Reply exactly: OK";
 function socksUrlFor(port) {
   return `socks5h://127.0.0.1:${port}`;
 }
+
+
 
 // Read the real exit IP through a socks listener. Uses ASYNC execFile so many
 // workers probe concurrently (a synchronous curl would block the event loop and
