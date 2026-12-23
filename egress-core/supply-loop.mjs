@@ -361,14 +361,17 @@ async function main() {
 
     // 2. FETCH: take the next slice of links and fetch their configs.
     const links = readLines(linksPath);
+    // Skip OpenVPN *.ovpn config files: they are not proxy-subscription URIs
+    // and only waste fetch slices (11.5k of the discovered link list).
+    const usableLinks = links.filter((l) => !/\.ovpn(\?|$)/i.test(l));
     let fetched = 0;
-    if (links.length > 0) {
-      const cursor = ((loop.linkCursor % links.length) + links.length) % links.length;
-      const slice = links.slice(cursor, cursor + args.linkSlice);
-      const nextCursor = (cursor + slice.length) % links.length;
+    if (usableLinks.length > 0) {
+      const cursor = ((loop.linkCursor % usableLinks.length) + usableLinks.length) % usableLinks.length;
+      const slice = usableLinks.slice(cursor, cursor + args.linkSlice);
+      const nextCursor = (cursor + slice.length) % usableLinks.length;
       loop.linkCursor = nextCursor;
       fs.writeFileSync(slicePath, slice.join("\n") + "\n");
-      log(`fetch: ${slice.length} links from cursor ${cursor} -> ${nextCursor} of ${links.length}`);
+      log(`fetch: ${slice.length} links from cursor ${cursor} -> ${nextCursor} of ${usableLinks.length} (non-ovpn)`);
       const code = await runNode(
         path.join(HERE, "fetch-subscriptions.mjs"),
         [
