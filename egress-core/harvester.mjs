@@ -363,7 +363,29 @@ async function main() {
   });
   let cleanThisRun = 0;
 
+  // Funnel counters: screened -> dead(exit-ip) -> duplicate-ip -> quota -> clean/burned.
+  // Every layer is counted so the drop rate per layer is measurable (the old code
+  // silently skipped duplicate-ip, hiding that layer from the funnel).
+  const funnel = { screened: 0, dead: 0, duplicateIp: 0, claimError: 0, quotaReached: 0, clean: 0, burned: 0 };
+  const distinctExitIps = new Set();
+
   function recordVerdict(v) {
+    funnel.screened++;
+    if (v.verdict === "duplicate-ip") {
+      funnel.duplicateIp++;
+      return;
+    }
+    if (v.stage === "claim") {
+      funnel.claimError++;
+      return;
+    }
+    if (v.stage === "exit-ip") {
+      funnel.dead++; // dead proxy (exit-IP probe failed)
+      return;
+    }
+    // Reached the quota stage.
+    funnel.quotaReached++;
+    if (v.exitIp) distinctExitIps.add(v.exitIp);
     if (v.verdict === "clean" && v.exitIp) {
       const key = `${v.exitIp}|${args.model}`;
       pool.nodes[key] = {
@@ -375,9 +397,11 @@ async function main() {
         model: args.model,
       };
       cleanThisRun++;
+      funnel.clean++;
     } else if (v.verdict === "burned" && v.exitIp) {
       const refuseMs = v.retryAfter ? Number(v.retryAfter) * 1000 : 60 * 60 * 1000;
       burnedIps.set(v.exitIp, Date.now() + refuseMs);
+      funnel.burned++;
     }
   }
 
@@ -397,11 +421,20 @@ async function main() {
             log(`verdict ${v.verdict} ${v.name} exit=${v.exitIp ?? "?"} stage=${v.stage}${err}`);
           }
         } catch (e) {
+          funnel.claimError++;
           log(`judge error ${cand.name}: ${String(e?.message || e)}`);
         }
       }
     });
     await Promise.all(workers);
+  }
+
+  function logFunnel() {
+    log(
+      `funnel: screened=${funnel.screened} dead=${funnel.dead} dupIp=${funnel.duplicateIp} ` +
+      `claimErr=${funnel.claimError} quota=${funnel.quotaReached} distinctExitIps=${distinctExitIps.size} ` +
+      `clean=${funnel.clean} burned=${funnel.burned}`
+    );
   }
 
   // Snapshot still-valid burned IPs (drop expired) for state persistence.
@@ -443,6 +476,7 @@ async function main() {
     }
     await runWorkers(args.continuous ? Math.min(Math.max(decision.target, args.maxWorkers), args.slots) : decision.target);
     persist();
+    logFunnel();
     log(`saved pool: clean=${countClean(pool)} total=${Object.keys(pool.nodes).length} cleanThisRun=${cleanThisRun}`);
     // Continuous mode: when the current WAVE is fully screened, advance to the
     // NEXT wave (load the next slice of the supply into the provider). This is
