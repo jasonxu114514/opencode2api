@@ -537,7 +537,7 @@ async function main() {
             log(`evicted pin ${oldName} (slot ${oldInfo.slot}) — pin cap ${maxPins} reached`);
           }
         }
-        pinnedSlots.set(v.name, { slot: v.slot, key });
+        pinnedSlots.set(v.name, { slot: v.slot, key, ip: v.exitIp });
       }
       cleanThisRun++;
       funnel.clean++;
@@ -818,42 +818,49 @@ async function main() {
     // A pinned clean slot can die (free proxies are short-lived). Probe each
     // pinned slot through its listener (ipify, no opencode quota spent) and
     // release dead pins + drop their pool entries so the broker stops dialing
-    // them. Called between batches/idle every ~30s.
+    // them. Called between batches/idle every ~30s. One 5s timeout must NOT
+    // evict a scarce clean exit (slow-but-live probes measured ~4.9s): on a
+    // failed probe retry once with a 12s timeout before releasing.
     let lastPinHealth = 0;
-    async function checkPinnedHealth() {
-      if (pinnedSlots.size === 0) return;
+    async function pinSlotAlive(port, timeoutSec) {
       const { execFile } = await import("node:child_process");
       const { promisify } = await import("node:util");
       const run = promisify(execFile);
-      const checks = [];
-      for (const [name, info] of pinnedSlots) {
-        const port = args.portBase + info.slot;
-        checks.push(
-          (async () => {
-            let ok = false;
-            try {
-              const { stdout } = await run(
-                "curl",
-                ["-s", "-m", "5", "-x", `socks5h://127.0.0.1:${port}`, "https://api64.ipify.org"],
-                { timeout: 7000, encoding: "utf8" }
-              );
-              const out = String(stdout).trim();
-              ok = /^\d{1,3}(\.\d{1,3}){3}$/.test(out) || (out.includes(":") && /^[0-9a-fA-F:]+$/.test(out));
-            } catch {
-              ok = false;
-            }
-            return { name, info, ok };
-          })()
+      try {
+        const { stdout } = await run(
+          "curl",
+          ["-s", "-m", String(timeoutSec), "-x", `socks5h://127.0.0.1:${port}`, "https://api64.ipify.org"],
+          { timeout: timeoutSec * 1000 + 2000, encoding: "utf8" }
         );
+        const out = String(stdout).trim();
+        return /^\d{1,3}(\.\d{1,3}){3}$/.test(out) || (out.includes(":") && /^[0-9a-fA-F:]+$/.test(out));
+      } catch {
+        return false;
       }
-      const results = await Promise.all(checks);
+    }
+    async function checkPinnedHealth() {
+      if (pinnedSlots.size === 0) return;
+      const results = await Promise.all(
+        [...pinnedSlots].map(async ([name, info]) => ({
+          name,
+          info,
+          ok: await pinSlotAlive(args.portBase + info.slot, 5),
+        }))
+      );
       for (const r of results) {
+        if (!r.ok) {
+          // Second chance with a longer timeout before evicting.
+          await new Promise((res) => setTimeout(res, 1500));
+          r.ok = await pinSlotAlive(args.portBase + r.info.slot, 12);
+        }
         if (r.ok) continue;
         pinnedSlots.delete(r.name);
         pinnedLines.delete(r.name);
         try { lm.release(r.info.slot); } catch { /* ignore */ }
         removePoolEntryEverywhere(r.info.key);
-        log(`pin health: released dead pin ${r.name} (slot ${r.info.slot})`);
+        // A released exit must be re-detectable if its proxy revives.
+        if (r.info.ip) seenExitIps.delete(r.info.ip);
+        log(`pin health: released dead pin ${r.name} (slot ${r.info.slot}) after 2 failed probes`);
       }
     }
 
