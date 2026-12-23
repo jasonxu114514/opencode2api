@@ -1,0 +1,344 @@
+#!/usr/bin/env node
+// Unified supply loop orchestrator (design §5.1, 2026-12-23).
+//
+// Two independent rhythms so fetching never blocks screening:
+//
+//   PRODUCER (this loop):
+//     1. DISCOVER  scrape.mjs --if-needed --emit-links -> links.txt (top-up)
+//     2. FETCH     fetch-subscriptions.mjs on the next link slice -> snapshot
+//     3. APPEND    fresh configs -> supply.txt (strictly append-only)
+//     4. sleep cycle-interval, repeat
+//
+//   CONSUMER (spawned ONCE, not awaited per cycle):
+//     harvester.mjs --stream-source supply.txt --batch-size N
+//     tails the supply by byte offset, screens in batches, merges clean exits
+//     into the broker pool, idles when the supply has no fresh rows.
+//     The loop monitors the child and restarts it on crash.
+//
+// State dir (persistent — NOT /tmp, which is wiped on reboot):
+//   links.txt, supply.txt, snapshot.txt, links-slice.txt, loop.json,
+//   vpn-proxies-seed.txt, appended.hashes.bin, harvester.log, harvest-pool.json,
+//   harvester-state.json (+ .hashes.bin), discovery-out/
+//
+// Usage:
+//   node egress-core/supply-loop.mjs [--state-dir DIR] [--once] [--no-harvester]
+//
+// Builtins only.
+
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { digestOf, createHashLog } from "./hash-log.mjs";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const DEFAULT_LINKS_SEED =
+  "/home/gfardad/projects/great-proxy/harvest/discovered-20261217/subscriptions.txt";
+const DEFAULT_MANUAL_SUPPLY = "/tmp/vpn-proxies.txt";
+const DEFAULT_MERGE_POOL = "/home/gfardad/.local/state/native-free/clean-exit.json";
+
+function nowIso() {
+  return new Date().toISOString();
+}
+function log(...a) {
+  console.error(`[${nowIso()}]`, ...a);
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function parseArgs(argv) {
+  const home = process.env.HOME || os.homedir();
+  const args = {
+    stateDir: path.join(home, ".local", "state", "egress-supply-loop"),
+    linksSeed: DEFAULT_LINKS_SEED,
+    manualSupply: DEFAULT_MANUAL_SUPPLY,
+    cycleInterval: 10 * 60 * 1000,
+    discoveryInterval: 6 * 60 * 60 * 1000,
+    linkSlice: 2000,
+    fetchConcurrency: 32,
+    fetchTimeout: 8000,
+    slots: 64,
+    portBase: 57000,
+    harvestController: "http://127.0.0.1:19931",
+    batchSize: 10000,
+    batchLoadCap: 4000,
+    maxWorkers: 64,
+    broker: "http://127.0.0.1:18790",
+    mergePool: DEFAULT_MERGE_POOL,
+    model: "deepseek-v4.1-flash-free",
+    idleMs: 5000,
+    noHarvester: false,
+    skipDiscovery: false,
+    once: false,
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--state-dir") args.stateDir = argv[++i];
+    else if (a === "--links-seed") args.linksSeed = argv[++i];
+    else if (a === "--manual-supply") args.manualSupply = argv[++i];
+    else if (a === "--cycle-interval") args.cycleInterval = Number(argv[++i]);
+    else if (a === "--discovery-interval") args.discoveryInterval = Number(argv[++i]);
+    else if (a === "--link-slice") args.linkSlice = Number(argv[++i]);
+    else if (a === "--fetch-concurrency") args.fetchConcurrency = Number(argv[++i]);
+    else if (a === "--fetch-timeout") args.fetchTimeout = Number(argv[++i]);
+    else if (a === "--slots") args.slots = Number(argv[++i]);
+    else if (a === "--port-base") args.portBase = Number(argv[++i]);
+    else if (a === "--harvest-controller") args.harvestController = argv[++i];
+    else if (a === "--batch-size") args.batchSize = Number(argv[++i]);
+    else if (a === "--batch-load-cap") args.batchLoadCap = Number(argv[++i]);
+    else if (a === "--max-workers") args.maxWorkers = Number(argv[++i]);
+    else if (a === "--broker") args.broker = argv[++i];
+    else if (a === "--merge-pool") args.mergePool = argv[++i];
+    else if (a === "--model") args.model = argv[++i];
+    else if (a === "--idle-ms") args.idleMs = Number(argv[++i]);
+    else if (a === "--no-harvester") args.noHarvester = true;
+    else if (a === "--skip-discovery") args.skipDiscovery = true;
+    else if (a === "--once") args.once = true;
+    else throw new Error("unknown arg " + a);
+  }
+  return args;
+}
+
+function readLines(file) {
+  try {
+    return fs
+      .readFileSync(file, "utf8")
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+function loadJson(file, fallback) {
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    return fallback;
+  }
+}
+
+function saveJsonAtomic(file, obj) {
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(obj, null, 2) + "\n");
+  fs.renameSync(tmp, file);
+}
+
+// Append only the lines whose config hash is not already in `appendSet`.
+// Returns the number of lines appended.
+function appendFresh(supplyPath, lines, appendSet) {
+  const fresh = [];
+  for (const line of lines) {
+    const d = digestOf(line);
+    if (d === null) continue;
+    if (appendSet.has(d)) continue;
+    appendSet.add(d);
+    fresh.push(line);
+  }
+  if (fresh.length === 0) return 0;
+  fs.appendFileSync(supplyPath, fresh.join("\n") + "\n");
+  appendSet.persist();
+  return fresh.length;
+}
+
+function runNode(script, argv, { stdio = "inherit" } = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [script, ...argv], { stdio });
+    // If piped, drain so the child can never block on a full pipe. Capture the
+    // tail of stderr to surface failures in our log.
+    let tail = "";
+    if (Array.isArray(stdio)) {
+      if (child.stdout) child.stdout.resume();
+      if (child.stderr) {
+        child.stderr.on("data", (d) => {
+          tail = (tail + d.toString()).slice(-4000);
+        });
+      }
+    }
+    child.on("close", (code) => {
+      if (code !== 0 && tail) log(`  child(${path.basename(script)}) stderr tail: ${tail.slice(-500)}`);
+      resolve(code ?? 1);
+    });
+    child.on("error", () => resolve(1));
+  });
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  const stateDir = args.stateDir;
+  fs.mkdirSync(stateDir, { recursive: true });
+
+  const linksPath = path.join(stateDir, "links.txt");
+  const supplyPath = path.join(stateDir, "supply.txt");
+  const snapshotPath = path.join(stateDir, "snapshot.txt");
+  const slicePath = path.join(stateDir, "links-slice.txt");
+  const loopJsonPath = path.join(stateDir, "loop.json");
+  const appendedLogPath = path.join(stateDir, "appended.hashes.bin");
+  const manualSeedPath = path.join(stateDir, "vpn-proxies-seed.txt");
+  const harvesterLogPath = path.join(stateDir, "harvester.log");
+  const harvesterOut = path.join(stateDir, "harvest-pool.json");
+  const harvesterState = path.join(stateDir, "harvester-state.json");
+  const discoveryOut = path.join(stateDir, "discovery-out");
+
+  // --- init: links.txt (seed + growing list) --------------------------------
+  if (!fs.existsSync(linksPath)) {
+    const seedLinks = readLines(args.linksSeed);
+    fs.writeFileSync(linksPath, seedLinks.length ? seedLinks.join("\n") + "\n" : "");
+    log(`links.txt seeded with ${seedLinks.length} links from ${args.linksSeed}`);
+  } else {
+    // Top up links.txt from the seed list (dedupe).
+    const existing = new Set(readLines(linksPath));
+    const seedLinks = readLines(args.linksSeed).filter((l) => !existing.has(l));
+    if (seedLinks.length > 0) {
+      fs.appendFileSync(linksPath, seedLinks.join("\n") + "\n");
+      log(`links.txt topped up with ${seedLinks.length} seed links`);
+    }
+  }
+
+  // --- init: supply.txt (append-only) + manual seed (once) ------------------
+  if (!fs.existsSync(supplyPath)) fs.writeFileSync(supplyPath, "");
+  const loop = loadJson(loopJsonPath, {
+    linkCursor: 0,
+    lastDiscovery: 0,
+    cycles: 0,
+    manualSeedLines: 0,
+    appendedTotal: 0,
+  });
+  const appendSet = createHashLog({ path: appendedLogPath, maxEntries: 5_000_000 });
+
+  // Copy the manual supply to a persistent path (so a reboot doesn't silently
+  // drop it) and append it to supply.txt ONCE (tracked by manualSeedLines).
+  let manualLines = [];
+  if (fs.existsSync(args.manualSupply)) {
+    if (!fs.existsSync(manualSeedPath)) fs.copyFileSync(args.manualSupply, manualSeedPath);
+    manualLines = readLines(manualSeedPath);
+  } else if (fs.existsSync(manualSeedPath)) {
+    manualLines = readLines(manualSeedPath);
+  } else {
+    log(`WARN: manual supply ${args.manualSupply} and persistent seed ${manualSeedPath} both missing`);
+  }
+  if (manualLines.length > loop.manualSeedLines) {
+    const todo = manualLines.slice(loop.manualSeedLines);
+    const n = appendFresh(supplyPath, todo, appendSet);
+    loop.manualSeedLines = manualLines.length;
+    log(`manual supply: appended ${n} fresh of ${todo.length} new seed lines to supply.txt`);
+  }
+
+  // --- consumer: spawn harvester ONCE as a long-running stream child --------
+  let harvesterChild = null;
+  let shuttingDown = false;
+  const startHarvester = () => {
+    const harvesterArgs = [
+      "--stream-source", supplyPath,
+      "--batch-size", String(args.batchSize),
+      "--batch-load-cap", String(args.batchLoadCap),
+      "--max-workers", String(args.maxWorkers),
+      "--slots", String(args.slots),
+      "--port-base", String(args.portBase),
+      "--harvest-controller", args.harvestController,
+      "--harvest-dir", path.join(stateDir, "harvester"),
+      "--out", harvesterOut,
+      "--state-file", harvesterState,
+      "--screened-log", path.join(stateDir, "screened-hashes.bin"),
+      "--merge-pool", args.mergePool,
+      "--broker", args.broker,
+      "--model", args.model,
+      "--idle-ms", String(args.idleMs),
+    ];
+    const logFd = fs.openSync(harvesterLogPath, "a");
+    const child = spawn(process.execPath, [path.join(HERE, "harvester.mjs"), ...harvesterArgs], {
+      stdio: ["ignore", logFd, logFd],
+      detached: true,
+    });
+    child._logFd = logFd;
+    child.on("exit", (code, signal) => {
+      log(`harvester child exited (code=${code} signal=${signal})`);
+      harvesterChild = null;
+      if (!shuttingDown && !args.once) {
+        log("restarting harvester child in 2s...");
+        setTimeout(() => {
+          if (!shuttingDown) harvesterChild = startHarvester();
+        }, 2000);
+      }
+    });
+    return child;
+  };
+  if (!args.noHarvester && !args.once) {
+    harvesterChild = startHarvester();
+    log(`spawned harvester (pid ${harvesterChild.pid}) streaming ${supplyPath}`);
+  }
+
+  const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    saveJsonAtomic(loopJsonPath, loop);
+    if (harvesterChild && harvesterChild.pid) {
+      try {
+        process.kill(harvesterChild.pid, "SIGTERM");
+      } catch { /* already gone */ }
+    }
+    process.exit(0);
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+
+  // --- producer loop ---------------------------------------------------------
+  for (; ;) {
+    // 1. DISCOVER: top up links.txt from GitHub (on the slower interval).
+    const now = Date.now();
+    if (!args.skipDiscovery && now - (loop.lastDiscovery || 0) >= args.discoveryInterval) {
+      log("discovery: running scrape.mjs --if-needed --emit-links ...");
+      const code = await runNode(
+        path.join(HERE, "discovery", "scrape.mjs"),
+        ["--out", discoveryOut, "--if-needed", "--emit-links", linksPath],
+        { stdio: ["ignore", "pipe", "pipe"] }
+      ).catch(() => 1);
+      loop.lastDiscovery = Date.now();
+      log(`discovery: scrape exit=${code}`);
+    }
+
+    // 2. FETCH: take the next slice of links and fetch their configs.
+    const links = readLines(linksPath);
+    let fetched = 0;
+    if (links.length > 0) {
+      const cursor = ((loop.linkCursor % links.length) + links.length) % links.length;
+      const slice = links.slice(cursor, cursor + args.linkSlice);
+      const nextCursor = (cursor + slice.length) % links.length;
+      loop.linkCursor = nextCursor;
+      fs.writeFileSync(slicePath, slice.join("\n") + "\n");
+      log(`fetch: ${slice.length} links from cursor ${cursor} -> ${nextCursor} of ${links.length}`);
+      const code = await runNode(
+        path.join(HERE, "fetch-subscriptions.mjs"),
+        [
+          "--links", slicePath,
+          "--out", snapshotPath,
+          "--limit", String(slice.length),
+          "--concurrency", String(args.fetchConcurrency),
+          "--timeout", String(args.fetchTimeout),
+        ],
+        { stdio: ["ignore", "pipe", "pipe"] }
+      ).catch(() => 1);
+      log(`fetch: exit=${code}`);
+      fetched = readLines(snapshotPath).length;
+    } else {
+      log("fetch: links.txt is empty; skipping fetch");
+    }
+
+    // 3. APPEND: add fresh configs to supply.txt (deduped by digest).
+    const snapshotLines = fetched > 0 ? readLines(snapshotPath) : [];
+    const appended = appendFresh(supplyPath, snapshotLines, appendSet);
+    loop.appendedTotal = (loop.appendedTotal || 0) + appended;
+    loop.cycles = (loop.cycles || 0) + 1;
+    saveJsonAtomic(loopJsonPath, loop);
+    log(`append: ${appended} fresh of ${snapshotLines.length} fetched -> ${supplyPath} (total ${loop.appendedTotal})`);
+
+    if (args.once) break;
+    await sleep(args.cycleInterval);
+  }
+}
+
+main().catch((e) => {
+  log("fatal:", String(e?.stack || e));
+  process.exit(1);
+});

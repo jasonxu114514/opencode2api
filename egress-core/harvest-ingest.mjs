@@ -50,6 +50,21 @@ export function configHash(uri) {
 // stable hash-derived name, so mihomo selector matching stays reliable.
 export function nodeNameFor(uri, index) {
   if (typeof uri !== "string") return `cand-${index}`;
+  // vmess:// payload is base64 JSON; mihomo names the proxy by its `ps` field
+  // (and rejects a #fragment on vmess URIs). Use `ps` as the node name so
+  // binds match what mihomo loaded.
+  if (uri.startsWith("vmess://")) {
+    const hashIdx = uri.indexOf("#");
+    const body = (hashIdx === -1 ? uri.slice(8) : uri.slice(8, hashIdx)).trim();
+    try {
+      const b64 = body.replace(/-/g, "+").replace(/_/g, "/");
+      const json = JSON.parse(Buffer.from(b64, "base64").toString("utf8"));
+      const ps = typeof json?.ps === "string" ? json.ps.trim() : "";
+      if (ps) return ps;
+    } catch {
+      // fall through to the hash-derived name
+    }
+  }
   const hashIdx = uri.indexOf("#");
   if (hashIdx !== -1) {
     const rawFrag = uri.slice(hashIdx + 1).trim();

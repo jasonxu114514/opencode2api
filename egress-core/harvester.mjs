@@ -22,7 +22,9 @@
 import fs from "node:fs";
 import { createListenerManager } from "./listener-manager.mjs";
 import { createHarvestJudge } from "./harvest-judge.mjs";
-import { ingestSources } from "./harvest-ingest.mjs";
+import { ingestSources, nodeNameFor } from "./harvest-ingest.mjs";
+import { digestOf, createHashLog } from "./hash-log.mjs";
+import { createSupplyTail } from "./supply-tail.mjs";
 import { createAutoScaler } from "./auto-scale.mjs";
 
 const DEFAULT_PROVIDER = "/home/gfardad/.local/state/native-free/mihomo-broker/egress-provider.yaml";
@@ -50,6 +52,7 @@ function log(...a) {
 async function loadProviderBatched(lm, providerName, lines) {
   const accepted = [];
   let dropped = 0;
+  let failSample = "";
   async function tryLoad(batch) {
     if (batch.length === 0) return;
     lm.writeProvider(batch.join("\n") + "\n");
@@ -58,6 +61,7 @@ async function loadProviderBatched(lm, providerName, lines) {
       for (const l of batch) accepted.push(l);
       return;
     }
+    if (!failSample) failSample = `HTTP ${r.status} ${String(r.text || "").trim().slice(0, 160)}`;
     if (batch.length === 1) {
       dropped++; // single poison line: drop it
       return;
@@ -67,6 +71,7 @@ async function loadProviderBatched(lm, providerName, lines) {
     await tryLoad(batch.slice(mid));
   }
   await tryLoad(lines);
+  if (dropped > 0) log(`provider batch-load dropped ${dropped}/${lines.length}: ${failSample}`);
   // Leave the provider file holding exactly the accepted set so binds resolve,
   // and REFRESH mihomo so its loaded set matches the file (otherwise mihomo
   // still has the last sub-batch loaded and binds for accepted-but-unloaded
@@ -100,6 +105,11 @@ function parseArgs(argv) {
     low: 1000,
     high: 3000,
     headroom: 2,
+    streamSource: "",
+    batchSize: 10000,
+    screenedLog: "",
+    screenedMax: 2000000,
+    idleMs: 5000,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -127,6 +137,11 @@ function parseArgs(argv) {
     else if (a === "--harvest-controller") args.harvestController = argv[++i];
     else if (a === "--harvest-secret") args.harvestSecret = argv[++i];
     else if (a === "--batch-load-cap") args.batchLoadCap = Number(argv[++i]);
+    else if (a === "--stream-source") args.streamSource = argv[++i];
+    else if (a === "--batch-size") args.batchSize = Number(argv[++i]);
+    else if (a === "--screened-log") args.screenedLog = argv[++i];
+    else if (a === "--screened-max") args.screenedMax = Number(argv[++i]);
+    else if (a === "--idle-ms") args.idleMs = Number(argv[++i]);
     else throw new Error("unknown arg " + a);
   }
   return args;
@@ -220,15 +235,24 @@ async function main() {
   // pool (ss excluded) and advances a persisted cursor across it; one-shot mode
   // uses --limit/--skip for a single slice. With no --source, fall back to the
   // broker's egress provider.
-  const sources = args.sources.length > 0 ? args.sources : [DEFAULT_PROVIDER];
-  log(`ingesting sources: ${sources.join(", ")}`);
-  const ing = args.continuous
-    ? ingestSources(sources, {})
-    : ingestSources(sources, { limit: args.limit || undefined, skip: args.skip || 0 });
-  log(`ingest: total=${ing.total} duplicates=${ing.duplicates} unsupported(ss)=${ing.unsupported} unique=${ing.candidates.length}`);
-  if (ing.candidates.length === 0) {
-    log("no candidates; nothing to harvest");
-    return;
+  // Stream mode (--stream-source): the supply is a growing append-only file the
+  // harvester tails by byte offset, batch by batch (design §5.2). No whole-file
+  // ingest: candidates are pulled from the tail per batch.
+  let ing;
+  if (args.streamSource) {
+    ing = { candidates: [], total: 0, duplicates: 0, unsupported: 0 };
+    log(`streaming supply: ${args.streamSource} (batch-size ${args.batchSize}, offset resume)`);
+  } else {
+    const sources = args.sources.length > 0 ? args.sources : [DEFAULT_PROVIDER];
+    log(`ingesting sources: ${sources.join(", ")}`);
+    ing = args.continuous
+      ? ingestSources(sources, {})
+      : ingestSources(sources, { limit: args.limit || undefined, skip: args.skip || 0 });
+    log(`ingest: total=${ing.total} duplicates=${ing.duplicates} unsupported(ss)=${ing.unsupported} unique=${ing.candidates.length}`);
+    if (ing.candidates.length === 0) {
+      log("no candidates; nothing to harvest");
+      return;
+    }
   }
 
   // 2. Dedicated harvester mihomo (slot pool). The harvester runs its OWN
@@ -298,10 +322,19 @@ async function main() {
   let waveOffset = 0; // index into allCandidates where the current wave starts
   let cursor = 0; // index into ing.candidates (the current wave's accepted slice)
 
-  // Load persisted state FIRST (continuous) so a restart resumes the right
-  // wave + cursor + burned map. One-shot starts fresh at wave 0 / cursor 0.
-  const state = args.continuous && args.stateFile ? loadState(args.stateFile) : { cursor: 0, waveOffset: 0, burned: {} };
+  // Load persisted state FIRST (continuous/stream) so a restart resumes the
+  // right wave + cursor + offset + burned map. One-shot starts fresh.
+  const persistState = args.continuous || args.streamSource;
+  const state = persistState && args.stateFile ? loadState(args.stateFile) : { cursor: 0, waveOffset: 0, burned: {} };
   waveOffset = Number.isFinite(state.waveOffset) ? state.waveOffset : 0;
+  // Streaming supply (design §5.2): tail the growing supply by byte offset +
+  // durable screened-hash log so a config is never re-screened.
+  const hashLogPath = args.screenedLog ||
+    (args.stateFile ? `${args.stateFile.replace(/\.json$/, "")}.hashes.bin` : `${args.harvestDir}/screened-hashes.bin`);
+  const hashLog = args.streamSource ? createHashLog({ path: hashLogPath, maxEntries: args.screenedMax }) : null;
+  const tail = args.streamSource
+    ? createSupplyTail({ path: args.streamSource, offset: Number.isFinite(state.offset) ? state.offset : 0 })
+    : null;
 
   // Pool + seen/burned state (needed before the first wave so burned IPs are
   // seeded into the seen set and the judge collapses them without a probe).
@@ -338,14 +371,16 @@ async function main() {
     return waveOffset < allCandidates.length;
   }
 
-  const haveWave = await loadWave();
-  if (!haveWave) {
-    log("no loadable candidates in first wave; nothing to harvest");
-    return;
+  if (!args.streamSource) {
+    const haveWave = await loadWave();
+    if (!haveWave) {
+      log("no loadable candidates in first wave; nothing to harvest");
+      return;
+    }
+    // Restore the persisted cursor within the (re)loaded wave.
+    cursor = Math.min(Number.isFinite(state.cursor) ? state.cursor : 0, ing.candidates.length);
+    log(`screening wave of ${ing.candidates.length} loadable candidates (wave @${waveOffset}, cursor ${cursor}, supply ${allCandidates.length})`);
   }
-  // Restore the persisted cursor within the (re)loaded wave.
-  cursor = Math.min(Number.isFinite(state.cursor) ? state.cursor : 0, ing.candidates.length);
-  log(`screening wave of ${ing.candidates.length} loadable candidates (wave @${waveOffset}, cursor ${cursor}, supply ${allCandidates.length})`);
 
   const judge = createHarvestJudge({
     listenerManager: lm,
@@ -448,8 +483,10 @@ async function main() {
   // Persist the cursor + wave + burned state and flush the pool + broker merge.
   function persist() {
     savePool(args.out, pool);
-    if (args.continuous && args.stateFile) {
-      saveState(args.stateFile, { cursor, waveOffset, burned: burnedSnapshot() });
+    if (persistState && args.stateFile) {
+      const next = { cursor, waveOffset, burned: burnedSnapshot() };
+      if (tail) next.offset = tail.offset;
+      saveState(args.stateFile, next);
     }
     if (args.mergePool) {
       const m = mergeCleanInto(args.mergePool, pool);
@@ -509,6 +546,54 @@ async function main() {
       if (args.stateFile) saveState(args.stateFile, { cursor, waveOffset, burned: burnedSnapshot() });
     }
   };
+
+  if (args.streamSource) {
+    // STREAMING BATCH MODE (design §5.2). Never wraps, never resetSeen: pull up
+    // to --batch-size fresh lines from the tail, dedupe by the screened-hash
+    // log, load the batch into the mihomo provider (bisecting around malformed
+    // configs), screen with the existing judge workers, persist + merge. When
+    // the supply has no fresh lines, idle (sleep) — the producer keeps
+    // appending, and we pick it up on the next poll without a restart.
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    log(`hash-log: ${hashLogPath} (${hashLog.size} screened)`);
+    const maxWorkers = Math.max(1, Math.min(args.maxWorkers, args.slots));
+    for (; ;) {
+      const lines = tail.readNew({ limit: args.batchSize });
+      const fresh = [];
+      for (const line of lines) {
+        const d = digestOf(line);
+        if (d === null) continue;
+        if (hashLog.has(d)) continue;
+        fresh.push({ uri: line, name: nodeNameFor(line, fresh.length), digest: d });
+      }
+      if (fresh.length === 0) {
+        // No fresh candidates. Persist; only idle-sleep when there was no
+        // supply at all (a duplicate-only batch will have more to read next).
+        persist();
+        if (lines.length === 0) await sleep(args.idleMs);
+        continue;
+      }
+      log(`stream batch: ${fresh.length} fresh of ${lines.length} read (offset ${tail.offset})`);
+      const candidateLines = fresh.map((c) => lm.uriWithFragment(c.uri, c.name));
+      const { accepted, dropped } = await loadProviderBatched(lm, "egress", candidateLines);
+      log(`stream provider batch-load: ${accepted.length}/${candidateLines.length} accepted (${dropped} malformed dropped)`);
+      const acceptedSet = new Set(accepted);
+      ing.candidates = fresh.filter((c) => acceptedSet.has(lm.uriWithFragment(c.uri, c.name)));
+      cursor = 0;
+      // Screen the batch in bounded-concurrency chunks (runWorkers(n) screens
+      // n candidates with at most n concurrent workers).
+      while (cursor < ing.candidates.length) {
+        const chunk = Math.min(maxWorkers, ing.candidates.length - cursor);
+        await runWorkers(chunk);
+      }
+      // Mark every fresh config as screened (accepted or malformed-dropped) so
+      // it is never re-screened.
+      for (const c of fresh) hashLog.add(c.digest);
+      hashLog.persist();
+      persist();
+      logFunnel();
+    }
+  }
 
   if (args.once) {
     await tick();

@@ -106,6 +106,7 @@ function parseArgs(argv) {
     allowLan: false,
     user: 'free',
     password: '',
+    emitLinks: '',
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -133,6 +134,9 @@ function parseArgs(argv) {
         break;
       case '--seeds':
         opts.seeds = takeValue();
+        break;
+      case '--emit-links':
+        opts.emitLinks = takeValue();
         break;
       case '--no-search':
         noValue();
@@ -644,6 +648,32 @@ async function main() {
     rejectedCount: rejected,
     errors,
   };
+
+  // Additive: append newly-validated subscription links to a growing link list
+  // (one per line, deduped) so the supply-loop can consume them. A separate
+  // emitter cannot work because report.json stores only redacted hosts, so the
+  // links must be captured here, in-process.
+  if (opts.emitLinks && valid.length > 0) {
+    const emitPath = resolve(opts.emitLinks);
+    let existing = '';
+    try {
+      existing = await readFile(emitPath, 'utf8');
+    } catch {
+      existing = '';
+    }
+    const seenLinks = new Set(existing.split(/\r?\n/).map((l) => l.trim()).filter(Boolean));
+    const added = [];
+    for (const provider of valid) {
+      const link = provider.url;
+      if (!link || seenLinks.has(link)) continue;
+      seenLinks.add(link);
+      added.push(link);
+    }
+    if (added.length > 0) {
+      const sep = existing && !existing.endsWith('\n') ? '\n' : '';
+      await writePrivateFile(emitPath, `${existing}${sep}${added.join('\n')}\n`);
+    }
+  }
 
   const reportPath = join(outDir, 'report.json');
   await writePrivateFile(reportPath, `${JSON.stringify(report, null, 2)}\n`);

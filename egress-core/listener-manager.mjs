@@ -173,6 +173,17 @@ export function createListenerManager(options = {}) {
         .map((l) => l.trim())
         .filter((l) => l && !l.startsWith("#"))
         .map((l) => {
+          if (l.startsWith("vmess://")) {
+            const h = l.indexOf("#");
+            const body = (h === -1 ? l.slice(8) : l.slice(8, h)).trim();
+            try {
+              const b64 = body.replace(/-/g, "+").replace(/_/g, "/");
+              const json = JSON.parse(Buffer.from(b64, "base64").toString("utf8"));
+              return typeof json?.ps === "string" && json.ps.trim() ? json.ps.trim() : null;
+            } catch {
+              return null;
+            }
+          }
           const m = l.match(/#([^#/]+)$/);
           return m ? m[1].trim() : null;
         })
@@ -240,6 +251,13 @@ export function createListenerManager(options = {}) {
   // it under the expected name. Returns the (possibly rewritten) URI.
   function uriWithFragment(uri, nodeName) {
     if (typeof uri !== "string" || !nodeName) return uri;
+    // mihomo rejects a vmess:// URI that carries a #fragment (HTTP 503 on the
+    // whole provider refresh). vmess proxies are named by their JSON `ps`
+    // field, which nodeNameFor already derives — leave the URI untouched.
+    if (uri.startsWith("vmess://")) {
+      const h = uri.indexOf("#");
+      return h === -1 ? uri : uri.slice(0, h).trim();
+    }
     const hashIdx = uri.indexOf("#");
     const base = (hashIdx === -1 ? uri : uri.slice(0, hashIdx)).trim();
     const existingFrag = hashIdx === -1 ? "" : uri.slice(hashIdx + 1).trim();
