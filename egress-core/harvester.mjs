@@ -112,6 +112,7 @@ function parseArgs(argv) {
     screenedLog: "",
     screenedMax: 2000000,
     idleMs: 5000,
+    maxPins: 0,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -144,6 +145,7 @@ function parseArgs(argv) {
     else if (a === "--screened-log") args.screenedLog = argv[++i];
     else if (a === "--screened-max") args.screenedMax = Number(argv[++i]);
     else if (a === "--idle-ms") args.idleMs = Number(argv[++i]);
+    else if (a === "--max-pins") args.maxPins = Number(argv[++i]);
     else throw new Error("unknown arg " + a);
   }
   return args;
@@ -415,11 +417,70 @@ async function main() {
   // silently skipped duplicate-ip, hiding that layer from the funnel).
   const funnel = { screened: 0, dead: 0, duplicateIp: 0, claimError: 0, quotaReached: 0, clean: 0, burned: 0 };
   const distinctExitIps = new Set();
-  // nodeName -> slot index for clean verdicts whose slot stays bound (serving).
+  // nodeName -> { slot, key } for clean verdicts whose slot stays bound (serving).
   const pinnedSlots = new Map();
   // nodeName -> provider line, kept loaded in mihomo while the node is pinned
   // (otherwise the next batch reload would drop it and its slot stops routing).
   const pinnedLines = new Map();
+  // Serving pins share the listener pool with screening. Cap them well below
+  // --slots (default min(24, slots/2)) and evict the oldest pin when full so
+  // screening always has free slots; otherwise pins fill the pool and every
+  // claim fails with "no free slot".
+  const maxPins = args.maxPins > 0 ? args.maxPins : Math.max(1, Math.min(24, Math.floor(args.slots / 2)));
+
+  // Remove a clean pool entry from the local pool AND the merged broker pool
+  // (used on pin eviction / TTL expiry so the broker stops dialing a slot that
+  // has been released or rebound).
+  function removePoolEntryEverywhere(key) {
+    if (pool.nodes[key]) delete pool.nodes[key];
+    if (args.mergePool) {
+      try {
+        const d = JSON.parse(fs.readFileSync(args.mergePool, "utf8"));
+        if (d && d.nodes && d.nodes[key]) {
+          delete d.nodes[key];
+          const tmp = `${args.mergePool}.${process.pid}.tmp`;
+          fs.writeFileSync(tmp, JSON.stringify(d, null, 2) + "\n");
+          fs.renameSync(tmp, args.mergePool);
+        }
+      } catch { /* ignore */ }
+    }
+  }
+
+  // Stream startup prune: clean entries carrying a direct slot `proxy` from a
+  // previous harvester run are stale (mihomo restarts, slot bindings are gone).
+  // Drop them from the local pool and the merged pool so the broker never dials
+  // a rebound/empty slot.
+  if (args.streamSource) {
+    const portMin = args.portBase;
+    const portMax = args.portBase + args.slots;
+    const isStaleProxy = (e) => {
+      if (e.status !== "clean" || typeof e.proxy !== "string") return false;
+      const m = e.proxy.match(/^socks5h:\/\/127\.0\.0\.1:(\d+)$/);
+      if (!m) return false;
+      const p = Number(m[1]);
+      return p >= portMin && p < portMax;
+    };
+    for (const [key, e] of Object.entries(pool.nodes)) {
+      if (isStaleProxy(e)) delete pool.nodes[key];
+    }
+    if (args.mergePool) {
+      try {
+        const d = JSON.parse(fs.readFileSync(args.mergePool, "utf8"));
+        let changed = false;
+        for (const [key, e] of Object.entries(d?.nodes || {})) {
+          if (isStaleProxy(e)) {
+            delete d.nodes[key];
+            changed = true;
+          }
+        }
+        if (changed) {
+          const tmp = `${args.mergePool}.${process.pid}.tmp`;
+          fs.writeFileSync(tmp, JSON.stringify(d, null, 2) + "\n");
+          fs.renameSync(tmp, args.mergePool);
+        }
+      } catch { /* ignore */ }
+    }
+  }
 
   function recordVerdict(v) {
     funnel.screened++;
@@ -451,7 +512,22 @@ async function main() {
         // listener slot bound to this clean node.
         ...(v.slotPort != null ? { proxy: `socks5h://127.0.0.1:${v.slotPort}` } : {}),
       };
-      if (v.slotPort != null && v.slot != null) pinnedSlots.set(v.name, v.slot);
+      if (v.slotPort != null && v.slot != null) {
+        if (pinnedSlots.size >= maxPins) {
+          // Evict the oldest pin: release its slot + drop its pool entry so
+          // screening keeps free slots and the broker stops dialing it.
+          const oldest = pinnedSlots.entries().next().value;
+          if (oldest) {
+            const [oldName, oldInfo] = oldest;
+            pinnedSlots.delete(oldName);
+            pinnedLines.delete(oldName);
+            try { lm.release(oldInfo.slot); } catch { /* ignore */ }
+            removePoolEntryEverywhere(oldInfo.key);
+            log(`evicted pin ${oldName} (slot ${oldInfo.slot}) — pin cap ${maxPins} reached`);
+          }
+        }
+        pinnedSlots.set(v.name, { slot: v.slot, key });
+      }
       cleanThisRun++;
       funnel.clean++;
     } else if (v.verdict === "burned" && v.exitIp) {
@@ -466,15 +542,16 @@ async function main() {
   function releaseExpiredPins() {
     if (pinnedSlots.size === 0) return;
     const now = Date.now();
-    for (const [name, idx] of pinnedSlots) {
-      const entry = Object.values(pool.nodes).find((e) => e.node === name && e.status === "clean");
+    for (const [name, info] of pinnedSlots) {
+      const entry = pool.nodes[info.key];
       const at = entry ? Date.parse(entry.verifiedAt || "") : NaN;
-      const fresh = entry && Number.isFinite(at) && at + (entry.ttlMs ?? 0) > now;
+      const fresh = entry && entry.status === "clean" && Number.isFinite(at) && at + (entry.ttlMs ?? 0) > now;
       if (!fresh) {
         pinnedSlots.delete(name);
         pinnedLines.delete(name);
-        try { lm.release(idx); } catch { /* ignore */ }
-        log(`released pinned slot ${idx} for expired clean node ${name}`);
+        try { lm.release(info.slot); } catch { /* ignore */ }
+        removePoolEntryEverywhere(info.key);
+        log(`released pinned slot ${info.slot} for expired clean node ${name}`);
       }
     }
   }
@@ -630,9 +707,9 @@ async function main() {
       log(`stream provider batch-load: ${accepted.length}/${candidateLines.length} accepted (${dropped} malformed dropped)`);
       // A provider reload can reset select groups; re-assert pinned serving
       // bindings so clean slots keep routing to their pinned node.
-      for (const [name, slotIdx] of pinnedSlots) {
+      for (const [name, info] of pinnedSlots) {
         try {
-          await lm._ctrl("PUT", `/proxies/${lm.groupName(slotIdx)}`, { name });
+          await lm._ctrl("PUT", `/proxies/${lm.groupName(info.slot)}`, { name });
         } catch { /* ignore */ }
       }
       const acceptedSet = new Set(accepted);
