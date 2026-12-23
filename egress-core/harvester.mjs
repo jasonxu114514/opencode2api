@@ -422,6 +422,17 @@ async function main() {
   // nodeName -> provider line, kept loaded in mihomo while the node is pinned
   // (otherwise the next batch reload would drop it and its slot stops routing).
   const pinnedLines = new Map();
+  // Burn-requeue: burned (429) configs whose exit-IP refuse window (retryAfter
+  // or 1h) has not elapsed yet. Keyed by digest string -> { uri, exitIp,
+  // readyAt }. When readyAt passes the exit IP may have quota again, so the
+  // config is re-tested WITHOUT the hash-log skip (a recycled clean source
+  // that needs no new supply).
+  const burnQueue = new Map();
+  if (Array.isArray(state.burnQueue)) {
+    for (const e of state.burnQueue) {
+      if (e && e.digest && e.uri) burnQueue.set(String(e.digest), { uri: e.uri, exitIp: e.exitIp, readyAt: e.readyAt });
+    }
+  }
   // Serving pins share the listener pool with screening. Cap them well below
   // --slots (default min(24, slots/2)) and evict the oldest pin when full so
   // screening always has free slots; otherwise pins fill the pool and every
@@ -530,6 +541,8 @@ async function main() {
       }
       cleanThisRun++;
       funnel.clean++;
+      // A previously burned IP that is now clean leaves the burned set.
+      burnedIps.delete(v.exitIp);
     } else if (v.verdict === "burned" && v.exitIp) {
       const refuseMs = v.retryAfter ? Number(v.retryAfter) * 1000 : 60 * 60 * 1000;
       burnedIps.set(v.exitIp, Date.now() + refuseMs);
@@ -602,6 +615,11 @@ async function main() {
     if (persistState && args.stateFile) {
       const next = { cursor, waveOffset, burned: burnedSnapshot() };
       if (tail) next.offset = committedOffset;
+      if (burnQueue.size > 0) {
+        next.burnQueue = [...burnQueue.entries()].map(([digest, e]) => ({
+          digest, uri: e.uri, exitIp: e.exitIp, readyAt: e.readyAt,
+        }));
+      }
       saveState(args.stateFile, next);
     }
     if (args.mergePool) {
@@ -747,6 +765,18 @@ async function main() {
               attempts.delete(cand.digest);
               confirmed++;
             }
+            // Burned (429): schedule for re-test once the refuse window
+            // elapses (quota may recover). Clean: remove any burn schedule.
+            if (v.verdict === "burned" && v.exitIp) {
+              const refuseMs = v.retryAfter ? Number(v.retryAfter) * 1000 : 60 * 60 * 1000;
+              burnQueue.set(String(cand.digest), {
+                uri: cand.uri,
+                exitIp: v.exitIp,
+                readyAt: Date.now() + (Number.isFinite(refuseMs) && refuseMs > 0 ? refuseMs : 60 * 60 * 1000),
+              });
+            } else if (v.verdict === "clean") {
+              burnQueue.delete(String(cand.digest));
+            }
             // Mid-batch flush every ~5s: clean exits reach the broker pool as
             // soon as they're found (mergeCleanInto) and state/hashes are
             // checkpointed. committedOffset stays at the batch boundary, so a
@@ -858,6 +888,27 @@ async function main() {
         log(`retry batch: ${retryBatch.length} queued configs (offset ${tail.offset})`);
         const r = await screenFresh(retryBatch);
         log(`retry batch result: confirmed=${r.confirmed} requeued=${r.requeued}`);
+        persist();
+        hashLog.persist();
+        logFunnel();
+        continue;
+      }
+
+      // Due burn-queue entries: exit IPs whose 429 refuse window elapsed are
+      // re-testable (quota recovers). Re-test them WITHOUT the hash-log skip —
+      // a recycled clean source that needs no new supply.
+      const nowMs = Date.now();
+      const dueBatch = [];
+      for (const [digest, e] of burnQueue) {
+        if (!(e.readyAt <= nowMs)) continue;
+        burnQueue.delete(digest);
+        dueBatch.push({ uri: e.uri, name: nodeNameFor(e.uri, dueBatch.length), digest: BigInt(digest) });
+        if (dueBatch.length >= args.batchSize) break;
+      }
+      if (dueBatch.length > 0) {
+        log(`burn-requeue batch: ${dueBatch.length} due exit(s) ready for re-test`);
+        const r = await screenFresh(dueBatch);
+        log(`burn-requeue batch result: confirmed=${r.confirmed} requeued=${r.requeued}`);
         persist();
         hashLog.persist();
         logFunnel();

@@ -27,7 +27,7 @@ const NATIVE_PROBE_TIMEOUT_MS = 20_000;
 // respond in <4s, but some slow-but-live probes were measured at ~4.9s. 6s
 // rejects dead proxies ~1.7x faster than 10s while not rejecting those
 // slow-live configs (5s sat right on the boundary and could drop them).
-const IP_PROBE_TIMEOUT_MS = 6_000;
+const IP_PROBE_TIMEOUT_MS = 4_000;
 // Short re-test window for an IP whose quota probe was inconclusive (timeout /
 // fetch error). A definitive clean/burned uses the full pool TTL instead.
 const UNKNOWN_SEEN_TTL_MS = 5 * 60 * 1000;
@@ -182,6 +182,12 @@ export function createHarvestJudge(options = {}) {
         if (seenExitIps instanceof Map && seenExitIps.get(ip.ip) !== undefined) {
           seenExitIps.delete(ip.ip);
         }
+      } else if (q.verdict === "burned") {
+        // Burned (429): the exit IP becomes re-testable when its refuse window
+        // elapses (retryAfter seconds or default 1h) — not after the 6h clean
+        // TTL — so the harvester's burn-requeue loop can re-test it.
+        const refuseMs = q.retryAfter ? Number(q.retryAfter) * 1000 : 60 * 60 * 1000;
+        markSeen(ip.ip, Number.isFinite(refuseMs) && refuseMs > 0 ? refuseMs : 60 * 60 * 1000);
       } else {
         markSeen(ip.ip, seenTtlMs);
       }
