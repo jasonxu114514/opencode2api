@@ -152,13 +152,13 @@ export function createHarvestJudge(options = {}) {
     throw new Error("listenerManager.claim is required");
   }
   // Judge one candidate through a freshly claimed slot. Returns a verdict record.
-  async function judge({ uri, name }) {
+  async function judge({ uri, name, probeTimeoutMs }) {
     let slot = null;
     let keepSlot = false;
     try {
       slot = await lm.claim({ nodeName: name, nodeNames: [name], urisByName: { [name]: uri } });
       // 1+2. exit-IP probe (also proves reachability).
-      const ip = await probeExitIp(slot.port);
+      const ip = await probeExitIp(slot.port, probeTimeoutMs ?? IP_PROBE_TIMEOUT_MS);
       if (!ip.ok) {
         return { name, verdict: "unknown", stage: "exit-ip", error: ip.error, slot: slot.index };
       }

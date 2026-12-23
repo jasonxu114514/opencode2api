@@ -719,7 +719,7 @@ async function main() {
     // whose load failed (transient mihomo 503 or malformed) or whose claim
     // failed are re-queued (bounded attempts) so a transient blip cannot
     // silently discard a whole batch forever.
-    async function screenFresh(batch) {
+    async function screenFresh(batch, opts = {}) {
       const candidateLines = batch.map((c) => lm.uriWithFragment(c.uri, c.name));
       const { accepted, dropped } = await loadProviderBatched(lm, "egress", candidateLines, [...pinnedLines.values()]);
       log(`stream provider batch-load: ${accepted.length}/${candidateLines.length} accepted (${dropped} malformed dropped)`);
@@ -744,7 +744,7 @@ async function main() {
             const cand = acceptedBatch[idx++];
             let v;
             try {
-              v = await judge.judge({ uri: cand.uri, name: cand.name });
+              v = await judge.judge({ uri: cand.uri, name: cand.name, probeTimeoutMs: opts.probeTimeoutMs });
             } catch (e) {
               v = { verdict: "unknown", stage: "claim", name: cand.name, error: String(e?.message || e) };
             }
@@ -907,7 +907,9 @@ async function main() {
       }
       if (dueBatch.length > 0) {
         log(`burn-requeue batch: ${dueBatch.length} due exit(s) ready for re-test`);
-        const r = await screenFresh(dueBatch);
+        // Small batch: use the longer 6s exit-ip probe so slow-but-live exits
+        // (measured ~4.9s) aren't falsely declared dead by the 4s bulk timeout.
+        const r = await screenFresh(dueBatch, { probeTimeoutMs: 6000 });
         log(`burn-requeue batch result: confirmed=${r.confirmed} requeued=${r.requeued}`);
         persist();
         hashLog.persist();
