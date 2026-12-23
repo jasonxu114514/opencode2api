@@ -108,6 +108,26 @@ test("ingestSource decodes HTML-encoded ampersands in stored URI", () => {
   assert.equal(r.candidates[0].uri.includes("&obfs-password=x"), true);
 });
 
+test("ingestSource keeps standard base64 vmess URIs (no literal host:port)", () => {
+  // vmess://<base64 JSON with add+port> is the standard form; the host:port
+  // regex must NOT reject it.
+  const mkVmess = (add, port) => {
+    const json = JSON.stringify({ v: "2", ps: "n", add, port: String(port), id: "x" });
+    return "vmess://" + Buffer.from(json).toString("base64");
+  };
+  const p = tmpFile([mkVmess("host1.example", 443), mkVmess("host2.example", 8443)].join("\n"));
+  const r = ingestSource(p, {});
+  assert.equal(r.candidates.length, 2, "both valid base64 vmess URIs kept");
+  assert.equal(r.unsupported, 0);
+});
+
+test("ingestSource drops malformed base64 vmess (no add/port)", () => {
+  const badJson = "vmess://" + Buffer.from(JSON.stringify({ v: "2", ps: "n" })).toString("base64"); // no add/port
+  const p = tmpFile([badJson, "vmess://not-base64-at-all!!!"].join("\n"));
+  const r = ingestSource(p, {});
+  assert.equal(r.candidates.length, 0, "malformed vmess dropped");
+});
+
 test("ingestSource limit caps candidates (early stop)", () => {
   const lines = [];
   for (let i = 0; i < 50; i++) lines.push(`vless://id${i}@host:443#n${i}`);

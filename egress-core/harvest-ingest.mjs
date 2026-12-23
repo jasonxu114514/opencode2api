@@ -108,8 +108,31 @@ function hasValidHostPort(decoded) {
   return Number.isInteger(port) && port >= 1 && port <= 65535;
 }
 
+// vmess URIs are base64-encoded JSON (vmess://<base64>), NOT host:port form —
+// the add/port live inside the decoded JSON. The host:port regex would wrongly
+// reject every standard vmess URI, so special-case them: decode the base64 and
+// validate that `add` (host) and `port` are present.
+function isValidVmessBase64(decoded) {
+  const m = decoded.match(/^vmess:\/\/([A-Za-z0-9+/=_-]+)$/i);
+  if (!m) return false;
+  try {
+    let b64 = m[1].replace(/-/g, "+").replace(/_/g, "/");
+    const pad = b64.length % 4 === 0 ? "" : "=".repeat(4 - (b64.length % 4));
+    const json = JSON.parse(Buffer.from(b64 + pad, "base64").toString("utf8"));
+    return Boolean(json.add) && json.port !== undefined && json.port !== null && json.port !== "";
+  } catch {
+    return false;
+  }
+}
+
 function isMihomoPoisonous(line) {
   const decoded = decodeHtmlEntities(line);
+  // 0a. vmess base64 form: validate via decoded JSON, not the host:port regex.
+  if (/^vmess:\/\//i.test(decoded)) {
+    if (isValidVmessBase64(decoded)) return false;
+    // Not valid base64 vmess — fall through to the host:port check (some vmess
+    // URIs use host:port form); if that also fails, it is poison.
+  }
   // 0. Structural: must have a valid host:port or mihomo 503s the whole batch.
   if (!hasValidHostPort(decoded)) return true;
   // 3. Placeholder/example endpoints are never real servers.
