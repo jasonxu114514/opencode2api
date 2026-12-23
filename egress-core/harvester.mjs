@@ -298,6 +298,27 @@ async function main() {
   let waveOffset = 0; // index into allCandidates where the current wave starts
   let cursor = 0; // index into ing.candidates (the current wave's accepted slice)
 
+  // Load persisted state FIRST (continuous) so a restart resumes the right
+  // wave + cursor + burned map. One-shot starts fresh at wave 0 / cursor 0.
+  const state = args.continuous && args.stateFile ? loadState(args.stateFile) : { cursor: 0, waveOffset: 0, burned: {} };
+  waveOffset = Number.isFinite(state.waveOffset) ? state.waveOffset : 0;
+
+  // Pool + seen/burned state (needed before the first wave so burned IPs are
+  // seeded into the seen set and the judge collapses them without a probe).
+  const pool = loadPool(args.out);
+  const seenExitIps = new Map();
+  for (const e of Object.values(pool.nodes)) {
+    if (!e.ip) continue;
+    const exp = Date.parse(e.verifiedAt || "") + (e.ttlMs ?? 0);
+    seenExitIps.set(e.ip, Number.isFinite(exp) ? exp : Date.now() + 6 * 60 * 60 * 1000);
+  }
+  const burnedIps = new Map();
+  const nowMs = Date.now();
+  for (const [ip, exp] of Object.entries(state.burned || {})) {
+    if (Number.isFinite(exp) && exp > nowMs) burnedIps.set(ip, exp);
+  }
+  for (const ip of burnedIps.keys()) seenExitIps.set(ip, burnedIps.get(ip));
+
   // Load one wave into the provider and set ing.candidates to the accepted slice.
   async function loadWave() {
     const waveSlice = allCandidates.slice(waveOffset, waveOffset + MAX_BATCH_LOAD);
@@ -322,11 +343,10 @@ async function main() {
     log("no loadable candidates in first wave; nothing to harvest");
     return;
   }
-  log(`screening wave of ${ing.candidates.length} loadable candidates (wave @${waveOffset}, supply ${allCandidates.length})`);
+  // Restore the persisted cursor within the (re)loaded wave.
+  cursor = Math.min(Number.isFinite(state.cursor) ? state.cursor : 0, ing.candidates.length);
+  log(`screening wave of ${ing.candidates.length} loadable candidates (wave @${waveOffset}, cursor ${cursor}, supply ${allCandidates.length})`);
 
-  // TTL-aware seen set (Map<ip, expiresAtMs>) so an exit IP ages out and a
-  // wrapped continuous run can re-test it after its pool TTL lapses.
-  const seenExitIps = new Map();
   const judge = createHarvestJudge({
     listenerManager: lm,
     model: args.model,
@@ -334,43 +354,13 @@ async function main() {
     seenExitIps,
   });
 
-  // 3. Auto-scale controller.
+  // Auto-scale controller.
   const scaler = createAutoScaler({
     low: args.low,
     high: args.high,
     headroom: args.headroom,
     maxWorkers: Math.min(args.maxWorkers, args.slots),
   });
-
-  // 4. Pool state + cursor. Continuous mode persists the cursor in a state
-  // file so a restart resumes where it left off; one-shot starts at --skip.
-  const pool = loadPool(args.out);
-  // Seed seenExitIps from existing pool entries so we do not re-add covered IPs.
-  // Seed the TTL expiry from each entry's verifiedAt + ttlMs so already-expired
-  // pool entries do not permanently block re-detection.
-  for (const e of Object.values(pool.nodes)) {
-    if (!e.ip) continue;
-    const exp = Date.parse(e.verifiedAt || "") + (e.ttlMs ?? 0);
-    seenExitIps.set(e.ip, Number.isFinite(exp) ? exp : Date.now() + 6 * 60 * 60 * 1000);
-  }
-
-  // NOTE: in one-shot mode ingestSources ALREADY applied --skip (sliced the
-  // candidate list), so the cursor must start at 0 here — re-applying skip
-  // would double-skip and run zero workers. In continuous mode the persisted
-  // cursor is an index into the full (un-sliced) candidate list.
-  const state = args.continuous && args.stateFile ? loadState(args.stateFile) : { cursor: 0, burned: {} };
-  cursor = Math.min(state.cursor, ing.candidates.length);
-  // exit_ip -> refuseUntil. Seeded from persisted state so a restart does not
-  // re-judge IPs whose free quota is already exhausted (each re-judge is a real
-  // inference that wastes quota + time).
-  const burnedIps = new Map();
-  const nowMs = Date.now();
-  for (const [ip, exp] of Object.entries(state.burned || {})) {
-    if (Number.isFinite(exp) && exp > nowMs) burnedIps.set(ip, exp);
-  }
-  // Seed the seen set with still-burned IPs so the judge collapses them without
-  // spending a quota probe.
-  for (const ip of burnedIps.keys()) seenExitIps.set(ip, burnedIps.get(ip));
   let cleanThisRun = 0;
 
   function recordVerdict(v) {
@@ -414,16 +404,19 @@ async function main() {
     await Promise.all(workers);
   }
 
-  // Persist the cursor and flush the pool + broker merge. Returns true when the
-  // whole candidate pool has been screened (caller decides whether to wrap).
+  // Snapshot still-valid burned IPs (drop expired) for state persistence.
+  function burnedSnapshot() {
+    const now = Date.now();
+    const burned = {};
+    for (const [ip, exp] of burnedIps) if (exp > now) burned[ip] = exp;
+    return burned;
+  }
+
+  // Persist the cursor + wave + burned state and flush the pool + broker merge.
   function persist() {
     savePool(args.out, pool);
     if (args.continuous && args.stateFile) {
-      // Persist still-valid burned IPs so a restart does not re-judge them.
-      const now = Date.now();
-      const burned = {};
-      for (const [ip, exp] of burnedIps) if (exp > now) burned[ip] = exp;
-      saveState(args.stateFile, { cursor, burned });
+      saveState(args.stateFile, { cursor, waveOffset, burned: burnedSnapshot() });
     }
     if (args.mergePool) {
       const m = mergeCleanInto(args.mergePool, pool);
@@ -458,10 +451,11 @@ async function main() {
     // When the whole supply is exhausted, wrap back to wave 0 (fresh proxies
     // rotate in over time; a wrapped pass can surface recovered quota).
     if (args.continuous && cursor >= ing.candidates.length) {
+      const finishedClean = cleanThisRun;
       cleanThisRun = 0;
       if (advanceWave()) {
-        log(`wave @${waveOffset - MAX_BATCH_LOAD} exhausted (${cleanThisRun} clean) — advancing to next wave`);
-        const ok = await loadWave();
+        log(`wave exhausted (${finishedClean} clean) — advancing to next wave`);
+        let ok = await loadWave();
         if (!ok) {
           // This wave had no loadable candidates; try the next one.
           while (!ok && advanceWave()) ok = await loadWave();
@@ -478,7 +472,7 @@ async function main() {
       }
       // Reset the seen set so a fresh pass can re-test IPs whose quota recovered.
       judge.resetSeen();
-      if (args.stateFile) saveState(args.stateFile, { cursor, waveOffset });
+      if (args.stateFile) saveState(args.stateFile, { cursor, waveOffset, burned: burnedSnapshot() });
     }
   };
 
