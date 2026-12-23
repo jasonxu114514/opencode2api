@@ -126,6 +126,7 @@ function parseArgs(argv) {
     else if (a === "--harvest-dir") args.harvestDir = argv[++i];
     else if (a === "--harvest-controller") args.harvestController = argv[++i];
     else if (a === "--harvest-secret") args.harvestSecret = argv[++i];
+    else if (a === "--batch-load-cap") args.batchLoadCap = Number(argv[++i]);
     else throw new Error("unknown arg " + a);
   }
   return args;
