@@ -31,6 +31,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { digestOf, createHashLog } from "./hash-log.mjs";
+import { isSupportedConfigLine } from "./harvest-ingest.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_LINKS_SEED =
@@ -139,6 +140,9 @@ function saveJsonAtomic(file, obj) {
 function appendFresh(supplyPath, lines, appendSet) {
   const fresh = [];
   for (const line of lines) {
+    // Keep non-loadable lines (ss/socks4/https/wireguard/poison) out of the
+    // supply entirely: the harvester's allowlist would skip them anyway.
+    if (!isSupportedConfigLine(line)) continue;
     const d = digestOf(line);
     if (d === null) continue;
     if (appendSet.has(d)) continue;

@@ -50,35 +50,9 @@ export function configHash(uri) {
 // stable hash-derived name, so mihomo selector matching stays reliable.
 export function nodeNameFor(uri, index) {
   if (typeof uri !== "string") return `cand-${index}`;
-  // vmess:// payload is base64 JSON; mihomo names the proxy by its `ps` field
-  // (and rejects a #fragment on vmess URIs). Use `ps` as the node name so
-  // binds match what mihomo loaded.
-  if (uri.startsWith("vmess://")) {
-    const hashIdx = uri.indexOf("#");
-    const body = (hashIdx === -1 ? uri.slice(8) : uri.slice(8, hashIdx)).trim();
-    try {
-      const b64 = body.replace(/-/g, "+").replace(/_/g, "/");
-      const json = JSON.parse(Buffer.from(b64, "base64").toString("utf8"));
-      const ps = typeof json?.ps === "string" ? json.ps.trim() : "";
-      if (ps) return ps;
-    } catch {
-      // fall through to the hash-derived name
-    }
-  }
-  const hashIdx = uri.indexOf("#");
-  if (hashIdx !== -1) {
-    const rawFrag = uri.slice(hashIdx + 1).trim();
-    if (rawFrag) {
-      let frag = rawFrag;
-      try {
-        frag = decodeURIComponent(rawFrag);
-      } catch {
-        frag = rawFrag; // malformed percent-encoding; use as-is
-      }
-      if (frag && /^[\x21-\x7E]+$/.test(frag) && !/\s/.test(frag)) return frag;
-    }
-  }
-  // Derive a stable name from the hash so re-ingest is idempotent.
+  // Always use a hash-derived unique name: fragment/ps display names collide
+  // constantly in free subscription lists (many configs named "美国", "US", …)
+  // and mihomo dedupes same-named proxies — which makes some nodes unbindable.
   const h = configHash(uri);
   return h ? `cand-${h.slice(0, 16)}` : `cand-${index}`;
 }
@@ -166,6 +140,22 @@ function isMihomoPoisonous(line) {
 // Parse a source file into { uri, name } candidates, deduped by config hash.
 // `limit` caps how many candidates are collected (early-stop), so a huge source
 // (e.g. a 1.9M-line harvest) does not have to be fully materialized.
+//
+// Streaming-usable helpers (exported for the harvester's tail mode, which does
+// not go through ingestSource): a line is loadable iff its scheme is in the
+// mihomo allowlist and it is not a known provider-poison class.
+export function normalizeConfigLine(line) {
+  return decodeHtmlEntities(String(line ?? "").trim());
+}
+
+export function isSupportedConfigLine(line) {
+  const trimmed = String(line ?? "").trim();
+  if (!trimmed || trimmed.startsWith("#")) return false;
+  const schemeMatch = trimmed.match(/^([a-z0-9]+):\/\//i);
+  if (!schemeMatch || !MIHOMO_SCHEMES.has(schemeMatch[1].toLowerCase())) return false;
+  return !isMihomoPoisonous(trimmed);
+}
+
 export function ingestSource(filePath, { seenHashes, limit } = {}) {
   const seen = seenHashes ?? new Set();
   const out = [];

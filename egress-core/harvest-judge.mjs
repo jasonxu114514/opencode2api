@@ -114,6 +114,9 @@ export function createHarvestJudge(options = {}) {
   // block re-detection forever).
   const seenExitIps = options.seenExitIps ?? new Map();
   const seenTtlMs = options.seenTtlMs ?? 6 * 60 * 60 * 1000;
+  // When true, a CLEAN verdict pins its listener slot (not released) and the
+  // verdict carries slotPort so the caller can register a servable proxy URL.
+  const keepCleanSlots = options.keepCleanSlots === true;
 
   function isSeen(ip) {
     if (seenExitIps instanceof Map) {
@@ -151,6 +154,7 @@ export function createHarvestJudge(options = {}) {
   // Judge one candidate through a freshly claimed slot. Returns a verdict record.
   async function judge({ uri, name }) {
     let slot = null;
+    let keepSlot = false;
     try {
       slot = await lm.claim({ nodeName: name, nodeNames: [name], urisByName: { [name]: uri } });
       // 1+2. exit-IP probe (also proves reachability).
@@ -181,6 +185,7 @@ export function createHarvestJudge(options = {}) {
       } else {
         markSeen(ip.ip, seenTtlMs);
       }
+      if (q.verdict === "clean" && keepCleanSlots) keepSlot = true;
       return {
         name,
         verdict: q.verdict,
@@ -190,11 +195,13 @@ export function createHarvestJudge(options = {}) {
         retryAfter: q.retryAfter ?? null,
         error: q.error ?? null,
         slot: slot.index,
+        slotPort: keepSlot ? slot.port : null,
       };
     } catch (e) {
       return { name, verdict: "unknown", stage: "claim", error: String(e?.message || e) };
     } finally {
-      if (slot) {
+      // A pinned clean slot stays bound (its listener keeps serving that node).
+      if (slot && !keepSlot) {
         try {
           await lm.release(slot);
         } catch {

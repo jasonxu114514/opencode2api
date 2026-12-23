@@ -251,12 +251,22 @@ export function createListenerManager(options = {}) {
   // it under the expected name. Returns the (possibly rewritten) URI.
   function uriWithFragment(uri, nodeName) {
     if (typeof uri !== "string" || !nodeName) return uri;
-    // mihomo rejects a vmess:// URI that carries a #fragment (HTTP 503 on the
-    // whole provider refresh). vmess proxies are named by their JSON `ps`
-    // field, which nodeNameFor already derives — leave the URI untouched.
+    // mihomo rejects a vmess:// URI that carries a #fragment; vmess proxies are
+    // named by their JSON `ps` field. Rewrite `ps` to the unique node name so
+    // the loaded proxy name matches what the harvester binds (this also avoids
+    // name collisions between configs sharing a display name).
     if (uri.startsWith("vmess://")) {
       const h = uri.indexOf("#");
-      return h === -1 ? uri : uri.slice(0, h).trim();
+      const body = (h === -1 ? uri.slice(8) : uri.slice(8, h)).trim();
+      try {
+        const b64 = body.replace(/-/g, "+").replace(/_/g, "/");
+        const pad = b64.length % 4 === 0 ? "" : "=".repeat(4 - (b64.length % 4));
+        const json = JSON.parse(Buffer.from(b64 + pad, "base64").toString("utf8"));
+        json.ps = nodeName;
+        return `vmess://${Buffer.from(JSON.stringify(json), "utf8").toString("base64")}`;
+      } catch {
+        return h === -1 ? uri : uri.slice(0, h).trim();
+      }
     }
     const hashIdx = uri.indexOf("#");
     const base = (hashIdx === -1 ? uri : uri.slice(0, hashIdx)).trim();
@@ -275,15 +285,24 @@ export function createListenerManager(options = {}) {
     }
     // Find a free slot and RESERVE IT SYNCHRONOUSLY before any await, so
     // concurrent claimers cannot all pick the same slot and race the binds.
+    // If every slot is busy (e.g. clean nodes pinned for serving), wait
+    // briefly for a release instead of failing the candidate outright.
     let slot = null;
-    for (let i = 0; i < slots; i++) {
-      const s = slotState.get(i);
-      if (s.status === "free") {
-        slot = s;
-        break;
+    const waitDeadline = Date.now() + 4000;
+    for (; ;) {
+      for (let i = 0; i < slots; i++) {
+        const s = slotState.get(i);
+        if (s.status === "free") {
+          slot = s;
+          break;
+        }
       }
+      if (slot) break;
+      if (Date.now() > waitDeadline) {
+        throw new Error(`no free slot (pool size ${slots}); resize or release slots`);
+      }
+      await new Promise((r) => setTimeout(r, 25));
     }
-    if (!slot) throw new Error(`no free slot (pool size ${slots}); resize or release slots`);
     slot.status = "claimed";
     // Build the name->uri map. A single `uri` + `nodeName` is the common case.
     const map = { ...(urisByName ?? {}) };

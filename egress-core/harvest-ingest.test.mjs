@@ -24,8 +24,10 @@ test("canonicalUri strips the fragment and trims", () => {
   assert.equal(canonicalUri("vmess://abc"), "vmess://abc");
 });
 
-test("nodeNameFor uses ASCII fragment, falls back to hash for emoji/encoded", () => {
-  assert.equal(nodeNameFor("vless://id@h:443#plain-name", 0), "plain-name");
+test("nodeNameFor always uses a unique hash-derived name (fragments collide)", () => {
+  // Fragment display names are not used as node names: many subscription
+  // configs share names like "US"/"美国" and mihomo dedupes same-named proxies.
+  assert.match(nodeNameFor("vless://id@h:443#plain-name", 0), /^cand-[0-9a-f]{16}$/);
   // URL-encoded fragment decodes to emoji -> not safe ASCII -> hash name.
   const enc = "vless://id@h:443#%F0%9F%87%AB%F0%9F%87%AE";
   assert.match(nodeNameFor(enc, 0), /^cand-[0-9a-f]{16}$/);
@@ -33,6 +35,11 @@ test("nodeNameFor uses ASCII fragment, falls back to hash for emoji/encoded", ()
   assert.match(nodeNameFor("vless://id@h:443#🔒", 0), /^cand-[0-9a-f]{16}$/);
   // No fragment -> hash name.
   assert.match(nodeNameFor("vless://id@h:443", 3), /^cand-[0-9a-f]{16}$/);
+  // Two configs with the same fragment name get distinct node names.
+  assert.notEqual(
+    nodeNameFor("vless://a@h:443#US", 0),
+    nodeNameFor("vless://b@h:443#US", 0),
+  );
 });
 
 test("ingestSource dedupes by config hash across lines", () => {

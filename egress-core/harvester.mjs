@@ -22,7 +22,7 @@
 import fs from "node:fs";
 import { createListenerManager } from "./listener-manager.mjs";
 import { createHarvestJudge } from "./harvest-judge.mjs";
-import { ingestSources, nodeNameFor } from "./harvest-ingest.mjs";
+import { ingestSources, nodeNameFor, normalizeConfigLine, isSupportedConfigLine } from "./harvest-ingest.mjs";
 import { digestOf, createHashLog } from "./hash-log.mjs";
 import { createSupplyTail } from "./supply-tail.mjs";
 import { createAutoScaler } from "./auto-scale.mjs";
@@ -48,14 +48,18 @@ function log(...a) {
 // it 503s, split in half and recurse — dropping only the lines that fail.
 // `lines` are provider file lines (URI with #name fragment).
 // Returns { accepted: string[] (lines mihomo loaded), dropped: number }.
-// The provider file is left holding exactly the accepted lines.
-async function loadProviderBatched(lm, providerName, lines) {
+// The provider file is left holding exactly the accepted lines PLUS any
+// `extraLines` (pinned clean nodes that must stay loaded for serving).
+async function loadProviderBatched(lm, providerName, lines, extraLines = []) {
   const accepted = [];
   let dropped = 0;
   let failSample = "";
+  const writeAll = (batch) => {
+    lm.writeProvider([...extraLines, ...batch].join("\n") + "\n");
+  };
   async function tryLoad(batch) {
     if (batch.length === 0) return;
-    lm.writeProvider(batch.join("\n") + "\n");
+    writeAll(batch);
     const r = await lm._ctrl("PUT", `/providers/proxies/${providerName}`);
     if (r.ok) {
       for (const l of batch) accepted.push(l);
@@ -72,11 +76,9 @@ async function loadProviderBatched(lm, providerName, lines) {
   }
   await tryLoad(lines);
   if (dropped > 0) log(`provider batch-load dropped ${dropped}/${lines.length}: ${failSample}`);
-  // Leave the provider file holding exactly the accepted set so binds resolve,
-  // and REFRESH mihomo so its loaded set matches the file (otherwise mihomo
-  // still has the last sub-batch loaded and binds for accepted-but-unloaded
-  // nodes fail "proxy not exist").
-  lm.writeProvider(accepted.length ? accepted.join("\n") + "\n" : "");
+  // Leave the provider file holding the accepted set (+ pinned lines) so binds
+  // resolve, and REFRESH mihomo so its loaded set matches the file.
+  writeAll(accepted);
   await lm._ctrl("PUT", `/providers/proxies/${providerName}`);
   return { accepted, dropped };
 }
@@ -394,6 +396,9 @@ async function main() {
     model: args.model,
     brokerUrl: args.broker,
     seenExitIps,
+    // Stream mode: a clean verdict keeps its listener slot bound so the
+    // broker can dial it directly via the pool entry's `proxy` URL.
+    keepCleanSlots: Boolean(args.streamSource),
   });
 
   // Auto-scale controller.
@@ -410,6 +415,11 @@ async function main() {
   // silently skipped duplicate-ip, hiding that layer from the funnel).
   const funnel = { screened: 0, dead: 0, duplicateIp: 0, claimError: 0, quotaReached: 0, clean: 0, burned: 0 };
   const distinctExitIps = new Set();
+  // nodeName -> slot index for clean verdicts whose slot stays bound (serving).
+  const pinnedSlots = new Map();
+  // nodeName -> provider line, kept loaded in mihomo while the node is pinned
+  // (otherwise the next batch reload would drop it and its slot stops routing).
+  const pinnedLines = new Map();
 
   function recordVerdict(v) {
     funnel.screened++;
@@ -437,13 +447,35 @@ async function main() {
         verifiedAt: nowIso(),
         ttlMs: 6 * 60 * 60 * 1000,
         model: args.model,
+        // Direct-dial URL for the broker (parallel multi-proxy mode): the
+        // listener slot bound to this clean node.
+        ...(v.slotPort != null ? { proxy: `socks5h://127.0.0.1:${v.slotPort}` } : {}),
       };
+      if (v.slotPort != null && v.slot != null) pinnedSlots.set(v.name, v.slot);
       cleanThisRun++;
       funnel.clean++;
     } else if (v.verdict === "burned" && v.exitIp) {
       const refuseMs = v.retryAfter ? Number(v.retryAfter) * 1000 : 60 * 60 * 1000;
       burnedIps.set(v.exitIp, Date.now() + refuseMs);
       funnel.burned++;
+    }
+  }
+
+  // Release pinned serving slots whose clean pool entry is expired/gone, so a
+  // long-running harvester never leaks its listener pool.
+  function releaseExpiredPins() {
+    if (pinnedSlots.size === 0) return;
+    const now = Date.now();
+    for (const [name, idx] of pinnedSlots) {
+      const entry = Object.values(pool.nodes).find((e) => e.node === name && e.status === "clean");
+      const at = entry ? Date.parse(entry.verifiedAt || "") : NaN;
+      const fresh = entry && Number.isFinite(at) && at + (entry.ttlMs ?? 0) > now;
+      if (!fresh) {
+        pinnedSlots.delete(name);
+        pinnedLines.delete(name);
+        try { lm.release(idx); } catch { /* ignore */ }
+        log(`released pinned slot ${idx} for expired clean node ${name}`);
+      }
     }
   }
 
@@ -594,12 +626,22 @@ async function main() {
     // silently discard a whole batch forever.
     async function screenFresh(batch) {
       const candidateLines = batch.map((c) => lm.uriWithFragment(c.uri, c.name));
-      const { accepted, dropped } = await loadProviderBatched(lm, "egress", candidateLines);
+      const { accepted, dropped } = await loadProviderBatched(lm, "egress", candidateLines, [...pinnedLines.values()]);
       log(`stream provider batch-load: ${accepted.length}/${candidateLines.length} accepted (${dropped} malformed dropped)`);
+      // A provider reload can reset select groups; re-assert pinned serving
+      // bindings so clean slots keep routing to their pinned node.
+      for (const [name, slotIdx] of pinnedSlots) {
+        try {
+          await lm._ctrl("PUT", `/proxies/${lm.groupName(slotIdx)}`, { name });
+        } catch { /* ignore */ }
+      }
       const acceptedSet = new Set(accepted);
       const acceptedBatch = batch.filter((c) => acceptedSet.has(lm.uriWithFragment(c.uri, c.name)));
       const verdicts = new Map();
       let idx = 0;
+      let lastFlush = Date.now();
+      let confirmed = 0;
+      let requeued = 0;
       const workers = Array.from(
         { length: Math.max(1, Math.min(maxWorkers, acceptedBatch.length)) },
         async () => {
@@ -613,26 +655,41 @@ async function main() {
             }
             recordVerdict(v);
             verdicts.set(cand, v);
+            // Pin the provider line for clean nodes: it must stay loaded in
+            // mihomo for the pinned slot to keep serving after batch reloads.
+            if (v.verdict === "clean" && v.slotPort != null) {
+              pinnedLines.set(cand.name, lm.uriWithFragment(cand.uri, cand.name));
+            }
+            if (v.verdict !== "duplicate-ip") {
+              const err = v.error ? ` err=${String(v.error).slice(0, 100)}` : "";
+              log(`verdict ${v.verdict} ${cand.name} exit=${v.exitIp ?? "?"} stage=${v.stage}${err}`);
+            }
+            // Definitive = the judge actually ran the exit-ip/quota path.
+            if (v.stage !== "claim") {
+              hashLog.add(cand.digest);
+              attempts.delete(cand.digest);
+              confirmed++;
+            }
+            // Mid-batch flush every ~5s: clean exits reach the broker pool as
+            // soon as they're found (mergeCleanInto) and state/hashes are
+            // checkpointed. committedOffset stays at the batch boundary, so a
+            // crash re-reads the batch and hash-skips confirmed configs.
+            if (Date.now() - lastFlush >= 5000) {
+              lastFlush = Date.now();
+              persist();
+              hashLog.persist();
+            }
           }
         }
       );
       await Promise.all(workers);
 
-      let confirmed = 0;
-      let requeued = 0;
+      // Unaccepted (load-failed) or claim-failed configs: bounded retry queue.
       const requeueLines = [];
       for (const c of batch) {
         const line = lm.uriWithFragment(c.uri, c.name);
         const v = acceptedSet.has(line) ? verdicts.get(c) : null;
-        // Definitive = we actually ran the exit-ip/quota path (not a claim or
-        // load failure). Any stage other than "claim" got a real probe.
-        const definitive = v && v.stage !== "claim";
-        if (definitive) {
-          hashLog.add(c.digest);
-          attempts.delete(c.digest);
-          confirmed++;
-          continue;
-        }
+        if (v && v.stage !== "claim") continue; // already confirmed + hashed
         const n = (attempts.get(c.digest) || 0) + 1;
         if (n >= MAX_RETRIES) {
           log(`retry-limit (${n}) for ${c.name} — marking screened`);
@@ -655,11 +712,26 @@ async function main() {
       if (stopping) break; // signal handler exits; safety
       const lines = tail.readNew({ limit: args.batchSize });
       const fresh = [];
-      for (const line of lines) {
+      let skippedUnsupported = 0;
+      for (const raw of lines) {
+        const line = normalizeConfigLine(raw);
+        if (!line) continue;
         const d = digestOf(line);
         if (d === null) continue;
         if (hashLog.has(d)) continue;
+        // Stream mode bypasses ingestSource, so apply the same allowlist +
+        // poison filter here: unsupported schemes (ss/socks4/https/wireguard…)
+        // and known mihomo-poison lines can never load, so mark them screened
+        // (never re-read) and keep them out of the provider.
+        if (!isSupportedConfigLine(line)) {
+          hashLog.add(d);
+          skippedUnsupported++;
+          continue;
+        }
         fresh.push({ uri: line, name: nodeNameFor(line, fresh.length), digest: d });
+      }
+      if (skippedUnsupported > 0) {
+        log(`stream: skipped ${skippedUnsupported} unsupported/poison line(s) (marked screened)`);
       }
       if (fresh.length > 0) {
         log(`stream batch: ${fresh.length} fresh of ${lines.length} read (offset ${tail.offset})`);
@@ -670,6 +742,7 @@ async function main() {
         // verdict), hashes second (a crash in between costs a re-screen at
         // worst, never a lost clean exit).
         committedOffset = tail.offset;
+        releaseExpiredPins();
         persist();
         hashLog.persist();
         logFunnel();
@@ -678,6 +751,7 @@ async function main() {
       if (lines.length > 0) {
         // Duplicate-only batch: all already screened; commit + persist.
         committedOffset = tail.offset;
+        releaseExpiredPins();
         persist();
         continue;
       }
