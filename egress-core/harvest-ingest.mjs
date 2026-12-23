@@ -93,8 +93,24 @@ function decodeHtmlEntities(s) {
 
 const VALID_FINGERPRINTS = /^(chrome|firefox|safari|edge|ios|android|random|\$random|qr|[0-9a-f]{64})$/i;
 
+// Structural check: a loadable proxy URI must have a scheme, an @-optional
+// userinfo, a host (IPv4, bracketed IPv6, or hostname), and a numeric port
+// 1-65535. Harvested subscriptions contain truncated/garbage lines (e.g.
+// "trojan://ZU)0ryc#", "...:4…") that make mihomo reject the whole provider
+// ("cannot parse 'port' as int"). Drop anything that does not parse.
+const HOST_PORT_RE = /:\/\/(?:[^@\/\s]*@)?(\[[0-9a-fA-F:]+\]|[^:\/?\s#]+):(\d+)(?=[\/?#]|$)/;
+
+function hasValidHostPort(decoded) {
+  const m = decoded.match(HOST_PORT_RE);
+  if (!m) return false;
+  const port = Number(m[2]);
+  return Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
 function isMihomoPoisonous(line) {
   const decoded = decodeHtmlEntities(line);
+  // 0. Structural: must have a valid host:port or mihomo 503s the whole batch.
+  if (!hasValidHostPort(decoded)) return true;
   // 3. Placeholder/example endpoints are never real servers.
   if (/example\.com|hy2-secret@|peer\.example/i.test(decoded)) return true;
   const m = decoded.match(/^(hysteria2|hy2):\/\//i);
