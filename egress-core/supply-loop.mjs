@@ -65,8 +65,11 @@ function parseArgs(argv) {
     cycleInterval: 10 * 60 * 1000,
     discoveryInterval: 6 * 60 * 60 * 1000,
     linkSlice: 2000,
-    fetchConcurrency: 32,
-    fetchTimeout: 8000,
+    fetchConcurrency: 24,
+    fetchTimeout: 6000,
+    fetchRetries: 1,
+    fetchRecoveryConcurrency: 6,
+    fetchRecoveryTimeout: 10000,
     fetchIface: "",
     slots: 64,
     portBase: 57000,
@@ -92,6 +95,9 @@ function parseArgs(argv) {
     else if (a === "--link-slice") args.linkSlice = Number(argv[++i]);
     else if (a === "--fetch-concurrency") args.fetchConcurrency = Number(argv[++i]);
     else if (a === "--fetch-timeout") args.fetchTimeout = Number(argv[++i]);
+    else if (a === "--fetch-retries") args.fetchRetries = Number(argv[++i]);
+    else if (a === "--fetch-recovery-concurrency") args.fetchRecoveryConcurrency = Number(argv[++i]);
+    else if (a === "--fetch-recovery-timeout") args.fetchRecoveryTimeout = Number(argv[++i]);
     else if (a === "--fetch-iface") args.fetchIface = argv[++i];
     else if (a === "--slots") args.slots = Number(argv[++i]);
     else if (a === "--port-base") args.portBase = Number(argv[++i]);
@@ -381,6 +387,9 @@ async function main() {
           "--limit", String(slice.length),
           "--concurrency", String(args.fetchConcurrency),
           "--timeout", String(args.fetchTimeout),
+          "--retries", String(args.fetchRetries),
+          "--recovery-concurrency", String(args.fetchRecoveryConcurrency),
+          "--recovery-timeout", String(args.fetchRecoveryTimeout),
           ...(args.fetchIface ? ["--iface", args.fetchIface] : []),
         ],
         { stdio: ["ignore", "pipe", "pipe"] }

@@ -25,6 +25,11 @@ const DEFAULT_MODEL = "deepseek-v4.1-flash-free";
 // reports an IPv6 exit; IPv4-only exits still report IPv4. api.ipify.org is
 // A-only and would make IPv6-exit proxies look dead.
 const IP_ECHO_URL = "https://api64.ipify.org";
+// Tried only when the primary echo answers with a non-IP body (e.g. an
+// ipify rate-limit/HTML page). All echoes share the probe deadline, and curl
+// failures (unreachable/slow proxy) return immediately without fallback, so
+// dead proxies cost no extra time.
+const IP_ECHO_FALLBACKS = ["https://www.cloudflare.com/cdn-cgi/trace", "https://icanhazip.com"];
 const NATIVE_PROBE_TIMEOUT_MS = 20_000;
 // Dead free proxies stall the SOCKS probe until this cap; live ones usually
 // respond in <4s, but some slow-but-live probes were measured at ~4.9s. 6s
@@ -42,6 +47,17 @@ function socksUrlFor(port) {
 
 
 
+function extractExitIp(body) {
+  const text = String(body || "").trim();
+  const isV4 = (s) => /^\d{1,3}(\.\d{1,3}){3}$/.test(s);
+  const isV6 = (s) => s.includes(":") && /^[0-9a-fA-F:]+$/.test(s);
+  if (isV4(text) || isV6(text)) return text;
+  // Cloudflare cdn-cgi/trace: one `key=value` per line, including `ip=...`.
+  const m = text.match(/^ip=([0-9a-fA-F:.]+)$/m);
+  if (m && (isV4(m[1]) || isV6(m[1]))) return m[1];
+  return null;
+}
+
 // Read the real exit IP through a socks listener. Uses ASYNC execFile so many
 // workers probe concurrently (a synchronous curl would block the event loop and
 // serialize all probes, starving the pool).
@@ -49,20 +65,25 @@ async function probeExitIp(port, timeoutMs = IP_PROBE_TIMEOUT_MS) {
   const { execFile } = await import("node:child_process");
   const { promisify } = await import("node:util");
   const run = promisify(execFile);
-  try {
-    const { stdout } = await run(
-      "curl",
-      ["-s", "-m", String(Math.ceil(timeoutMs / 1000)), "-x", socksUrlFor(port), IP_ECHO_URL],
-      { timeout: timeoutMs + 2000, encoding: "utf8" },
-    );
-    const ip = String(stdout).trim();
-    const isV4 = /^\d{1,3}(\.\d{1,3}){3}$/.test(ip);
-    const isV6 = ip.includes(":") && /^[0-9a-fA-F:]+$/.test(ip);
-    if (isV4 || isV6) return { ok: true, ip };
-    return { ok: false, error: `non-IP response: ${ip.slice(0, 60)}` };
-  } catch (e) {
-    return { ok: false, error: String(e?.message || e) };
+  const deadline = Date.now() + timeoutMs;
+  let lastErr = "probe timeout";
+  for (const url of [IP_ECHO_URL, ...IP_ECHO_FALLBACKS]) {
+    const remain = deadline - Date.now();
+    if (remain < 700) break;
+    try {
+      const { stdout } = await run(
+        "curl",
+        ["-s", "-m", String(Math.ceil(remain / 1000)), "-x", socksUrlFor(port), url],
+        { timeout: remain + 1500, encoding: "utf8" },
+      );
+      const ip = extractExitIp(stdout);
+      if (ip) return { ok: true, ip };
+      lastErr = `non-IP response: ${String(stdout).trim().slice(0, 60)}`;
+    } catch (e) {
+      return { ok: false, error: String(e?.message || e) };
+    }
   }
+  return { ok: false, error: lastErr };
 }
 
 // One real inference through a listener slot (quota oracle). Returns verdict.

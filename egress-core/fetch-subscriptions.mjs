@@ -17,6 +17,7 @@
 // Usage:
 //   node egress-core/fetch-subscriptions.mjs --links subscriptions.txt \
 //        --out fetched-configs.txt [--limit 500] [--concurrency 32] [--timeout 8000]
+//        [--retries 2] [--recovery-concurrency 6] [--recovery-timeout 12000]
 
 import fs from "node:fs";
 import { execFile } from "node:child_process";
@@ -25,8 +26,37 @@ import { configHash } from "./harvest-ingest.mjs";
 
 const execFileP = promisify(execFile);
 const DEFAULT_TIMEOUT_MS = 8000;
-const DEFAULT_CONCURRENCY = 32;
+const DEFAULT_CONCURRENCY = 24;
 const DEFAULT_IFACE = "";
+const DEFAULT_RETRIES = 1;
+// Bursting many concurrent fetches through the Throne tunnel can trip the
+// upstream proxy's stream limit ("too many open streams" in the Throne log):
+// every in-flight curl fails at once and the whole slice looks dead. A gentle
+// second pass at low concurrency recovers those links.
+const DEFAULT_RECOVERY_CONCURRENCY = 6;
+const DEFAULT_RECOVERY_TIMEOUT_MS = 10000;
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Transport errors (curl exit / fetch throw), empty status, 429 and 5xx are
+// transient and worth retrying; HTTP 4xx (except 429) means the link is gone.
+export function isTransientStatus(status) {
+  if (typeof status === "string") return status.startsWith("err:");
+  return !status || status === 429 || status >= 500;
+}
+
+async function fetchWithRetry(url, args, timeoutMs, retries) {
+  let res;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    res = args.iface
+      ? await fetchLinkViaCurl(url, timeoutMs, args.iface)
+      : await fetchLink(url, timeoutMs);
+    if (res.uris.length > 0) return res;
+    if (attempt === retries || !isTransientStatus(res.status)) return res;
+    await sleep(250 * 2 ** attempt + Math.floor(Math.random() * 150));
+  }
+  return res;
+}
 
 // Fetch a link via curl (used when --iface is given: bind the source address to
 // the Throne tunnel's IP so ISP-blocked hosts like raw.githubusercontent.com are
@@ -69,6 +99,9 @@ function parseArgs(argv) {
     concurrency: DEFAULT_CONCURRENCY,
     timeout: DEFAULT_TIMEOUT_MS,
     iface: DEFAULT_IFACE,
+    retries: DEFAULT_RETRIES,
+    recoveryConcurrency: DEFAULT_RECOVERY_CONCURRENCY,
+    recoveryTimeout: DEFAULT_RECOVERY_TIMEOUT_MS,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -78,6 +111,9 @@ function parseArgs(argv) {
     else if (a === "--concurrency") args.concurrency = Number(argv[++i]);
     else if (a === "--timeout") args.timeout = Number(argv[++i]);
     else if (a === "--iface") args.iface = argv[++i];
+    else if (a === "--retries") args.retries = Number(argv[++i]);
+    else if (a === "--recovery-concurrency") args.recoveryConcurrency = Number(argv[++i]);
+    else if (a === "--recovery-timeout") args.recoveryTimeout = Number(argv[++i]);
     else throw new Error("unknown arg " + a);
   }
   if (!args.links) throw new Error("--links is required");
@@ -231,37 +267,88 @@ async function main() {
     .map((l) => l.trim())
     .filter((l) => l && /^https?:\/\//i.test(l));
   const batch = args.limit ? links.slice(0, args.limit) : links;
-  log(`fetching ${batch.length} subscription links (concurrency ${args.concurrency}, timeout ${args.timeout}ms)`);
+  log(
+    `fetching ${batch.length} subscription links (concurrency ${args.concurrency}, timeout ${args.timeout}ms, ` +
+    `retries ${args.retries}, recovery c=${args.recoveryConcurrency} t=${args.recoveryTimeout}ms)`
+  );
+
+  const results = new Array(batch.length);
+  async function runPass(indices, concurrency, timeoutMs, retries, abortOnZero = false) {
+    let i = 0;
+    let completed = 0;
+    let aliveCount = 0;
+    let transientCount = 0;
+    let aborted = false;
+    const workers = Array.from({ length: Math.min(concurrency, indices.length) }, async () => {
+      for (; ;) {
+        if (aborted) return;
+        const pos = i++;
+        if (pos >= indices.length) return;
+        const idx = indices[pos];
+        const res = await fetchWithRetry(batch[idx], args, timeoutMs, retries);
+        results[idx] = res;
+        completed++;
+        if (res.uris.length > 0) aliveCount++;
+        else if (isTransientStatus(res.status)) transientCount++;
+        // A burst over the stream limit fails every in-flight fetch; once a
+        // couple of waves all failed, stop wasting timeouts on the rest.
+        if (abortOnZero && !aborted && completed >= Math.max(2 * concurrency, 24) && aliveCount === 0 && transientCount >= completed * 0.5) {
+          aborted = true;
+        }
+      }
+    });
+    await Promise.all(workers);
+    return { aborted, completed };
+  }
+
+  const pass1 = await runPass(batch.map((_, i) => i), args.concurrency, args.timeout, args.retries, true);
+  if (pass1.aborted) {
+    log(`pass 1 aborted early after ${pass1.completed}/${batch.length} links (0 alive, transient failures)`);
+  }
+
+  const retryIdx = [];
+  for (let i = 0; i < results.length; i++) {
+    const r = results[i];
+    if (!r || (r.uris.length === 0 && isTransientStatus(r.status))) retryIdx.push(i);
+  }
+  if (retryIdx.length > 0 && args.recoveryConcurrency > 0 && args.recoveryTimeout > 0) {
+    log(`recovery pass: ${retryIdx.length} unfetched/transient-failed links at concurrency ${args.recoveryConcurrency}`);
+    const pass2 = await runPass(retryIdx, args.recoveryConcurrency, args.recoveryTimeout, 1, true);
+    if (pass2.aborted) log(`recovery pass aborted early after ${pass2.completed}/${retryIdx.length} links`);
+  }
 
   const seen = new Set();
   const outUris = [];
   let alive = 0;
   let dead = 0;
-  let cursor = 0;
-
-  const workers = Array.from({ length: Math.min(args.concurrency, batch.length) }, async () => {
-    while (cursor < batch.length) {
-      const url = batch[cursor++];
-      const { uris, status } = args.iface
-        ? await fetchLinkViaCurl(url, args.timeout, args.iface)
-        : await fetchLink(url, args.timeout);
-      if (uris.length > 0) {
-        alive++;
-        for (const u of uris) {
-          const h = configHash(u);
-          if (!h || seen.has(h)) continue;
-          seen.add(h);
-          outUris.push(u);
-        }
-      } else {
-        dead++;
-      }
+  const statusHist = new Map();
+  for (const r of results) {
+    if (!r) {
+      dead++;
+      statusHist.set("aborted", (statusHist.get("aborted") || 0) + 1);
+      continue;
     }
-  });
-  await Promise.all(workers);
+    if (r.uris.length > 0) {
+      alive++;
+      for (const u of r.uris) {
+        const h = configHash(u);
+        if (!h || seen.has(h)) continue;
+        seen.add(h);
+        outUris.push(u);
+      }
+    } else {
+      dead++;
+      const key = typeof r.status === "string" ? "err" : `http${r.status}`;
+      statusHist.set(key, (statusHist.get(key) || 0) + 1);
+    }
+  }
 
   fs.writeFileSync(args.out, outUris.length ? outUris.join("\n") + "\n" : "");
-  log(`done: ${alive} alive / ${dead} dead links, ${outUris.length} unique configs written to ${args.out}`);
+  const hist = [...statusHist].map(([k, v]) => `${k}=${v}`).join(" ");
+  log(
+    `done: ${alive} alive / ${dead} dead links, ${outUris.length} unique configs written to ${args.out}` +
+    (hist ? ` [${hist}]` : "")
+  );
 }
 
 // Only run as a CLI when invoked directly, so the module is importable (for
