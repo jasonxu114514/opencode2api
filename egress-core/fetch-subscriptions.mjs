@@ -215,7 +215,11 @@ async function main() {
   log(`done: ${alive} alive / ${dead} dead links, ${outUris.length} unique configs written to ${args.out}`);
 }
 
-main().catch((e) => {
-  log("fatal:", String(e?.stack || e));
-  process.exit(1);
-});
+// Only run as a CLI when invoked directly, so the module is importable (for
+// tests and the subscription-pipeline) without requiring --links.
+if (process.argv[1] && import.meta.url === new URL(`file://${process.argv[1]}`).href) {
+  main().catch((e) => {
+    log("fatal:", String(e?.stack || e));
+    process.exit(1);
+  });
+}
