@@ -40,7 +40,7 @@ function log(...a) {
 
 function parseArgs(argv) {
   const args = {
-    sources: [DEFAULT_PROVIDER],
+    sources: [],
     controller: "http://127.0.0.1:18893",
     secret: "",
     harvestDir: "/tmp/egress-harvester",
@@ -66,6 +66,7 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--source") args.sources.push(argv[++i]);
+    // (no --source -> sources stays empty; main() falls back to DEFAULT_PROVIDER)
     else if (a === "--controller") args.controller = argv[++i];
     else if (a === "--secret") args.secret = argv[++i];
     else if (a === "--slots") args.slots = Number(argv[++i]);
@@ -178,11 +179,13 @@ async function main() {
 
   // 1. Ingest + dedupe candidates. Continuous mode ingests the FULL loadable
   // pool (ss excluded) and advances a persisted cursor across it; one-shot mode
-  // uses --limit/--skip for a single slice.
-  log(`ingesting sources: ${args.sources.join(", ")}`);
+  // uses --limit/--skip for a single slice. With no --source, fall back to the
+  // broker's egress provider.
+  const sources = args.sources.length > 0 ? args.sources : [DEFAULT_PROVIDER];
+  log(`ingesting sources: ${sources.join(", ")}`);
   const ing = args.continuous
-    ? ingestSources(args.sources, {})
-    : ingestSources(args.sources, { limit: args.limit || undefined, skip: args.skip || 0 });
+    ? ingestSources(sources, {})
+    : ingestSources(sources, { limit: args.limit || undefined, skip: args.skip || 0 });
   log(`ingest: total=${ing.total} duplicates=${ing.duplicates} unsupported(ss)=${ing.unsupported} unique=${ing.candidates.length}`);
   if (ing.candidates.length === 0) {
     log("no candidates; nothing to harvest");
@@ -269,7 +272,11 @@ async function main() {
     seenExitIps.set(e.ip, Number.isFinite(exp) ? exp : Date.now() + 6 * 60 * 60 * 1000);
   }
 
-  const state = args.continuous && args.stateFile ? loadState(args.stateFile) : { cursor: args.skip || 0, burned: {} };
+  // NOTE: in one-shot mode ingestSources ALREADY applied --skip (sliced the
+  // candidate list), so the cursor must start at 0 here — re-applying skip
+  // would double-skip and run zero workers. In continuous mode the persisted
+  // cursor is an index into the full (un-sliced) candidate list.
+  const state = args.continuous && args.stateFile ? loadState(args.stateFile) : { cursor: 0, burned: {} };
   let cursor = Math.min(state.cursor, ing.candidates.length);
   // exit_ip -> refuseUntil. Seeded from persisted state so a restart does not
   // re-judge IPs whose free quota is already exhausted (each re-judge is a real
