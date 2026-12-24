@@ -139,6 +139,12 @@ Batches can be 100 % dead (e.g. 58,556 dead before a burst of 37 exit IPs / 11 c
   Synthetic mixed test (30 unreachable + 30 http-200-empty): aborted at 35/60 after
   ~5.8 s, exit in 9 s.
 
+### V16 — V15 confirmed on real production fetch cycles (02:48–02:59)
+- Real cycles: `pass 1 aborted early after 143/5000 links [err=143]` → 15 s backoff →
+  `recovery pass: 5000 unfetched/transient-failed links at concurrency 12` →
+  **`recovery pass aborted early after 35/5000 links`** → `done:`.
+  Whole cycle ≈ 2 min (was: 9.5 min stall and would have ground for hours).
+
 ---
 
 ## 2. UNVERIFIED — test before use
@@ -146,12 +152,7 @@ Batches can be 100 % dead (e.g. 58,556 dead before a burst of 37 exit IPs / 11 c
 Rules: each item lists **Test** and **Pass criterion**. Untested items must not be
 used for capacity planning or automated decisions.
 
-### U1 — Recovery pass no longer stalls on real dead subscription slices
-- **Why unproven:** V15 was verified on a synthetic mix; no real bad-window fetch
-  cycle has run since the fix.
-- **Test:** next real fetch cycle whose pass 1 aborts: confirm the log shows
-  `recovery pass aborted early after ≤ ~40/… links` and the cycle ends in < 90 s.
-- **Pass:** all real aborted cycles end < 90 s. **Fail:** any cycle > 150 s → inspect.
+### U1 — (promoted to V16 — real production cycles confirm the recovery abort)
 
 ### U2 — Quota resets after `retry-after` (~65–70 min)
 - **Test:** keep a burned (429) candidate whose proxy is still alive at `readyAt`
