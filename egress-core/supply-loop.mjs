@@ -559,11 +559,15 @@ async function main() {
       for (const raw of rows) {
         let r;
         try { r = JSON.parse(raw); } catch { continue; }
-        if (!r || typeof r.sliceStart !== "number" || !(r.fresh > 0)) continue;
+        if (!r || typeof r.sliceStart !== "number") continue;
         const t = Date.parse(r.ts);
         if (!(t >= since)) continue;
-        byStart.set(r.sliceStart, (byStart.get(r.sliceStart) || 0) + r.fresh);
+        // Record last-fetch time for EVERY fetch of this slice, including
+        // zero-fresh results — otherwise a churn refetch that returns 0 fresh
+        // never starts its cooldown and stays top by 2h fresh sum, getting
+        // re-picked on the next hot-fresh turn.
         lastTs.set(r.sliceStart, Math.max(lastTs.get(r.sliceStart) || 0, t));
+        if (r.fresh > 0) byStart.set(r.sliceStart, (byStart.get(r.sliceStart) || 0) + r.fresh);
       }
     } catch { return []; }
     const now = Date.now();
