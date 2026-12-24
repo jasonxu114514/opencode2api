@@ -92,6 +92,7 @@ function parseArgs(argv) {
     sliceYieldInterval: 10 * 60 * 1000,
     sliceRecheckMs: 90 * 60 * 1000,
     proxyListsInterval: 10 * 60 * 1000,
+    freshChurnCooldownMs: 10 * 60 * 1000,
     discoveryConfigIngest: false,
     linkSlice: 2000,
     fetchConcurrency: 10,
@@ -147,6 +148,7 @@ function parseArgs(argv) {
     else if (a === "--slice-yield-interval") args.sliceYieldInterval = Number(argv[++i]);
     else if (a === "--slice-recheck-ms") args.sliceRecheckMs = Number(argv[++i]);
     else if (a === "--proxy-lists-interval") args.proxyListsInterval = Number(argv[++i]);
+    else if (a === "--fresh-churn-cooldown-ms") args.freshChurnCooldownMs = Number(argv[++i]);
     else if (a === "--discovery-config-ingest") args.discoveryConfigIngest = true;
     else if (a === "--link-slice") args.linkSlice = Number(argv[++i]);
     else if (a === "--fetch-concurrency") args.fetchConcurrency = Number(argv[++i]);
@@ -543,21 +545,30 @@ async function main() {
   // Fresh-churn ranking: slices that produced the most fresh configs in the
   // last 2h (refetch cadence lane; e.g. slice 28000 generated 25-99k fresh per
   // refetch). Alternated with the clean-yield ranking in the hot lane.
+  // Slices whose latest fresh append is within --fresh-churn-cooldown-ms
+  // (default 10 min) are excluded so the lane rotates to the NEXT churn slice
+  // instead of re-fetching a slice that just returned its fresh.
   function computeFreshHotStarts(usableLen) {
     const maxStarts = Math.max(1, args.hotSlices);
     const byStart = new Map();
+    const lastTs = new Map();
     const since = Date.now() - 2 * 60 * 60 * 1000;
+    const cooldownMs = args.freshChurnCooldownMs;
     try {
       const rows = fs.readFileSync(path.join(stateDir, "appends.jsonl"), "utf8").split(/\r?\n/).filter(Boolean);
       for (const raw of rows) {
         let r;
         try { r = JSON.parse(raw); } catch { continue; }
         if (!r || typeof r.sliceStart !== "number" || !(r.fresh > 0)) continue;
-        if (Date.parse(r.ts) < since) continue;
+        const t = Date.parse(r.ts);
+        if (!(t >= since)) continue;
         byStart.set(r.sliceStart, (byStart.get(r.sliceStart) || 0) + r.fresh);
+        lastTs.set(r.sliceStart, Math.max(lastTs.get(r.sliceStart) || 0, t));
       }
     } catch { return []; }
+    const now = Date.now();
     return [...byStart.entries()]
+      .filter(([s]) => now - (lastTs.get(s) || 0) >= cooldownMs)
       .sort((a, b) => b[1] - a[1])
       .slice(0, maxStarts)
       .map(([s]) => s)
