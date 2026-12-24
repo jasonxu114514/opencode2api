@@ -57,9 +57,10 @@ function log(...a) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // Cheap DNS liveness probe (dig exit/output). Returns true on status NOERROR.
-function dnsProbe(server, host, timeoutSec = 2) {
+function dnsProbe(server, host, timeoutSec = 2, port = null) {
   try {
-    const r = spawnSync("dig", ["+time=" + timeoutSec, "+tries=1", "@" + server, host, "A"], {
+    const argv = ["+time=" + timeoutSec, "+tries=1", "@" + server, ...(port ? ["-p", String(port)] : []), host, "A"];
+    const r = spawnSync("dig", argv, {
       timeout: (timeoutSec + 1) * 1000,
       encoding: "utf8",
     });
@@ -95,6 +96,10 @@ function parseArgs(argv) {
     // broken (curl -x hands the hostname to the proxy). Defaulting it keeps
     // the working fetch fallback across restarts that don't pass the flag.
     fetchProxy: "http://127.0.0.1:2080",
+    // SO_MARK 0x2024 direct path: curl via LD_PRELOAD shim bypasses Throne's
+    // nft redirect (main -> eth0 direct). Primary fetch path.
+    fetchMark: 0x2024,
+    fetchMarkShim: "/home/gfardad/.local/state/egress-supply-loop/so-mark.so",
     slots: 64,
     portBase: 57000,
     harvestController: "http://127.0.0.1:19931",
@@ -131,6 +136,8 @@ function parseArgs(argv) {
     else if (a === "--dns-check-interval") args.dnsCheckInterval = Number(argv[++i]);
     else if (a === "--fetch-iface") args.fetchIface = argv[++i];
     else if (a === "--fetch-proxy") args.fetchProxy = argv[++i];
+    else if (a === "--fetch-mark") args.fetchMark = Number(argv[++i]);
+    else if (a === "--fetch-mark-shim") args.fetchMarkShim = argv[++i];
     else if (a === "--slots") args.slots = Number(argv[++i]);
     else if (a === "--port-base") args.portBase = Number(argv[++i]);
     else if (a === "--harvest-controller") args.harvestController = argv[++i];
@@ -404,20 +411,22 @@ async function main() {
     dnsWatchBusy = true;
     try {
       const localOk = dnsProbe("127.0.0.53", "example.com");
-      const publicOk = localOk || dnsProbe("1.1.1.1", "example.com");
-      if (!localOk) {
-        // Host apps (curl/fetch) resolve via the local stub 127.0.0.53; if the
-        // stub is not answering, restart systemd-resolved even when a public
-        // resolver still works.
-        if (!dnsWasDown) log(`dns-watchdog: local stub DNS dead (publicOk=${publicOk}) — restarting systemd-resolved`);
+      // The DNS-over-TCP forwarder (127.0.0.1:5053) is the real upstream now.
+      // Only restart resolved if the stub is dead AND the forwarder works —
+      // when the forwarder itself fails the upstream path is down and a
+      // resolved restart cannot help.
+      const fwdOk = localOk || dnsProbe("127.0.0.1", "example.com", 2, "5053");
+      if (!localOk && fwdOk) {
+        if (!dnsWasDown) log("dns-watchdog: local stub dead but DNS forwarder answers — restarting systemd-resolved");
         dnsWasDown = true;
         try {
           spawnSync("systemctl", ["restart", "systemd-resolved"], { timeout: 15000 });
         } catch { /* ignore */ }
         const after = dnsProbe("127.0.0.53", "example.com");
         log(`dns-watchdog: after systemd-resolved restart localOk=${after}`);
-      } else if (!dnsWasDown && !publicOk) {
-        // local stub works, public DNS is blocked — informational only.
+      } else if (!localOk && !fwdOk) {
+        if (!dnsWasDown) log("dns-watchdog: local stub AND DNS forwarder dead (upstream unreachable) — not restarting resolved");
+        dnsWasDown = true;
       } else if (dnsWasDown) {
         dnsWasDown = false;
         log("dns-watchdog: DNS healthy again");
@@ -484,7 +493,7 @@ async function main() {
       loop.linkCursor = nextCursor;
       fs.writeFileSync(slicePath, slice.join("\n") + "\n");
       log(`fetch: ${slice.length} links from cursor ${cursor} -> ${nextCursor} of ${usableLinks.length} (non-ovpn)`);
-      const doFetch = async (iface, concurrency, timeout, tag, proxy = "") => {
+      const doFetch = async (iface, concurrency, timeout, tag, proxy = "", useMark = false) => {
         const code = await runNode(
           path.join(HERE, "fetch-subscriptions.mjs"),
           [
@@ -500,6 +509,7 @@ async function main() {
             "--recovery-max-ms", String(args.fetchRecoveryMaxMs),
             ...(iface ? ["--iface", iface] : []),
             ...(proxy ? ["--proxy", proxy] : []),
+            ...(useMark && args.fetchMark ? ["--mark", String(args.fetchMark), "--mark-shim", args.fetchMarkShim] : []),
           ],
           { stdio: ["ignore", "pipe", "pipe"] }
         ).catch(() => 1);
@@ -507,7 +517,9 @@ async function main() {
         log(`fetch${tag}: exit=${code} fetched=${n}`);
         return n;
       };
-      fetched = await doFetch("", args.fetchConcurrency, args.fetchTimeout, "");
+      // Primary path: SO_MARK 0x2024 (via LD_PRELOAD shim in curl) bypasses
+      // Throne's nft redirect and goes main->eth0 direct.
+      fetched = await doFetch("", args.fetchConcurrency, args.fetchTimeout, "", "", true);
       if (fetched === 0 && args.fetchProxy) {
         // Direct path returned nothing (broken host DNS/routing): retry the
         // SAME slice through a local proxy (e.g. Throne mixed port 2080). With
