@@ -431,8 +431,8 @@ func (c config) validate() error {
 			return errors.New("--session-template must render an official ses_ session id")
 		}
 	}
-	if c.maxAttempts < 1 || c.maxAttempts > 20 {
-		return errors.New("--max-attempts must be between 1 and 20")
+	if c.maxAttempts < 1 || c.maxAttempts > 64 {
+		return errors.New("--max-attempts must be between 1 and 64")
 	}
 	if c.maxConcurrency < 1 || c.maxConcurrency > maxMaxConcurrency {
 		return fmt.Errorf("--max-concurrency must be between 1 and %d", maxMaxConcurrency)
