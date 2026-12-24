@@ -408,3 +408,19 @@ used for capacity planning or automated decisions.
   - Arithmetic: 120/h ÷ 0.48 clean/1k = **250k fresh/h** required. Observed ~40/h ⇒ ~3× fresh shortfall.
 - Actions to close gap (commit `a4cfd13`): seeds = ALL 1,047 active repos (was 490); unit: `--discovery-max-repos 1100 --discovery-max-subs 12000 --discovery-concurrency 64 --fetch-concurrency 48 --cycle-interval 30000`; next discovery due ~13:59:53Z (last 13:29:53) validating up to 12,000 candidate subs (first pass skipped 3,483 of 7,483).
 - Pending measurement: fresh total over one full 12-slice pass (appends.jsonl) after the discovery refresh; target ≥250k fresh/h sustained + clean ≥120/h over a 60-min window before claiming 120/h.
+
+---
+
+## Addendum (14:12 UTC) — 250k fresh/h: measured pass, discovery config-ingest, fixes (V37)
+
+### V37 — Fresh rate measurement & levers to reach/sustain 250k fresh/h
+- Measured full pass over usable links (13:31:30–14:00:38Z, 29.1 min, 12 slices, 47,314 links): **174,471 fresh** → **≈360k fresh/h** (bursty: slice 32k–36k alone yielded 99,542 fresh = 57 %; slices: 9,330 / 0 / 9,637 / 1,813 / 169 / 17,217 / 414 / 8,217 / 8 / 10,636 / 99,542 / 10,161 / 0 / 1,175 / 6,152). Including the discovery cycle at 14:11: **195,143 fresh in 40.2 min ≈ 291k fresh/h**.
+- Discovery run #2 (14:01–14:11Z, 1,047 seeds, 1,100 repos, 12,000-sub cap, conc 64): **3,195 valid providers** (was 1,536), **+743 new links** (usable 47,314 → 48,057), `links.txt` grew again. First test of `--emit-configs` ingest (new): 501,982 materialized validated configs → **8,197 fresh** appended directly (`appends.jsonl` linkCursor="discovery") + new-links slice fetch (743 links → 64,742 configs) → **12,475 fresh** = 20,672 fresh in 15 s. Next discovery has `--timeout-ms 8000` (previous scrape blocked the producer loop ~10 min).
+- Restart-skip bug fixed twice: (a) `linkCursor` committed only after fetch/append (`6a5a4a7`); (b) non-zero/killed fetch no longer reads a stale snapshot or advances cursor — slice retries instead (`052c734` + follow-up).
+- Levers to SUSTAIN ≥250k fresh/h:
+  1. Walk speed: fetch conc 48→64, link-slice 4000→8000, cycle 30 s→10 s → shorter pass → fresh/h scales with pass frequency.
+  2. Discovery cadence & scope: 30-min runs now inject materialized configs (+~8k fresh after 2.1M dedupe) plus new links (+743 → +12.5k fresh first pass); raising discovery freq (15 min) & async discovery (non-blocking) doubles this.
+  3. Link universe growth: 3,195 providers now; more active repos/seeds (1,047) and optional GitHub token (unauth search 403s after ~10 req/min) or code search.
+  4. Hot-lane fetch of high-churn top aggregators (the 32k–36k slice produced 99.5k fresh = big-update sources) every 5–10 min instead of full pass (~30 min).
+  5. Telegram channel mining: t.me is blocked on the direct path but reachable via Throne proxy `127.0.0.1:2080`; links.txt already has 35 t.me channel URLs, sample pages carry 40–56 config URIs each — a continuous independent source.
+- Clean yield caveat: funnel 13:50:59–14:11:00: screened 121,152 → clean 28, burned 81, quota 118, 112 distinct exit IPs → 0.23 clean/1k (~84 clean/h at that yield; the fresh slice 32k–36k is large but dead-heavy). 250k fresh/h at 0.48 clean/1k ⇒ ~120 clean/h, but current mixed-content yield must hold ≥0.48/1k.
