@@ -429,21 +429,36 @@ async function main() {
     const now = Date.now();
     if (!args.skipDiscovery && now - (loop.lastDiscovery || 0) >= args.discoveryInterval) {
       log("discovery: running scrape.mjs --if-needed --emit-links ...");
-      const code = await runNode(
-        path.join(HERE, "discovery", "scrape.mjs"),
-        [
-          "--out", discoveryOut, "--if-needed",
-          "--min-interval-ms", String(args.discoveryInterval),
-          "--max-repos", String(args.discoveryMaxRepos),
-          "--max-subs", String(args.discoveryMaxSubs),
-          "--concurrency", String(args.discoveryConcurrency),
-          "--emit-links", linksPath,
-          ...(args.fetchIface ? ["--iface", args.fetchIface] : []),
-        ],
-        { stdio: ["ignore", "pipe", "pipe"] }
-      ).catch(() => 1);
+      const doScrape = async (iface, tag) => {
+        const code = await runNode(
+          path.join(HERE, "discovery", "scrape.mjs"),
+          [
+            "--out", discoveryOut, "--if-needed",
+            "--min-interval-ms", String(args.discoveryInterval),
+            "--max-repos", String(args.discoveryMaxRepos),
+            "--max-subs", String(args.discoveryMaxSubs),
+            "--concurrency", String(args.discoveryConcurrency),
+            "--emit-links", linksPath,
+            ...(iface ? ["--iface", iface] : []),
+          ],
+          { stdio: ["ignore", "pipe", "pipe"] }
+        ).catch(() => 1);
+        let providers = 0;
+        try {
+          const rep = JSON.parse(fs.readFileSync(path.join(discoveryOut, "report.json"), "utf8"));
+          providers = Array.isArray(rep.providers) ? rep.providers.length : 0;
+        } catch { /* ignore */ }
+        log(`discovery${tag}: scrape exit=${code} providers=${providers}`);
+        return { code, providers };
+      };
+      // Direct first (discovery through the tunnel failed twice, while direct
+      // worked); fall back to the tunnel only when direct produced 0 providers.
+      let d = await doScrape("", "");
+      if (d.providers === 0 && args.fetchIface) {
+        log(`discovery: direct path produced 0 providers — retrying via ${args.fetchIface}`);
+        d = await doScrape(args.fetchIface, "(fallback)");
+      }
       loop.lastDiscovery = Date.now();
-      log(`discovery: scrape exit=${code}`);
     }
 
     // 2. FETCH: take the next slice of links and fetch their configs.
