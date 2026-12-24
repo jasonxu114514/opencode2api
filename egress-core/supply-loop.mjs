@@ -91,7 +91,10 @@ function parseArgs(argv) {
     fetchFailBackoffMs: 60000,
     dnsCheckInterval: 60000,
     fetchIface: "",
-    fetchProxy: "",
+    // Throne's local mixed proxy: works even when host DNS/TUN routing is
+    // broken (curl -x hands the hostname to the proxy). Defaulting it keeps
+    // the working fetch fallback across restarts that don't pass the flag.
+    fetchProxy: "http://127.0.0.1:2080",
     slots: 64,
     portBase: 57000,
     harvestController: "http://127.0.0.1:19931",
@@ -431,7 +434,7 @@ async function main() {
     const now = Date.now();
     if (!args.skipDiscovery && now - (loop.lastDiscovery || 0) >= args.discoveryInterval) {
       log("discovery: running scrape.mjs --if-needed --emit-links ...");
-      const doScrape = async (iface, tag) => {
+      const doScrape = async (iface, tag, proxy = "") => {
         const code = await runNode(
           path.join(HERE, "discovery", "scrape.mjs"),
           [
@@ -442,6 +445,7 @@ async function main() {
             "--concurrency", String(args.discoveryConcurrency),
             "--emit-links", linksPath,
             ...(iface ? ["--iface", iface] : []),
+            ...(proxy ? ["--proxy", proxy] : []),
           ],
           { stdio: ["ignore", "pipe", "pipe"] }
         ).catch(() => 1);
@@ -453,9 +457,13 @@ async function main() {
         log(`discovery${tag}: scrape exit=${code} providers=${providers}`);
         return { code, providers };
       };
-      // Direct first (discovery through the tunnel failed twice, while direct
-      // worked); fall back to the tunnel only when direct produced 0 providers.
+      // Direct first; fall back to the local proxy (resolves hostnames on the
+      // proxy side) and finally to the tunnel interface.
       let d = await doScrape("", "");
+      if (d.providers === 0 && args.fetchProxy) {
+        log(`discovery: direct path produced 0 providers — retrying via proxy ${args.fetchProxy}`);
+        d = await doScrape("", "(proxy)", args.fetchProxy);
+      }
       if (d.providers === 0 && args.fetchIface) {
         log(`discovery: direct path produced 0 providers — retrying via ${args.fetchIface}`);
         d = await doScrape(args.fetchIface, "(fallback)");

@@ -11,8 +11,12 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
 const execFileP = promisify(execFile);
-// Interface/source-IP bind for curl-based fetches (see fetchText). Set by --iface.
+// Interface/source-IP bind or local proxy for curl-based fetches (see
+// fetchText). Set by --iface / --proxy. With --proxy, curl hands the hostname
+// to the proxy (e.g. Throne mixed port 127.0.0.1:2080) so discovery does not
+// depend on this host's flaky DNS/routing.
 let SCRAPE_IFACE = '';
+let SCRAPE_PROXY = '';
 import {
   BUILTIN_GITHUB_REPOS,
   BUILTIN_SUBSCRIPTION_URLS,
@@ -114,6 +118,7 @@ function parseArgs(argv) {
     password: '',
     emitLinks: '',
     iface: '',
+    proxy: '',
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -147,6 +152,9 @@ function parseArgs(argv) {
         break;
       case '--iface':
         opts.iface = takeValue();
+        break;
+      case '--proxy':
+        opts.proxy = takeValue();
         break;
       case '--no-search':
         noValue();
@@ -264,11 +272,12 @@ async function fetchText(rawUrl, { timeoutMs, headers = {} } = {}) {
   if (!isSafeRemoteUrl(current)) throw new Error('blocked unsafe URL');
   let requestHeaders = { 'user-agent': UA, accept: '*/*', ...headers };
 
-  // Optional interface bind (Throne tunnel IP): GitHub is ISP-blocked on this
-  // host, so discovery fetches go through curl bound to the tunnel address.
-  if (SCRAPE_IFACE) {
+  // Optional interface bind (Throne tunnel IP) or local proxy (e.g. Throne
+  // mixed port 2080; curl -x lets the proxy resolve hostnames itself).
+  if (SCRAPE_IFACE || SCRAPE_PROXY) {
     const secs = Math.max(1, Math.ceil(timeoutMs / 1000));
-    const argv = ['-s', '-m', String(secs), '-L', '--interface', SCRAPE_IFACE];
+    const netArg = SCRAPE_PROXY ? ['-x', SCRAPE_PROXY] : ['--interface', SCRAPE_IFACE];
+    const argv = ['-s', '-m', String(secs), '-L', ...netArg];
     for (const [k, v] of Object.entries(requestHeaders)) argv.push('-H', `${k}: ${v}`);
     argv.push('-w', '\n__HTTP__%{http_code}\n__URL__%{url_effective}', current);
     try {
@@ -523,6 +532,7 @@ async function main() {
 
   const opts = parseArgs(argv);
   SCRAPE_IFACE = opts.iface || '';
+  SCRAPE_PROXY = opts.proxy || '';
   const outDir = resolve(opts.out);
   const authentication = `${opts.user}:${opts.password}`;
   const errors = [];
