@@ -400,14 +400,19 @@ async function main() {
     try {
       const localOk = dnsProbe("127.0.0.53", "example.com");
       const publicOk = localOk || dnsProbe("1.1.1.1", "example.com");
-      if (!localOk && !publicOk) {
-        if (!dnsWasDown) log("dns-watchdog: DNS dead (127.0.0.53 + 1.1.1.1) — restarting systemd-resolved");
+      if (!localOk) {
+        // Host apps (curl/fetch) resolve via the local stub 127.0.0.53; if the
+        // stub is not answering, restart systemd-resolved even when a public
+        // resolver still works.
+        if (!dnsWasDown) log(`dns-watchdog: local stub DNS dead (publicOk=${publicOk}) — restarting systemd-resolved`);
         dnsWasDown = true;
         try {
           spawnSync("systemctl", ["restart", "systemd-resolved"], { timeout: 15000 });
         } catch { /* ignore */ }
         const after = dnsProbe("127.0.0.53", "example.com");
         log(`dns-watchdog: after systemd-resolved restart localOk=${after}`);
+      } else if (!dnsWasDown && !publicOk) {
+        // local stub works, public DNS is blocked — informational only.
       } else if (dnsWasDown) {
         dnsWasDown = false;
         log("dns-watchdog: DNS healthy again");
