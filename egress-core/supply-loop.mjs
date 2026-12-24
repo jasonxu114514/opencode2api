@@ -88,6 +88,7 @@ function parseArgs(argv) {
     telegramConcurrency: 8,
     hotInterval: 5 * 60 * 1000,
     hotSlices: 6,
+    sliceYieldInterval: 10 * 60 * 1000,
     linkSlice: 2000,
     fetchConcurrency: 10,
     fetchTimeout: 6000,
@@ -138,6 +139,7 @@ function parseArgs(argv) {
     else if (a === "--telegram-concurrency") args.telegramConcurrency = Number(argv[++i]);
     else if (a === "--hot-interval") args.hotInterval = Number(argv[++i]);
     else if (a === "--hot-slices") args.hotSlices = Number(argv[++i]);
+    else if (a === "--slice-yield-interval") args.sliceYieldInterval = Number(argv[++i]);
     else if (a === "--link-slice") args.linkSlice = Number(argv[++i]);
     else if (a === "--fetch-concurrency") args.fetchConcurrency = Number(argv[++i]);
     else if (a === "--fetch-timeout") args.fetchTimeout = Number(argv[++i]);
@@ -458,6 +460,24 @@ async function main() {
   // (walks take ~25-30 min; big aggregators update more often than that).
   function computeHotSliceStarts(usableLen) {
     const maxStarts = Math.max(1, args.hotSlices);
+    // Preferred: clean-yield ranking from slice-yield.json (funnel counters
+    // attributed to appends byte ranges). With burned-IP saturation, fresh
+    // volume alone picks dead/burned-heavy slices; clean-per-1k is the KPI.
+    try {
+      const syPath = path.join(stateDir, "slice-yield.json");
+      if (fs.existsSync(syPath)) {
+        const sy = JSON.parse(fs.readFileSync(syPath, "utf8"));
+        const ranked = (Array.isArray(sy.slices) ? sy.slices : [])
+          .filter((s) => s && typeof s.sliceStart === "number" && s.sliceStart < usableLen && s.screened >= 500 && s.clean >= 1)
+          .map((s) => ({ s, score: (s.clean + 0.5) / (s.screened + 2000) }))
+          .sort((a, b) => b.score - a.score)
+          .slice(0, maxStarts)
+          .map((x) => x.s.sliceStart);
+        if (ranked.length > 0) return ranked;
+      }
+    } catch { /* fall through to fresh ranking */ }
+    // Fallback: rank 4000-link walk slices by observed fresh yield
+    // (appends.jsonl records one row per walk slice with its ending linkCursor).
     const byBin = new Map();
     try {
       const rows = fs.readFileSync(path.join(stateDir, "appends.jsonl"), "utf8").split(/\r?\n/).filter(Boolean);
@@ -604,6 +624,21 @@ async function main() {
       saveJsonAtomic(loopJsonPath, loop);
     }
 
+    // 1c. SLICE-YIELD: attribute clean/burned verdicts to supply byte ranges
+    // (appends.jsonl × harvester.log funnel offsets) so the hot-lane ranks
+    // slices by clean yield instead of fresh volume.
+    const nowSy = Date.now();
+    if (args.sliceYieldInterval > 0 && nowSy - (loop.lastSliceYield || 0) >= args.sliceYieldInterval) {
+      const syCode = await runNode(
+        path.join(HERE, "slice-yield.mjs"),
+        ["--state-dir", stateDir, "--link-slice", String(args.linkSlice)],
+        { stdio: ["ignore", "pipe", "pipe"] }
+      ).catch(() => 1);
+      loop.lastSliceYield = Date.now();
+      saveJsonAtomic(loopJsonPath, loop);
+      log(`slice-yield: exit=${syCode}`);
+    }
+
     // 2. FETCH: take the next slice of links and fetch their configs.
     const links = readLines(linksPath);
     // Skip OpenVPN *.ovpn config files: they are not proxy-subscription URIs
@@ -712,6 +747,7 @@ async function main() {
         JSON.stringify({
           ts: nowIso(),
           linkCursor: isHot ? `hot:${sliceStart}` : loop.linkCursor,
+          sliceStart,
           fromByte: supplyBefore,
           toByte: supplyAfter,
           fetched: snapshotLines.length,
