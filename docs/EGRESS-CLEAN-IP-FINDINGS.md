@@ -145,6 +145,52 @@ Batches can be 100 % dead (e.g. 58,556 dead before a burst of 37 exit IPs / 11 c
   **`recovery pass aborted early after 35/5000 links`** → `done:`.
   Whole cycle ≈ 2 min (was: 9.5 min stall and would have ground for hours).
 
+### V17 — DNS watchdog verified live (SIGSTOP test)
+- Added in `supply-loop.mjs`: every 30 s `dig @127.0.0.53 example.com`; if the local
+  stub fails → `systemctl restart systemd-resolved` (the process runs as root).
+- Test: `kill -STOP $(pidof systemd-resolved)` at 03:30:14 → log
+  `dns-watchdog: local stub DNS dead (publicOk=true) — restarting systemd-resolved`
+  (03:30:39.914) → `after systemd-resolved restart localOk=true` (03:30:41.080);
+  resolved pid changed 3990384 → 4020911; `dig @127.0.0.53` answers again.
+
+### V18 — Fetch fallback chain verified live (direct → tunnel → skip+backoff)
+- Observed during the outage: `fetch: exit=0 fetched=0` →
+  `fetch: direct path returned 0 — retrying slice via 172.19.0.1 (c<=8)` →
+  `fetch(fallback): exit=0 fetched=0` →
+  `fetch: both paths returned 0 — slice skipped (cursor advanced), backing off 60000ms`
+  → sleep 60 s → next slice. One failed slice now costs ~4 min (direct abort ~82 s +
+  fallback ~96 s + 60 s backoff) and never stalls or repeats the same slice.
+
+### V19 — Remaining `claimErr` explained (was U9)
+- Since 01:35, 624 claim errors — **all** `node cand-… not present in provider egress
+  after refresh (group gN)` (mihomo silently drops individual configs it cannot parse
+  after accepting a provider reload). No more `no free slot` errors (V4 fix holds).
+  Rate ≈ 0.3–1 % of a batch.
+
+### V20 — IPv6 vs IPv4 clean share (was U6)
+- Verdict counts across the whole log: clean v4 91 / v6 35; burned v4 510 / v6 130.
+  Clean share of (clean+burned): **v4 15.1 %, v6 21.2 %** — IPv6 exits are ~1.4×
+  more likely clean; 27.8 % of clean verdicts are IPv6.
+
+### V21 — Quota-unknown retry does convert unknowns (was U10)
+- 273 quota-unknown verdicts on 188 distinct exit IPs. Later verdicts on the same
+  IPs: **25 clean** (and 469 burned) → retrying unknown-quota exits recovers cleans.
+
+### V22 — Quota does NOT reset at retry-after for a long-lived burned exit (was U2)
+- `cand-95747c5ca602246c` exit `57.129.132.223`: burned 23:44:31 → burned 00:53:35
+  (+69 min) → burned 02:08:37 (+75 min) → burned 03:22:32 → never clean across 3
+  refuse windows while the proxy stayed alive. (n=1 exit, consistent with U2 being
+  "reset not observed"; do not rely on burn-requeue for clean supply.)
+
+### V23 — Fetch failure histograms: `err` / `http404` / `http200-empty`, no 429 seen (was U13, partial)
+- Every `done:` histogram observed shows only `err` (timeouts), `http404`,
+  `http200-empty` classes; `http429` never appeared. Raising fetch concurrency is not
+  blocked by 429 throttling but is untested during healthy windows.
+
+### V24 — Released/stale pins do not become clean again (was U12, negative)
+- 74 `pin health: released dead pin` events; 0 of those candidate names later got a
+  clean verdict. `seenExitIps.delete` on release has not yet re-discovered anything.
+
 ---
 
 ## 2. UNVERIFIED — test before use
@@ -154,7 +200,7 @@ used for capacity planning or automated decisions.
 
 ### U1 — (promoted to V16 — real production cycles confirm the recovery abort)
 
-### U2 — Quota resets after `retry-after` (~65–70 min)
+### U2 — Quota resets after `retry-after` (~65–70 min) — EVIDENCE AGAINST in V22
 - **Test:** keep a burned (429) candidate whose proxy is still alive at `readyAt`
   (or take a currently clean exit, exhaust it, re-probe at `first + retryAfter + 60 s`).
 - **Pass:** clean verdict at/after readyAt from a previously 429'd exit IP.
@@ -173,7 +219,7 @@ used for capacity planning or automated decisions.
 - **Test:** run `scrape.mjs` when network healthy; compare added links vs baseline +2.
 - **Pass:** reproducible every 30 min, and added links yield configs that are fresh.
 
-### U6 — IPv6 vs IPv4 clean rate
+### U6 — IPv6 vs IPv4 clean rate — resolved in V20
 - **Test:** aggregate clean/burned by address family over ≥300 alive exit IPs.
 - **Pass:** family clean rates with confidence intervals (is IPv6 worth prioritising?).
 
@@ -186,11 +232,11 @@ used for capacity planning or automated decisions.
 - **Test:** direct curl success rate at fixed cadence with harvester stopped vs running.
 - **Pass:** attribute flakiness (if it disappears when we stop → self-inflicted load).
 
-### U9 — Source of remaining `claimErr` (624 / 59 k after 01:35)
+### U9 — Source of remaining `claimErr` — resolved in V19
 - **Test:** log the error strings of `stage=claim` verdicts in a batch.
 - **Pass:** classify and reduce to < 0.1 %.
 
-### U10 — Quota-unknown retry (90 s, ≤ 2 tries) converts unknowns to clean/burned
+### U10 — Quota-unknown retry converts unknowns — resolved in V21
 - **Test:** count quota-unknown verdicts and outcomes of their retries over 1 h.
 - **Pass:** or drop the feature if it yields nothing.
 
@@ -198,11 +244,11 @@ used for capacity planning or automated decisions.
 - **Test:** repeat V1 with ≥ 1,500 samples at 10 s.
 - **Pass:** bound < 0.2 % (if a small tail exists, evaluate a 6 s bulk timeout).
 
-### U12 — Released exit IPs are re-discoverable (`seenExitIps.delete` on pin release)
+### U12 — Released exit IPs re-discoverable — negative result in V24
 - **Test:** watch whether a released exit IP is ever re-probed and turns clean again.
 - **Pass:** at least one documented rediscovery (or remove the mechanism).
 
-### U13 — Raising fetch concurrency 48 → 64 helps (and does not trip throttles)
+### U13 — Raising fetch concurrency 48 → 64 helps — partial in V23
 - **Test:** read the `[http429=… err=…]` histogram from `done:` lines during bad cycles.
 - **Pass:** if errors are `err`/timeouts (not 429) and CPU allows, test 64 for a window.
 - **Fail:** if `http429` dominates → do NOT raise; back off or lower.
