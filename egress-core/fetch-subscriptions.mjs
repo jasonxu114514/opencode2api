@@ -49,9 +49,12 @@ export function isTransientStatus(status) {
 
 async function fetchWithRetry(url, args, timeoutMs, retries) {
   let res;
+  const markEnv = args.mark
+    ? { ...process.env, LD_PRELOAD: args.markShim, OMP_SO_MARK: String(args.mark) }
+    : undefined;
   for (let attempt = 0; attempt <= retries; attempt++) {
-    res = args.iface || args.proxy
-      ? await fetchLinkViaCurl(url, timeoutMs, args.iface, args.proxy)
+    res = args.iface || args.proxy || args.mark
+      ? await fetchLinkViaCurl(url, timeoutMs, args.iface, args.proxy, markEnv)
       : await fetchLink(url, timeoutMs);
     if (res.uris.length > 0) return res;
     if (attempt === retries || !isTransientStatus(res.status)) return res;
@@ -65,12 +68,12 @@ async function fetchWithRetry(url, args, timeoutMs, retries) {
 // mixed port 127.0.0.1:2080 — with `-x` curl hands the hostname to the proxy so
 // it does not depend on the host's (flaky) DNS or routing). curl also gives a
 // hard wall-clock timeout.
-async function fetchLinkViaCurl(url, timeoutMs, iface, proxy = "") {
+async function fetchLinkViaCurl(url, timeoutMs, iface, proxy = "", markEnv = undefined) {
   const secs = Math.max(1, Math.ceil(timeoutMs / 1000));
   const argv = [
     "-s", "-m", String(secs), "-L",
     "-H", "user-agent: Mozilla/5.0 (subscription-fetcher)",
-    ...(proxy ? ["-x", proxy] : ["--interface", iface]),
+    ...(proxy ? ["-x", proxy] : iface ? ["--interface", iface] : []),
     "-w", "\n__HTTP__%{http_code}",
     url,
   ];
@@ -79,6 +82,7 @@ async function fetchLinkViaCurl(url, timeoutMs, iface, proxy = "") {
       timeout: timeoutMs + 2000,
       maxBuffer: 64 * 1024 * 1024,
       encoding: "utf8",
+      ...(markEnv ? { env: markEnv } : {}),
     });
     const idx = stdout.lastIndexOf("\n__HTTP__");
     const body = idx >= 0 ? stdout.slice(0, idx) : stdout;
@@ -104,6 +108,8 @@ function parseArgs(argv) {
     timeout: DEFAULT_TIMEOUT_MS,
     iface: DEFAULT_IFACE,
     proxy: "",
+    mark: 0,
+    markShim: "",
     retries: DEFAULT_RETRIES,
     recoveryConcurrency: DEFAULT_RECOVERY_CONCURRENCY,
     recoveryTimeout: DEFAULT_RECOVERY_TIMEOUT_MS,
@@ -119,6 +125,8 @@ function parseArgs(argv) {
     else if (a === "--timeout") args.timeout = Number(argv[++i]);
     else if (a === "--iface") args.iface = argv[++i];
     else if (a === "--proxy") args.proxy = argv[++i];
+    else if (a === "--mark") args.mark = Number(argv[++i]);
+    else if (a === "--mark-shim") args.markShim = argv[++i];
     else if (a === "--retries") args.retries = Number(argv[++i]);
     else if (a === "--recovery-concurrency") args.recoveryConcurrency = Number(argv[++i]);
     else if (a === "--recovery-timeout") args.recoveryTimeout = Number(argv[++i]);

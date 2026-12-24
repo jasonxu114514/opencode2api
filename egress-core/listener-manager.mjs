@@ -50,7 +50,11 @@ export function createListenerManager(options = {}) {
   const configPath = options.configPath ?? null;
   const mihomoBin = options.mihomoBin ?? "/usr/bin/mihomo";
   const mihomoDir = options.mihomoDir ?? null;
-  const routingMark = options.routingMark ?? 8227;
+  // 0x2024 (8228) is the mark that bypasses Throne's nft redirect (table
+  // `inet sing-box` returns early for 0x2024/0x2025; routing goes main->eth0
+  // direct). 8227 (0x2023) sent the harvester's traffic into table 2022 ->
+  // throne-tun -> ThroneCore, so every Throne hiccup killed all probes.
+  const routingMark = options.routingMark ?? 0x2024;
   const log = options.log ?? (() => { });
 
   // slot index -> { index, group, port, node|null, status: free|claimed }
@@ -386,20 +390,20 @@ export function createListenerManager(options = {}) {
       `routing-mark: ${routingMark}`,
       `external-controller: ${controller.replace(/^https?:\/\//, "")}`,
       `secret: ${secret}`,
-      // Own DNS cache (enable:true) so lookup volume does not hammer the
-      // system resolver, but point at the local stub FIRST: UDP 53 to public
-      // resolvers (1.1.1.1/8.8.8.8) gets throttled/blocked from this host
-      // under load, while 127.0.0.53 resolves (via the Throne tunnel DNS).
+      // DNS: 127.0.0.1:5053 is the local DNS-over-TCP forwarder (UDP 53 to
+      // public resolvers is filtered on the direct path, TCP/53 marked works,
+      // and 127.0.0.53->Throne DNS dies whenever Throne flaps). Keep the
+      // system stub + public resolvers as fallbacks.
       `dns:`,
       `  enable: true`,
       `  listen: 127.0.0.1:15353`,
       `  ipv6: true`,
       `  nameserver:`,
+      `    - 127.0.0.1:5053`,
       `    - 127.0.0.53`,
       `    - 1.1.1.1`,
       `    - 8.8.8.8`,
       `    - 9.9.9.9`,
-      `    - 208.67.222.222`,
       `proxy-providers:`,
       `  ${providerName}:`,
       `    type: file`,
