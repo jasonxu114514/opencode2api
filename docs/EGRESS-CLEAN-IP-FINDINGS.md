@@ -191,6 +191,16 @@ Batches can be 100 % dead (e.g. 58,556 dead before a burst of 37 exit IPs / 11 c
 - 74 `pin health: released dead pin` events; 0 of those candidate names later got a
   clean verdict. `seenExitIps.delete` on release has not yet re-discovered anything.
 
+### V25 — Discovery is direct-first with tunnel fallback (after iface-only regression)
+- Re-adding `--fetch-iface` for the fetch fallback had made `scrape.mjs` tunnel-only
+  (it passed `--iface`). Observed: iface discovery failed (23:5x: 55 curl errors;
+  03:17: readmes 0, providers 0), while direct discovery worked at 00:34 (164
+  providers, 45 readmes).
+- Fixed (`a6f03ed`): discovery runs direct first; retries via `--iface` only when
+  direct yields 0 providers. Verified live: `discovery: scrape exit=0 providers=0`
+  → `discovery: direct path produced 0 providers — retrying via 172.19.0.1` →
+  `discovery(fallback): …` (both failed during the current outage, as expected).
+
 ---
 
 ## 2. UNVERIFIED — test before use
@@ -215,7 +225,7 @@ used for capacity planning or automated decisions.
   resolved fd count and journal EMFILE count.
 - **Pass:** 0 EMFILE lines and fd count stable.
 
-### U5 — Boosted discovery (150 repos / 1000 subs) adds meaningful new links
+### U5 — Boosted discovery (150 repos / 1000 subs) adds meaningful new links — direct-first fixed (V25); still needs a healthy-network run
 - **Test:** run `scrape.mjs` when network healthy; compare added links vs baseline +2.
 - **Pass:** reproducible every 30 min, and added links yield configs that are fresh.
 
