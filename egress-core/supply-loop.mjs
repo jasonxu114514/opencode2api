@@ -71,8 +71,9 @@ function parseArgs(argv) {
     fetchConcurrency: 10,
     fetchTimeout: 6000,
     fetchRetries: 0,
-    fetchRecoveryConcurrency: 4,
+    fetchRecoveryConcurrency: 12,
     fetchRecoveryTimeout: 8000,
+    fetchRecoveryBackoffMs: 15000,
     fetchIface: "",
     slots: 64,
     portBase: 57000,
@@ -104,6 +105,7 @@ function parseArgs(argv) {
     else if (a === "--fetch-retries") args.fetchRetries = Number(argv[++i]);
     else if (a === "--fetch-recovery-concurrency") args.fetchRecoveryConcurrency = Number(argv[++i]);
     else if (a === "--fetch-recovery-timeout") args.fetchRecoveryTimeout = Number(argv[++i]);
+    else if (a === "--fetch-recovery-backoff-ms") args.fetchRecoveryBackoffMs = Number(argv[++i]);
     else if (a === "--fetch-iface") args.fetchIface = argv[++i];
     else if (a === "--slots") args.slots = Number(argv[++i]);
     else if (a === "--port-base") args.portBase = Number(argv[++i]);
@@ -189,7 +191,7 @@ function runNode(script, argv, { stdio = "inherit" } = {}) {
         // Surface the child's summary (e.g. fetch "done: N alive / M dead
         // links ... [status histogram]") so false-dead fetch windows are visible.
         const lines = tail.trim().split(/\r?\n/).filter((l) => l.trim());
-        if (lines.length) log(`  ${path.basename(script)}: ${lines.slice(-2).map((l) => l.slice(0, 220)).join(" | ")}`);
+        if (lines.length) log(`  ${path.basename(script)}: ${lines.slice(-2).join(" | ")}`);
       }
       resolve(code ?? 1);
     });
@@ -409,6 +411,7 @@ async function main() {
           "--retries", String(args.fetchRetries),
           "--recovery-concurrency", String(args.fetchRecoveryConcurrency),
           "--recovery-timeout", String(args.fetchRecoveryTimeout),
+          "--recovery-backoff-ms", String(args.fetchRecoveryBackoffMs),
           ...(args.fetchIface ? ["--iface", args.fetchIface] : []),
         ],
         { stdio: ["ignore", "pipe", "pipe"] }

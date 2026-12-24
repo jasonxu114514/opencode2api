@@ -29,12 +29,13 @@ const DEFAULT_TIMEOUT_MS = 8000;
 const DEFAULT_CONCURRENCY = 10;
 const DEFAULT_IFACE = "";
 const DEFAULT_RETRIES = 0;
-// Bursting many concurrent fetches through the Throne tunnel can trip the
-// upstream proxy's stream limit ("too many open streams" in the Throne log):
-// every in-flight curl fails at once and the whole slice looks dead. A gentle
-// second pass at low concurrency recovers those links.
-const DEFAULT_RECOVERY_CONCURRENCY = 4;
+// A burst that trips a per-host throttle/stream limit fails every in-flight
+// fetch at once and the whole slice looks dead. A gentle second pass at lower
+// concurrency recovers those links; if pass 1 aborted wholesale we first back
+// off so the throttle can reset (higher concurrency would make throttling worse).
+const DEFAULT_RECOVERY_CONCURRENCY = 12;
 const DEFAULT_RECOVERY_TIMEOUT_MS = 8000;
+const DEFAULT_RECOVERY_BACKOFF_MS = 15000;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -102,6 +103,7 @@ function parseArgs(argv) {
     retries: DEFAULT_RETRIES,
     recoveryConcurrency: DEFAULT_RECOVERY_CONCURRENCY,
     recoveryTimeout: DEFAULT_RECOVERY_TIMEOUT_MS,
+    recoveryBackoffMs: DEFAULT_RECOVERY_BACKOFF_MS,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -114,6 +116,7 @@ function parseArgs(argv) {
     else if (a === "--retries") args.retries = Number(argv[++i]);
     else if (a === "--recovery-concurrency") args.recoveryConcurrency = Number(argv[++i]);
     else if (a === "--recovery-timeout") args.recoveryTimeout = Number(argv[++i]);
+    else if (a === "--recovery-backoff-ms") args.recoveryBackoffMs = Number(argv[++i]);
     else throw new Error("unknown arg " + a);
   }
   if (!args.links) throw new Error("--links is required");
@@ -279,6 +282,7 @@ async function main() {
     let aliveCount = 0;
     let transientCount = 0;
     let aborted = false;
+    const abortReasons = new Map();
     const workers = Array.from({ length: Math.min(concurrency, indices.length) }, async () => {
       for (; ;) {
         if (aborted) return;
@@ -289,21 +293,26 @@ async function main() {
         results[idx] = res;
         completed++;
         if (res.uris.length > 0) aliveCount++;
-        else if (isTransientStatus(res.status)) transientCount++;
-        // A burst over the stream limit fails every in-flight fetch; once a
-        // couple of waves all failed, stop wasting timeouts on the rest.
+        else {
+          const key = typeof res.status === "string" ? "err" : `http${res.status}`;
+          abortReasons.set(key, (abortReasons.get(key) || 0) + 1);
+          if (isTransientStatus(res.status)) transientCount++;
+        }
+        // A burst over the stream limit / host throttle fails every in-flight
+        // fetch; once a couple of waves all failed, stop wasting timeouts.
         if (abortOnZero && !aborted && completed >= Math.max(2 * concurrency, 24) && aliveCount === 0 && transientCount >= completed * 0.5) {
           aborted = true;
         }
       }
     });
     await Promise.all(workers);
-    return { aborted, completed };
+    return { aborted, completed, abortReasons };
   }
 
   const pass1 = await runPass(batch.map((_, i) => i), args.concurrency, args.timeout, args.retries, true);
   if (pass1.aborted) {
-    log(`pass 1 aborted early after ${pass1.completed}/${batch.length} links (0 alive, transient failures)`);
+    const hist = [...pass1.abortReasons].map(([k, v]) => `${k}=${v}`).join(" ");
+    log(`pass 1 aborted early after ${pass1.completed}/${batch.length} links (0 alive, transient failures) [${hist}]`);
   }
 
   const retryIdx = [];
@@ -312,6 +321,10 @@ async function main() {
     if (!r || (r.uris.length === 0 && isTransientStatus(r.status))) retryIdx.push(i);
   }
   if (retryIdx.length > 0 && args.recoveryConcurrency > 0 && args.recoveryTimeout > 0) {
+    if (pass1.aborted && args.recoveryBackoffMs > 0) {
+      log(`backing off ${args.recoveryBackoffMs}ms before recovery pass`);
+      await sleep(args.recoveryBackoffMs);
+    }
     log(`recovery pass: ${retryIdx.length} unfetched/transient-failed links at concurrency ${args.recoveryConcurrency}`);
     const pass2 = await runPass(retryIdx, args.recoveryConcurrency, args.recoveryTimeout, 1, true);
     if (pass2.aborted) log(`recovery pass aborted early after ${pass2.completed}/${retryIdx.length} links`);

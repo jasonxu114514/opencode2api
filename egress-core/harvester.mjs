@@ -476,7 +476,13 @@ async function main() {
   if (args.streamSource) {
     const portMin = args.portBase;
     const portMax = args.portBase + args.slots;
-    const isStaleProxy = (e) => {
+    const savedPinKeys = new Set(
+      (Array.isArray(state.pins) ? state.pins : [])
+        .filter((p) => p && p.name && p.uri && p.key)
+        .map((p) => p.key),
+    );
+    const isStaleProxy = (e, key) => {
+      if (savedPinKeys.has(key)) return false; // restored by restorePins()
       if (e.status !== "clean" || typeof e.proxy !== "string") return false;
       const m = e.proxy.match(/^socks5h:\/\/127\.0\.0\.1:(\d+)$/);
       if (!m) return false;
@@ -484,14 +490,14 @@ async function main() {
       return p >= portMin && p < portMax;
     };
     for (const [key, e] of Object.entries(pool.nodes)) {
-      if (isStaleProxy(e)) delete pool.nodes[key];
+      if (isStaleProxy(e, key)) delete pool.nodes[key];
     }
     if (args.mergePool) {
       try {
         const d = JSON.parse(fs.readFileSync(args.mergePool, "utf8"));
         let changed = false;
         for (const [key, e] of Object.entries(d?.nodes || {})) {
-          if (isStaleProxy(e)) {
+          if (isStaleProxy(e, key)) {
             delete d.nodes[key];
             changed = true;
           }
@@ -504,6 +510,53 @@ async function main() {
       } catch { /* ignore */ }
     }
   }
+
+  // Restore pinned clean slots saved by the previous run (state.pins): reload
+  // their config lines into the provider, claim a slot each, and keep only
+  // those that still answer through their slot. Dead pins are released and
+  // dropped from the local + merged pools; survivors get the new slot proxy.
+  async function restorePins() {
+    const saved = (Array.isArray(state.pins) ? state.pins : []).filter((p) => p && p.name && p.uri && p.key);
+    if (saved.length === 0) return;
+    const { execFile } = await import("node:child_process");
+    const { promisify } = await import("node:util");
+    const run = promisify(execFile);
+    try {
+      await loadProviderBatched(lm, "egress", saved.map((p) => p.uri));
+    } catch { /* still try claiming; claim will fail if unloaded */ }
+    let alive = 0;
+    for (const p of saved) {
+      let slot = null;
+      try {
+        slot = await lm.claim({ nodeName: p.name, nodeNames: [p.name], urisByName: { [p.name]: p.uri } });
+        let ok = false;
+        try {
+          const { stdout } = await run(
+            "curl",
+            ["-s", "-m", "5", "-x", `socks5h://127.0.0.1:${slot.port}`, "https://api64.ipify.org"],
+            { timeout: 7000, encoding: "utf8" },
+          );
+          const out = String(stdout).trim();
+          ok = /^\d{1,3}(\.\d{1,3}){3}$/.test(out) || (out.includes(":") && /^[0-9a-fA-F:]+$/.test(out));
+        } catch { ok = false; }
+        if (ok && pool.nodes[p.key]) {
+          alive++;
+          pinnedSlots.set(p.name, { slot: slot.index, key: p.key, ip: p.ip });
+          pinnedLines.set(p.name, p.uri);
+          pool.nodes[p.key].proxy = `socks5h://127.0.0.1:${slot.port}`;
+          pool.nodes[p.key].verifiedAt = nowIso();
+        } else {
+          try { await lm.release(slot); } catch { /* ignore */ }
+          removePoolEntryEverywhere(p.key);
+        }
+      } catch {
+        removePoolEntryEverywhere(p.key);
+      }
+    }
+    log(`restored ${alive}/${saved.length} pinned clean exits after restart`);
+    if (args.mergePool && alive > 0) mergeCleanInto(args.mergePool, pool);
+  }
+  await restorePins();
 
   function recordVerdict(v) {
     funnel.screened++;
@@ -632,6 +685,11 @@ async function main() {
           digest, uri: e.uri, exitIp: e.exitIp, readyAt: e.readyAt,
           ...(e.tries ? { tries: e.tries } : {}),
         }));
+      }
+      if (pinnedSlots.size > 0) {
+        next.pins = [...pinnedSlots.entries()]
+          .map(([name, info]) => ({ name, uri: pinnedLines.get(name), ip: info.ip, key: info.key }))
+          .filter((p) => p.uri);
       }
       saveState(args.stateFile, next);
     }
