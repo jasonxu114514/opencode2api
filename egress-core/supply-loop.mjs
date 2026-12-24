@@ -223,11 +223,18 @@ function appendFresh(supplyPath, lines, appendSet) {
 function runNode(script, argv, { stdio = "inherit" } = {}) {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [script, ...argv], { stdio });
-    // If piped, drain so the child can never block on a full pipe. Capture the
-    // tail of stderr to surface failures in our log.
-    let tail = "";
+    // Drain pipes so children can never block on a full pipe; capture tails of
+    // BOTH streams: scrape prints its success summary to stdout ("free-egress:
+    // N providers, ...") while warnings/fatal go to stderr; fetch-subscriptions
+    // prints "done: ..." to stderr.
+    let tail = ""; // stderr
+    let outTail = ""; // stdout
     if (Array.isArray(stdio)) {
-      if (child.stdout) child.stdout.resume();
+      if (child.stdout) {
+        child.stdout.on("data", (d) => {
+          outTail = (outTail + d.toString()).slice(-4000);
+        });
+      }
       if (child.stderr) {
         child.stderr.on("data", (d) => {
           tail = (tail + d.toString()).slice(-4000);
@@ -235,17 +242,27 @@ function runNode(script, argv, { stdio = "inherit" } = {}) {
       }
     }
     child.on("close", (code, signal) => {
-      // fetch-subscriptions / scrape terminate via SIGKILL after logging their
+      // scrape / fetch-subscriptions terminate via SIGKILL after logging their
       // summary (Node v26.15.1: process.exit() hangs while a TLS fetch is
-      // pending). Treat that as a clean exit when a summary line is present.
-      const summaryOk = signal === "SIGKILL" && /done: |free-egress: /.test(tail);
-      const ok = code === 0 || summaryOk;
-      if (!ok && tail) log(`  child(${path.basename(script)}) stderr tail: ${tail.slice(-500)}`);
-      if (ok && tail) {
-        // Surface the child's summary (e.g. fetch "done: N alive / M dead
-        // links ... [status histogram]") so false-dead fetch windows are visible.
-        const lines = tail.trim().split(/\r?\n/).filter((l) => l.trim());
-        if (lines.length) log(`  ${path.basename(script)}: ${lines.slice(-2).join(" | ")}`);
+      // pending), so accept SIGKILL ONLY when the real success summary is
+      // present AND there is no fatal error. Never treat "free-egress: fatal:"
+      // or stderr warnings as success.
+      const fatal = /\bfatal:/i.test(tail) || /\bfatal:/i.test(outTail);
+      const summaryOk =
+        signal === "SIGKILL" &&
+        !fatal &&
+        (/^free-egress: \d+ providers, /m.test(outTail) ||
+          /"skipped":\s*true/.test(outTail) ||
+          /\bdone: \d+ alive \/ \d+ dead links\b/.test(tail));
+      const ok = !fatal && (code === 0 || summaryOk);
+      const base = path.basename(script);
+      const lastLines = (s, n = 2) => s.trim().split(/\r?\n/).filter((l) => l.trim()).slice(-n).join(" | ");
+      if (!ok) {
+        if (tail) log(`  child(${base}) stderr tail: ${tail.slice(-600)}`);
+        if (outTail) log(`  child(${base}) stdout tail: ${outTail.slice(-300)}`);
+      } else {
+        const summarySrc = outTail.trim() ? outTail : tail;
+        if (summarySrc.trim()) log(`  ${base}: ${lastLines(summarySrc)}`);
       }
       resolve(ok ? 0 : (code ?? 1));
     });
@@ -548,50 +565,58 @@ async function main() {
       // Direct first; fall back to the local proxy (resolves hostnames on the
       // proxy side) and finally to the tunnel interface.
       let d = await doScrape("", "");
-      if (d.providers === 0 && args.fetchProxy) {
-        log(`discovery: direct path produced 0 providers — retrying via proxy ${args.fetchProxy}`);
+      if ((d.providers === 0 || d.code !== 0) && args.fetchProxy) {
+        log(`discovery: direct path failed (exit=${d.code} providers=${d.providers}) — retrying via proxy ${args.fetchProxy}`);
         d = await doScrape("", "(proxy)", args.fetchProxy);
       }
-      if (d.providers === 0 && args.fetchIface) {
-        log(`discovery: direct path produced 0 providers — retrying via ${args.fetchIface}`);
+      if ((d.providers === 0 || d.code !== 0) && args.fetchIface) {
+        log(`discovery: direct path failed — retrying via ${args.fetchIface}`);
         d = await doScrape(args.fetchIface, "(fallback)");
       }
-      const linksAfterDiscovery = usableLinkCount();
-      if (linksAfterDiscovery > linksBeforeDiscovery) {
-        // New links land at the END of links.txt; jump the fetch cursor to the
-        // first new link so fresh sources are fetched immediately instead of
-        // after another full pass over the (dedupe-exhausted) older list.
-        loop.linkCursor = linksBeforeDiscovery;
-        log(`discovery: +${linksAfterDiscovery - linksBeforeDiscovery} new links — fetch cursor -> ${linksBeforeDiscovery}`);
-      }
-      // Ingest the configs scrape already downloaded & validated (materialized
-      // uri-list providers) directly into supply.txt — every discovery run can
-      // inject up to ~1M candidate configs, digest-deduped by appendSet.
-      try {
-        const discCfgPath = path.join(discoveryOut, "configs.txt");
-        if (fs.existsSync(discCfgPath)) {
-          const discLines = readLines(discCfgPath);
-          const before = fs.existsSync(supplyPath) ? fs.statSync(supplyPath).size : 0;
-          const discFresh = appendFresh(supplyPath, discLines, appendSet);
-          const after = fs.existsSync(supplyPath) ? fs.statSync(supplyPath).size : before;
-          if (discFresh > 0) {
-            loop.appendedTotal = (loop.appendedTotal || 0) + discFresh;
-            try {
-              fs.appendFileSync(
-                path.join(stateDir, "appends.jsonl"),
-                JSON.stringify({ ts: nowIso(), linkCursor: "discovery", fromByte: before, toByte: after, fetched: discLines.length, fresh: discFresh }) + "\n"
-              );
-            } catch { /* ignore */ }
-          }
-          log(`discovery: ${discFresh} fresh of ${discLines.length} materialized configs appended (total ${loop.appendedTotal})`);
-          try { fs.rmSync(discCfgPath, { force: true }); } catch { /* ignore */ }
+      if (d.code !== 0) {
+        // Real failure (fatal error / usage error): keep the rotation slot and
+        // do not consume the full discovery interval — retry in 2 minutes.
+        log(`discovery: FAILED (exit=${d.code} providers=${d.providers}) — retrying in 2 min, rotation range kept`);
+        loop.lastDiscovery = Date.now() - args.discoveryInterval + 120000;
+        saveJsonAtomic(loopJsonPath, loop);
+      } else {
+        const linksAfterDiscovery = usableLinkCount();
+        if (linksAfterDiscovery > linksBeforeDiscovery) {
+          // New links land at the END of links.txt; jump the fetch cursor to the
+          // first new link so fresh sources are fetched immediately instead of
+          // after another full pass over the (dedupe-exhausted) older list.
+          loop.linkCursor = linksBeforeDiscovery;
+          log(`discovery: +${linksAfterDiscovery - linksBeforeDiscovery} new links — fetch cursor -> ${linksBeforeDiscovery}`);
         }
-      } catch (e) {
-        log("discovery: config ingest failed: " + String(e?.message || e));
+        // Ingest the configs scrape already downloaded & validated (materialized
+        // uri-list providers) directly into supply.txt — every discovery run can
+        // inject up to ~1M candidate configs, digest-deduped by appendSet.
+        try {
+          const discCfgPath = path.join(discoveryOut, "configs.txt");
+          if (fs.existsSync(discCfgPath)) {
+            const discLines = readLines(discCfgPath);
+            const before = fs.existsSync(supplyPath) ? fs.statSync(supplyPath).size : 0;
+            const discFresh = appendFresh(supplyPath, discLines, appendSet);
+            const after = fs.existsSync(supplyPath) ? fs.statSync(supplyPath).size : before;
+            if (discFresh > 0) {
+              loop.appendedTotal = (loop.appendedTotal || 0) + discFresh;
+              try {
+                fs.appendFileSync(
+                  path.join(stateDir, "appends.jsonl"),
+                  JSON.stringify({ ts: nowIso(), linkCursor: "discovery", fromByte: before, toByte: after, fetched: discLines.length, fresh: discFresh }) + "\n"
+                );
+              } catch { /* ignore */ }
+            }
+            log(`discovery: ${discFresh} fresh of ${discLines.length} materialized configs appended (total ${loop.appendedTotal})`);
+            try { fs.rmSync(discCfgPath, { force: true }); } catch { /* ignore */ }
+          }
+        } catch (e) {
+          log("discovery: config ingest failed: " + String(e?.message || e));
+        }
+        loop.lastDiscovery = Date.now();
+        loop.discoveryRuns = (loop.discoveryRuns || 0) + 1;
+        saveJsonAtomic(loopJsonPath, loop);
       }
-      loop.lastDiscovery = Date.now();
-      loop.discoveryRuns = (loop.discoveryRuns || 0) + 1;
-      saveJsonAtomic(loopJsonPath, loop);
     }
 
     // 1b. TELEGRAM: mine public channel preview pages (via local proxy) for
