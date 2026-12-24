@@ -332,10 +332,28 @@ used for capacity planning or automated decisions.
 - Live (04:44): `done: 3670 alive / 1330 dead links, 3,047,359 unique configs` → +2,973 fresh appended; next cycle 23,560 fetched → +60 fresh. supply-loop primary fetch = marked (`--fetch-mark` default 0x2024); proxy 2080 / iface remain fallbacks.
 
 ### V29 — Harvester mihomo switched to routing-mark 0x2024 (8228) + DNS 127.0.0.1:5053
-- After restart (04:42): funnel `screened=3,002 → 66 distinct exit IPs → 27 clean, 29 burned` (≈9 clean/1k), pool clean 27 — vs `0 clean / 50,365 screened` just before the switch (routing-mark 0x2023 via Throne).
+- Config verified in live `harvester/mihomo.yaml` (`routing-mark: 8228`, nameserver
+  `127.0.0.1:5053` first). The routing-mark change is proven by the socket/mark tests
+  in V26 (mark 0x2024 → main→eth0; HTTPS 200 vs unmarked timeout), NOT by a yield delta.
+- Confound noted: the post-restart funnel `3,002 screened → 66 exits → 27 clean, 29 burned`
+  (pool clean 27) happened right after a new 2,973-config slice was appended at 04:44 —
+  and the pre-switch funnel at 04:33 already showed `quota=26 → 23 distinct exit IPs
+  (19 burned, 0 clean)`, i.e. probes worked before the switch too (via Throne when up).
+  Do not attribute the 27-clean burst to the routing-mark change; it is content-driven.
 
 ### V30 — resolved EMFILE stable after LimitNOFILE=65536; fwd-aware watchdog
 - Drop-in `limits.conf` = 65536; EMFILE lines since the 04:17 restart: **0** (earlier 3,014 at 23:52, 715 at 04:10–11). Watchdog restarts resolved only if stub dead && forwarder (5053) answers; otherwise logs "upstream unreachable — not restarting".
 
 ### U-list statuses after this round
 - U4 → addressed (V30); U8 → resolved (V26, Throne path not ISP); U14 → resolved (V26); U5 (discovery boost), U7 (multi-process), U11 (1500-sample slow-live) still open.
+
+
+### V31 — DNS forwarder hardened: systemd unit + resolved FallbackDNS + watchdog start
+- `dns-tcp-fwd` is now a systemd unit (`/etc/systemd/system/dns-tcp-fwd.service`,
+  `Restart=always`, `RestartSec=1`), enabled; the OMP supervised `dns-fwd` service was
+  stopped. Verified: `kill -9` of the unit's main pid → systemd restarted it
+  (pid 1704039 → 1704392, is-active=active) and `dig @127.0.0.1 -p 5053` answered.
+- resolved drop-in now: `DNS=127.0.0.1:5053`, `FallbackDNS=172.19.0.2`, `Domains=~.`
+  (resolvectl: Global DNS 127.0.0.1:5053, Fallback 172.19.0.2).
+- supply-loop watchdog: when stub AND forwarder are dead it runs
+  `systemctl start dns-tcp-fwd` (unit self-restarts) and does not restart resolved.
