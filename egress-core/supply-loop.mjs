@@ -83,6 +83,7 @@ function parseArgs(argv) {
     discoveryConcurrency: 8,
     discoverySeeds: "",
     discoverySearchPages: 2,
+    discoverySearchRepos: 250,
     telegramChannels: "",
     telegramInterval: 5 * 60 * 1000,
     telegramConcurrency: 8,
@@ -134,6 +135,7 @@ function parseArgs(argv) {
     else if (a === "--discovery-concurrency") args.discoveryConcurrency = Number(argv[++i]);
     else if (a === "--discovery-seeds") args.discoverySeeds = argv[++i];
     else if (a === "--discovery-search-pages") args.discoverySearchPages = Number(argv[++i]);
+    else if (a === "--discovery-search-repos") args.discoverySearchRepos = Number(argv[++i]);
     else if (a === "--telegram-channels") args.telegramChannels = argv[++i];
     else if (a === "--telegram-interval") args.telegramInterval = Number(argv[++i]);
     else if (a === "--telegram-concurrency") args.telegramConcurrency = Number(argv[++i]);
@@ -521,6 +523,7 @@ async function main() {
             "--max-repos", String(args.discoveryMaxRepos),
             "--max-subs", String(args.discoveryMaxSubs),
             "--search-pages", String(args.discoverySearchPages),
+            "--search-repos", String(args.discoverySearchRepos),
             "--concurrency", String(args.discoveryConcurrency),
             "--timeout-ms", "8000",
             "--emit-links", linksPath,

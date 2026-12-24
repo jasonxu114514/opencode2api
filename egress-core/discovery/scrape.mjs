@@ -50,6 +50,7 @@ Options:
   --max-subs <n>       maximum subscription URLs fetched (default: 40)
   --emit-configs <f>   write all validated proxy URIs (materialized uri-lists) to file f for the supply-loop
   --search-pages <n>   GitHub search pages per query, 100 repos each (default: 2)
+  --search-repos <n>   max repos taken from GitHub search, given priority over seeds (default: 200; 0 disables)
   --concurrency <n>    parallel fetches (default: 8)
   --timeout-ms <n>     per-request timeout in milliseconds (default: 15000)
   --mixed-port <n>     mihomo mixed-port (default: 7890)
@@ -151,6 +152,7 @@ function parseArgs(argv) {
     maxRepos: 20,
     maxSubs: 40,
     searchPages: 2,
+    searchRepos: 200,
     concurrency: 8,
     timeoutMs: 15000,
     mixedPort: 7890,
@@ -225,6 +227,9 @@ function parseArgs(argv) {
         break;
       case '--search-pages':
         opts.searchPages = parsePositiveInt('--search-pages', takeValue(), { min: 1, max: 10 });
+        break;
+      case '--search-repos':
+        opts.searchRepos = parsePositiveInt('--search-repos', takeValue(), { min: 0, max: 5000 });
         break;
       case '--concurrency':
         opts.concurrency = parsePositiveInt('--concurrency', takeValue(), { min: 1, max: 64 });
@@ -639,6 +644,20 @@ async function main() {
   const directUrls = [];
   const directSeen = new Set();
 
+  // Search-found repos get FIRST priority (own budget --search-repos) so the
+  // rotated multilingual queries can surface new repos even when the seed list
+  // already fills --max-repos. Seeds/builtins fill the remaining budget.
+  let searchFoundCount = 0;
+  if (!opts.noSearch && opts.searchRepos > 0) {
+    const found = await searchRepos({
+      timeoutMs: opts.timeoutMs,
+      limit: opts.searchRepos,
+      pages: opts.searchPages,
+      warn,
+    });
+    searchFoundCount = found.length;
+    for (const repo of found) addRepo(repoList, repoSeen, repo);
+  }
   if (opts.seeds) {
     const seeded = await loadSeedFile(opts.seeds);
     if (seeded.error) warn('seeds', '', seeded.error);
@@ -647,16 +666,6 @@ async function main() {
   }
   for (const repo of BUILTIN_REPOS) addRepo(repoList, repoSeen, repo);
   for (const url of BUILTIN_DIRECT_URLS) addUrl(directUrls, directSeen, url);
-
-  if (!opts.noSearch && repoList.length < opts.maxRepos) {
-    const found = await searchRepos({
-      timeoutMs: opts.timeoutMs,
-      limit: opts.maxRepos,
-      pages: opts.searchPages,
-      warn,
-    });
-    for (const repo of found) addRepo(repoList, repoSeen, repo);
-  }
 
   const repos = repoList.slice(0, opts.maxRepos);
   const readmes = await mapLimit(repos, opts.concurrency, async (repo) => {
@@ -742,6 +751,7 @@ async function main() {
     timestamp: new Date().toISOString(),
     counts: {
       repos: repos.length,
+      searchRepos: searchFoundCount,
       readmes: readmeCount,
       candidates: candidateUrls.length,
       attempted: attempts.length,
