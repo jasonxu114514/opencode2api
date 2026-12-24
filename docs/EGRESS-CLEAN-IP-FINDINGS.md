@@ -382,3 +382,20 @@ used for capacity planning or automated decisions.
   2. **Screening throughput:** keep `--max-workers 1024`; if yield <0.18/1k add multi-process (U7) to exceed 1.4M/h.
   3. **Yield:** quota-unknown retry already 90 s×2 (1,930 queued) — fine as long as broker stays up; IPv6 share 21.2 % vs 15.1 % clean (V20); skip fully-dead slices by source (url-vmess block: 22.5k screened → 0 live; drop that source/link via appends.jsonl × funnel offset attribution).
   4. **Availability:** all four units now systemd + enabled/always-restart (previous outage 05:37–12:16 = 0/h).
+
+---
+
+## Addendum (13:36 UTC) — PR #209, retry interleaving, massive discovery expansion (V35)
+
+### V35 — PR + source expansion to feed 120 clean/h
+- PR: https://github.com/jasonxu114514/opencode2api/pull/209 (fork GFardad/opencode2api → upstream main, branch `feat/egress-observability`, 116 commits). `node --test egress-core`: 134/141 pass; 7 pre-existing failures (6 pool-scaler tests + 1 seam guard) unrelated to the branch tip's fixes.
+- Advisory fixes (commit `dde37ef`):
+  - `harvester.mjs` stream loop: retry-queue and due burn-queue batches now run BEFORE the fresh read each iteration (previously both sat after `continue`s and only executed at supply EOF → 1,930-entry burnQueue starved while the tail was non-empty). Verified: `burn-requeue batch: N due exit(s)` now appears between fresh batches (13:33:45, 13:34:58).
+  - `discovery/scrape.mjs`: GitHub repo search now `per_page=100` + pagination (`--search-pages`, default 2), 22 broad queries, sorted by recently updated, and returns partial results when rate-limited (HTTP 403/429 no longer drops found repos). `--seeds` wired from supply-loop (`--discovery-seeds`, default `$stateDir/discovery-seeds.txt` or repo `egress-core/discovery/seeds.txt`).
+  - `supply-loop.mjs`: after discovery appends links, fetch cursor jumps to the first new link (`e753d14`); systemd `supply-loop.service` flags raised: `--discovery-max-repos 900 --discovery-max-subs 8000 --discovery-concurrency 32 --discovery-search-pages 1 --discovery-interval 1800000 --link-slice 4000 --fetch-concurrency 32 --fetch-timeout 8000 --cycle-interval 60000` (+ `--slots 1024 --max-workers 1024`).
+- Source expansion:
+  - GitHub search (1346 repos found, 1047 active since 2026-11-20) → filtered seeds file with **490 active repos** (`egress-core/discovery/seeds.txt`, also copied to state dir).
+  - First big scrape (600 repos, 4000-sub cap, concurrency 32): 561 READMEs → **7,483 candidate subscription URLs** → 4000 attempted → **1,536 valid providers** (vs 384 before), **1,090,360 proxies** reported (top providers 29,325 / 17,947 / 17,922 / 17,116), links.txt 58,238 → 58,887 lines (+649 new unique subscription links; skipped 3,483 candidates → next run with max-subs 8000 covers them).
+  - Search API hit HTTP 403 (unauthenticated rate limit) after ~10 requests — rate-limit-tolerant path now keeps the partial set.
+- Fresh flow resumed: slice 23k–27k re-fetch: 279,211 configs → **+9,330 fresh** (funnel: screened 9,324 → clean 9, burned 5, quota 16, exit IPs 16); new-links slice (649 links): 97,133 configs → **+9,637 fresh** (funnel: screened 9,612 → clean 0, burned 15, quota 25, exit IPs 24). Combined clean ≈ 0.48/1k, burned 1.06/1k, quota ≈ 2.1/1k; yield varies strongly by source slice.
+- Throughput: fetch 4,000-link slice ≈ 73 s; walk of 47,314 links ≈ 12 slices ≈ 25–30 min. Fresh inflow ≈ 9–10k per slice → ~115k fresh/30 min ≈ 230k/h; at 0.48 clean/1k ≈ 110 clean/h — near the 120/h target while yield holds; next discovery (~30 min, 8000-subs cap) should add thousands more valid providers/links.
