@@ -357,3 +357,28 @@ used for capacity planning or automated decisions.
   (resolvectl: Global DNS 127.0.0.1:5053, Fallback 172.19.0.2).
 - supply-loop watchdog: when stub AND forwarder are dead it runs
   `systemctl start dns-tcp-fwd` (unit self-restarts) and does not restart resolved.
+
+---
+
+## Addendum (13:03 UTC) — reboot recovery, URL-vmess claim bug, broker/systemd; path to 120 clean/h (V32–V34)
+
+### V32 — Host reboot 12:06 UTC: OMP services dead, systemd dns-tcp-fwd survived; URL-style vmess `uriWithFragment` bug
+- Reboot killed the OMP-supervised supply-loop (down ~6.5 h after 05:37; service record stale). `dns-tcp-fwd` (systemd) survived. Supply 600.7 MB, offset 523.8 MB; links cursor wrapped, fetch fresh ≈ 0 (dedupe exhausted: appendedTotal 1.93M; 183k–3.0M fetched/configs → 2–168 fresh).
+- Resumed harvester stuck at offset 526,454,378: 100% claim errors `node cand-… not present in provider egress after refresh`. Root cause: `uriWithFragment()` (listener-manager.mjs) stripped the `#fragment` from URL-style `vmess://uuid@host:port?…` URIs (its `vmess://` branch assumed base64-JSON and returned `uri.slice(0,h)` in catch). mihomo names URL-style vmess from the fragment; stripped → garbage names ('', -01…), provider had 0 `cand-` names → every claim failed after 4 s poll, and each failure appended+PUT-refreshed the provider (11.7k-line file, ~3 verdicts/s).
+- Fix (`6502860`): URL-style branch now returns `vmess://<body>#<nodeName>`. Verified with a throwaway mihomo: provider lists `cand-testurl1` for URL-style vmess with `#cand-testurl1`. After restart: `stream provider batch-load: 9410/9410 accepted`; provider 9433/9433 `cand-`; claims OK (0 claim errors in next batches).
+- Note: that 22.5k-config URL-vmess block (offset 526.4–529.0 MB) is 100% dead (6720 screened, 0 live) — the supply tail starts with 22.5k url-vmess, 159k b64-vmess, 44k vless, 40k trojan (267k lines, 82 MB backlog).
+
+### V33 — Throughput restored: --max-workers 64→1024; systemd units (Restart=always) for supply-loop + broker
+- With `--max-workers 64` (my restart cmd) batches crawled ~11 verdicts/s (64 workers / 4 s probe timeout). With `--max-workers 1024` (slots 1024): 10k batch in 42–50 s → **180–240 verdicts/s = 650–850k screened/h**.
+- New systemd units (all enabled, Restart=always): `supply-loop.service` (HOME=/home/gfardad, worktree, --slots 1024 --port-base 57000 --batch-size 10000 --max-workers 1024); `native-free-broker.service` (127.0.0.1:18790, controller 18893, secret from runtime.json, clean-pool, credential-db, --max-concurrency 64 — binary rejects 100 and has no --rate-rpm flag); `native-free-broker-mihomo.service` (was disabled; enabled). Kill -9 test on supply-loop: main pid changed, NRestarts=1, harvester restored 22 pins and resumed at committed offset (no skipped batch).
+- After reboot the native-free broker (quota oracle) was down → all quota-stage verdicts `fetch failed` (clean=0). Once `native-free-broker.service` started at ~12:57: clean/burned verdicts resumed (funnel at 13:02:37: screened 161,304 → dead 159,072, dup 392, claimErr 385, quota 1,455, distinct exit IPs 462, **clean 19, burned 52**; clean 33 % of classified; clean 0.12/1k screened so far; burnQueue 1,930 retries at 90 s, 2 tries).
+
+### V34 — Reaching 120 clean/h: math & levers (from measured numbers, 13:02)
+- Measured capacity: ~700k screened/h (10k/42–50 s, 1024 workers/slots). Dead ≈ 98.6–99%; live quota reached ≈ 1.5–1.6/1k in steady state; distinct exits 462/161k = 2.9/1k (this supply richer in live exits than the 04:56 window).
+- Yield measured: 04:56 window 34/119,373 = 0.285 clean/1k + quota-unknown retry convert ~13 % (V21); 12:49–13:02 window 19/161k = 0.12/1k (broker was down for the first 7 min; burnQueue retries still pending).
+- Arithmetic: 120/h at 0.285/1k needs 421k screened/h (≈7k/min) → fits in 700k/h capacity (60 %). At 0.12/1k it needs 1.0M/h (above single process) → raise yield or double throughput.
+- Bottlenecks & levers, in order:
+  1. **Fresh content supply (binding):** fetch list exhausted (fresh ≈ 0–50 per 0.18–3 M fetched). Need new links: discovery (maxRepos 50→150+, maxSubs 300→1000, interval 6 h→1 h, extra seeds); current 46,665 links re-walk yields nothing new. Current backlog 267k lines (~82 MB, 20–22 min at 200/s) then fresh must come from discovery.
+  2. **Screening throughput:** keep `--max-workers 1024`; if yield <0.18/1k add multi-process (U7) to exceed 1.4M/h.
+  3. **Yield:** quota-unknown retry already 90 s×2 (1,930 queued) — fine as long as broker stays up; IPv6 share 21.2 % vs 15.1 % clean (V20); skip fully-dead slices by source (url-vmess block: 22.5k screened → 0 live; drop that source/link via appends.jsonl × funnel offset attribution).
+  4. **Availability:** all four units now systemd + enabled/always-restart (previous outage 05:37–12:16 = 0/h).
