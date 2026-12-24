@@ -90,6 +90,7 @@ function parseArgs(argv) {
     hotInterval: 5 * 60 * 1000,
     hotSlices: 6,
     sliceYieldInterval: 10 * 60 * 1000,
+    sliceRecheckMs: 90 * 60 * 1000,
     linkSlice: 2000,
     fetchConcurrency: 10,
     fetchTimeout: 6000,
@@ -142,6 +143,7 @@ function parseArgs(argv) {
     else if (a === "--hot-interval") args.hotInterval = Number(argv[++i]);
     else if (a === "--hot-slices") args.hotSlices = Number(argv[++i]);
     else if (a === "--slice-yield-interval") args.sliceYieldInterval = Number(argv[++i]);
+    else if (a === "--slice-recheck-ms") args.sliceRecheckMs = Number(argv[++i]);
     else if (a === "--link-slice") args.linkSlice = Number(argv[++i]);
     else if (a === "--fetch-concurrency") args.fetchConcurrency = Number(argv[++i]);
     else if (a === "--fetch-timeout") args.fetchTimeout = Number(argv[++i]);
@@ -516,6 +518,24 @@ async function main() {
       .filter((s) => s < usableLen);
   }
 
+  // Zero-clean slices (screened >= 3000, clean == 0, burned >= 3) are skipped
+  // by the walk with a cooldown: a skipped slice produces no appends, so its
+  // slice-yield stats would stay frozen forever — after --slice-recheck-ms
+  // (default 90 min) it is re-probed once (loop.sliceRecheckAt) so upstream
+  // revival can't be excluded permanently.
+  function badSliceStarts() {
+    const bad = new Map();
+    try {
+      const syPath = path.join(stateDir, "slice-yield.json");
+      if (!fs.existsSync(syPath)) return bad;
+      const sy = JSON.parse(fs.readFileSync(syPath, "utf8"));
+      for (const s of (sy.slices || [])) {
+        if (s && typeof s.sliceStart === "number" && s.screened >= 3000 && s.clean === 0 && s.burned >= 3) bad.set(s.sliceStart, s);
+      }
+    } catch { /* ignore */ }
+    return bad;
+  }
+
   // --- producer loop ---------------------------------------------------------
   for (; ;) {
     // 1. DISCOVER: top up links.txt from GitHub (on the slower interval).
@@ -692,6 +712,45 @@ async function main() {
           loop.hotIdx = hotIdx + 1;
           loop.lastHot = Date.now();
           isHot = true;
+        }
+      }
+      if (!isHot) {
+        const bad = badSliceStarts();
+        if (bad.size > 0) {
+          if (!loop.sliceRecheckAt) loop.sliceRecheckAt = {};
+          const nSlices = Math.max(1, Math.ceil(nLinks / args.linkSlice));
+          const nowSel = Date.now();
+          let cand = sliceStart;
+          let skipped = 0;
+          let found = false;
+          for (let i = 0; i < nSlices; i++) {
+            if (!bad.has(cand)) { found = true; break; }
+            const last = loop.sliceRecheckAt[cand] || 0;
+            if (last > 0 && nowSel - last >= args.sliceRecheckMs) {
+              log(`fetch: re-probing zero-clean slice ${cand} after ${Math.round((nowSel - last) / 60000)}m cooldown`);
+              found = true;
+              break;
+            }
+            if (!last) loop.sliceRecheckAt[cand] = nowSel;
+            skipped++;
+            cand = (cand + args.linkSlice) % nLinks;
+          }
+          if (!found) {
+            // Every slice is marked zero-clean and none is due: re-probe the one
+            // with the oldest marker so the walk always makes progress.
+            let oldest = sliceStart;
+            let oldestAt = Infinity;
+            for (const [s] of bad) {
+              const at = loop.sliceRecheckAt[s] || 0;
+              if (at < oldestAt) { oldestAt = at; oldest = s; }
+            }
+            cand = oldest;
+            log(`fetch: all slices zero-clean — re-probing oldest slice ${cand}`);
+          } else if (skipped > 0) {
+            log(`fetch: skipped ${skipped} zero-clean slice(s) (cooldown ${Math.round(args.sliceRecheckMs / 60000)}m)`);
+          }
+          sliceStart = cand;
+          if (bad.has(sliceStart)) loop.sliceRecheckAt[sliceStart] = nowSel;
         }
       }
       const slice = usableLinks.slice(sliceStart, sliceStart + args.linkSlice);

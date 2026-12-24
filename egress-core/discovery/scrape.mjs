@@ -4,7 +4,7 @@
 //
 // Node ESM, builtins only. The only project import is ./lib.mjs.
 
-import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { execFile } from 'node:child_process';
@@ -598,6 +598,16 @@ async function writePrivateFile(path, content) {
   await chmod(path, 0o600);
 }
 
+// Atomic variant for files shared with a concurrent reader (links.txt,
+// configs.txt, report.json): write a same-directory temp file then rename, so
+// supply-loop's readLines() can never observe a truncated/partial file.
+async function writePrivateFileAtomic(filePath, content) {
+  const tmp = `${filePath}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
+  await writeFile(tmp, content, { mode: 0o600 });
+  await chmod(tmp, 0o600);
+  await rename(tmp, filePath);
+}
+
 async function main() {
   const argv = process.argv.slice(2);
   if (argv.includes('--help') || argv.includes('-h')) {
@@ -801,7 +811,7 @@ async function main() {
     }
     if (added.length > 0) {
       const sep = existing && !existing.endsWith('\n') ? '\n' : '';
-      await writePrivateFile(emitPath, `${existing}${sep}${added.join('\n')}\n`);
+      await writePrivateFileAtomic(emitPath, `${existing}${sep}${added.join('\n')}\n`);
     }
   }
 
@@ -823,12 +833,12 @@ async function main() {
       }
     }
     if (out.length > 0) {
-      await writePrivateFile(cfgPath, `${out.join('\n')}\n`);
+      await writePrivateFileAtomic(cfgPath, `${out.join('\n')}\n`);
     }
   }
 
   const reportPath = join(outDir, 'report.json');
-  await writePrivateFile(reportPath, `${JSON.stringify(report, null, 2)}\n`);
+  await writePrivateFileAtomic(reportPath, `${JSON.stringify(report, null, 2)}\n`);
 
   if (valid.length === 0) {
     process.stderr.write(
