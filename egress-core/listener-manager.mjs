@@ -386,8 +386,17 @@ export function createListenerManager(options = {}) {
       `routing-mark: ${routingMark}`,
       `external-controller: ${controller.replace(/^https?:\/\//, "")}`,
       `secret: ${secret}`,
+      // Own resolver: with enable:false mihomo resolves every candidate
+      // hostname through the system resolver (systemd-resolved), and at
+      // screening rates (~10k verdicts/min) that millions-of-lookups load
+      // exhausted systemd-resolved's fd table (EMFILE) and killed host DNS.
       `dns:`,
-      `  enable: false`,
+      `  enable: true`,
+      `  listen: 127.0.0.1:15353`,
+      `  ipv6: true`,
+      `  nameserver:`,
+      `    - 1.1.1.1`,
+      `    - 8.8.8.8`,
       `proxy-providers:`,
       `  ${providerName}:`,
       `    type: file`,
