@@ -467,6 +467,7 @@ async function main() {
             "--max-subs", String(args.discoveryMaxSubs),
             "--search-pages", String(args.discoverySearchPages),
             "--concurrency", String(args.discoveryConcurrency),
+            "--timeout-ms", "8000",
             "--emit-links", linksPath,
             "--emit-configs", path.join(discoveryOut, "configs.txt"),
             ...(seedsPath ? ["--seeds", seedsPath] : []),
