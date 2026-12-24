@@ -60,6 +60,8 @@ test("ingestSource allowlist keeps only mihomo-loadable schemes", () => {
     "trojan://pw@h:443#c",
     "hysteria2://pw@h:443#d",
     "hy2://pw@h:443#e",
+    "socks5://203.0.113.10:1080#s",
+    "http://203.0.113.11:8080#h",
     "ss://m:pw@h:443#f", // dropped (unsupported)
     "ssr://abc@h:443#g", // dropped
     "tuic://id@h:443#h", // dropped
@@ -68,7 +70,7 @@ test("ingestSource allowlist keeps only mihomo-loadable schemes", () => {
     "wireguard://key@h:51820#j", // dropped
   ].join("\n"));
   const r = ingestSource(p, {});
-  assert.equal(r.candidates.length, 5, "only vless/vmess/trojan/hysteria2/hy2 kept");
+  assert.equal(r.candidates.length, 7, "vless/vmess/trojan/hysteria2/hy2/socks5/http kept");
   assert.equal(r.unsupported, 6, "ss/ssr/tuic/https/anytls/wireguard dropped");
 });
 

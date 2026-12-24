@@ -91,6 +91,8 @@ function parseArgs(argv) {
     hotSlices: 6,
     sliceYieldInterval: 10 * 60 * 1000,
     sliceRecheckMs: 90 * 60 * 1000,
+    proxyListsInterval: 10 * 60 * 1000,
+    discoveryConfigIngest: false,
     linkSlice: 2000,
     fetchConcurrency: 10,
     fetchTimeout: 6000,
@@ -144,6 +146,8 @@ function parseArgs(argv) {
     else if (a === "--hot-slices") args.hotSlices = Number(argv[++i]);
     else if (a === "--slice-yield-interval") args.sliceYieldInterval = Number(argv[++i]);
     else if (a === "--slice-recheck-ms") args.sliceRecheckMs = Number(argv[++i]);
+    else if (a === "--proxy-lists-interval") args.proxyListsInterval = Number(argv[++i]);
+    else if (a === "--discovery-config-ingest") args.discoveryConfigIngest = true;
     else if (a === "--link-slice") args.linkSlice = Number(argv[++i]);
     else if (a === "--fetch-concurrency") args.fetchConcurrency = Number(argv[++i]);
     else if (a === "--fetch-timeout") args.fetchTimeout = Number(argv[++i]);
@@ -536,6 +540,30 @@ async function main() {
     return bad;
   }
 
+  // Fresh-churn ranking: slices that produced the most fresh configs in the
+  // last 2h (refetch cadence lane; e.g. slice 28000 generated 25-99k fresh per
+  // refetch). Alternated with the clean-yield ranking in the hot lane.
+  function computeFreshHotStarts(usableLen) {
+    const maxStarts = Math.max(1, args.hotSlices);
+    const byStart = new Map();
+    const since = Date.now() - 2 * 60 * 60 * 1000;
+    try {
+      const rows = fs.readFileSync(path.join(stateDir, "appends.jsonl"), "utf8").split(/\r?\n/).filter(Boolean);
+      for (const raw of rows) {
+        let r;
+        try { r = JSON.parse(raw); } catch { continue; }
+        if (!r || typeof r.sliceStart !== "number" || !(r.fresh > 0)) continue;
+        if (Date.parse(r.ts) < since) continue;
+        byStart.set(r.sliceStart, (byStart.get(r.sliceStart) || 0) + r.fresh);
+      }
+    } catch { return []; }
+    return [...byStart.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, maxStarts)
+      .map(([s]) => s)
+      .filter((s) => s < usableLen);
+  }
+
   // --- producer loop ---------------------------------------------------------
   for (; ;) {
     // 1. DISCOVER: top up links.txt from GitHub (on the slower interval).
@@ -608,26 +636,31 @@ async function main() {
           loop.linkCursor = linksBeforeDiscovery;
           log(`discovery: +${linksAfterDiscovery - linksBeforeDiscovery} new links — fetch cursor -> ${linksBeforeDiscovery}`);
         }
-        // Ingest the configs scrape already downloaded & validated (materialized
-        // uri-list providers) directly into supply.txt — every discovery run can
-        // inject up to ~1M candidate configs, digest-deduped by appendSet.
+        // Ingest materialized configs only when explicitly enabled: measured
+        // 13,785 fresh discovery configs → 0 clean / 13.8k screened (0/1k),
+        // so by default skip this and keep screening capacity for productive
+        // sources; remove the staged file either way.
+        const discCfgPath = path.join(discoveryOut, "configs.txt");
         try {
-          const discCfgPath = path.join(discoveryOut, "configs.txt");
           if (fs.existsSync(discCfgPath)) {
-            const discLines = readLines(discCfgPath);
-            const before = fs.existsSync(supplyPath) ? fs.statSync(supplyPath).size : 0;
-            const discFresh = appendFresh(supplyPath, discLines, appendSet);
-            const after = fs.existsSync(supplyPath) ? fs.statSync(supplyPath).size : before;
-            if (discFresh > 0) {
-              loop.appendedTotal = (loop.appendedTotal || 0) + discFresh;
-              try {
-                fs.appendFileSync(
-                  path.join(stateDir, "appends.jsonl"),
-                  JSON.stringify({ ts: nowIso(), linkCursor: "discovery", fromByte: before, toByte: after, fetched: discLines.length, fresh: discFresh }) + "\n"
-                );
-              } catch { /* ignore */ }
+            if (args.discoveryConfigIngest) {
+              const discLines = readLines(discCfgPath);
+              const before = fs.existsSync(supplyPath) ? fs.statSync(supplyPath).size : 0;
+              const discFresh = appendFresh(supplyPath, discLines, appendSet);
+              const after = fs.existsSync(supplyPath) ? fs.statSync(supplyPath).size : before;
+              if (discFresh > 0) {
+                loop.appendedTotal = (loop.appendedTotal || 0) + discFresh;
+                try {
+                  fs.appendFileSync(
+                    path.join(stateDir, "appends.jsonl"),
+                    JSON.stringify({ ts: nowIso(), linkCursor: "discovery", fromByte: before, toByte: after, fetched: discLines.length, fresh: discFresh }) + "\n"
+                  );
+                } catch { /* ignore */ }
+              }
+              log(`discovery: ${discFresh} fresh of ${discLines.length} materialized configs appended (total ${loop.appendedTotal})`);
+            } else {
+              log("discovery: materialized config ingest skipped (0 clean/13.8k; --discovery-config-ingest to enable)");
             }
-            log(`discovery: ${discFresh} fresh of ${discLines.length} materialized configs appended (total ${loop.appendedTotal})`);
             try { fs.rmSync(discCfgPath, { force: true }); } catch { /* ignore */ }
           }
         } catch (e) {
@@ -676,6 +709,42 @@ async function main() {
       saveJsonAtomic(loopJsonPath, loop);
     }
 
+    // 1b2. PROXY LISTS: public SOCKS5/HTTP proxy lists — a separate exit-IP
+    // population. Pilot verdict: TheSpeedX+monosans (2,400) → 218 exits, 9 clean
+    // (3.75 clean/1k) KEEP; proxifly all (10k) → 169 exits, 0 clean EXCLUDED.
+    const nowPl = Date.now();
+    if (args.proxyListsInterval > 0 && nowPl - (loop.lastProxyLists || 0) >= args.proxyListsInterval) {
+      const plOut = path.join(stateDir, "proxylist-configs.txt");
+      const plCode = await runNode(
+        path.join(HERE, "proxy-lists.mjs"),
+        [
+          "--out", plOut,
+          "--mark", String(args.fetchMark || 0x2024),
+          "--mark-shim", args.fetchMarkShim || "",
+          "--timeout-ms", "12000",
+        ],
+        { stdio: ["ignore", "pipe", "pipe"] }
+      ).catch(() => 1);
+      let plLines = [];
+      try { plLines = readLines(plOut); } catch { /* ignore */ }
+      const before = fs.existsSync(supplyPath) ? fs.statSync(supplyPath).size : 0;
+      const plFresh = appendFresh(supplyPath, plLines, appendSet);
+      const after = fs.existsSync(supplyPath) ? fs.statSync(supplyPath).size : before;
+      if (plFresh > 0) {
+        loop.appendedTotal = (loop.appendedTotal || 0) + plFresh;
+        try {
+          fs.appendFileSync(
+            path.join(stateDir, "appends.jsonl"),
+            JSON.stringify({ ts: nowIso(), linkCursor: "proxylists", fromByte: before, toByte: after, fetched: plLines.length, fresh: plFresh }) + "\n"
+          );
+        } catch { /* ignore */ }
+      }
+      log(`proxylists: exit=${plCode} ${plFresh} fresh of ${plLines.length} proxies (total ${loop.appendedTotal})`);
+      try { fs.rmSync(plOut, { force: true }); } catch { /* ignore */ }
+      loop.lastProxyLists = Date.now();
+      saveJsonAtomic(loopJsonPath, loop);
+    }
+
     // 1c. SLICE-YIELD: attribute clean/burned verdicts to supply byte ranges
     // (appends.jsonl × harvester.log funnel offsets) so the hot-lane ranks
     // slices by clean yield instead of fresh volume.
@@ -700,17 +769,24 @@ async function main() {
     let pendingCursor = null;
     let fetchOk = false;
     let isHot = false;
+    let hotTag = "hot";
     let sliceStart = 0;
     if (usableLinks.length > 0) {
       const nLinks = usableLinks.length;
       sliceStart = ((loop.linkCursor % nLinks) + nLinks) % nLinks;
       if (args.hotInterval > 0 && Date.now() - (loop.lastHot || 0) >= args.hotInterval) {
-        const hotStarts = computeHotSliceStarts(nLinks);
+        let hotStarts = [];
+        if ((loop.hotMode || 0) % 2 === 1) {
+          hotStarts = computeFreshHotStarts(nLinks);
+          if (hotStarts.length > 0) hotTag = "hot-fresh";
+        }
+        if (hotStarts.length === 0) hotStarts = computeHotSliceStarts(nLinks);
         if (hotStarts.length > 0) {
           const hotIdx = (loop.hotIdx || 0) % hotStarts.length;
           sliceStart = hotStarts[hotIdx];
           loop.hotIdx = hotIdx + 1;
           loop.lastHot = Date.now();
+          loop.hotMode = (loop.hotMode || 0) + 1;
           isHot = true;
         }
       }
@@ -761,7 +837,7 @@ async function main() {
       // slices never advance the walk cursor (pendingCursor stays null).
       pendingCursor = nextCursor;
       fs.writeFileSync(slicePath, slice.join("\n") + "\n");
-      log(`fetch${isHot ? " [hot]" : ""}: ${slice.length} links from cursor ${sliceStart} -> ${nextCursor ?? "hot"} of ${nLinks} (non-ovpn)`);
+      log(`fetch${isHot ? ` [${hotTag}]` : ""}: ${slice.length} links from cursor ${sliceStart} -> ${nextCursor ?? "hot"} of ${nLinks} (non-ovpn)`);
       const doFetch = async (iface, concurrency, timeout, tag, proxy = "", useMark = false) => {
         const code = await runNode(
           path.join(HERE, "fetch-subscriptions.mjs"),

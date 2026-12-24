@@ -59,9 +59,12 @@ export function nodeNameFor(uri, index) {
 
 // Schemes mihomo CAN load from a file provider (allowlist). Everything else —
 // ss:// (Shadowsocks 2022, silently dropped), ssr://, tuic://, and non-proxy
-// lines like https://, anytls://, wireguard://, socks:// that appear in fetched
+// lines like https://, anytls://, wireguard:// that appear in fetched
 // subscription output — is skipped at ingest so it can never reach the provider.
-const MIHOMO_SCHEMES = new Set(["vless", "vmess", "trojan", "hysteria2", "hy2"]);
+// socks5:// and http:// verified accepted by the file provider (throwaway
+// mihomo test: `cand-socks5a`, `cand-httpa` listed) — enables feeding public
+// SOCKS5/HTTP proxy lists as a separate exit-IP population.
+const MIHOMO_SCHEMES = new Set(["vless", "vmess", "trojan", "hysteria2", "hy2", "socks5", "http"]);
 
 // A config is "mihomo-poisonous" if it makes mihomo reject the ENTIRE provider
 // refresh with HTTP 503 (one bad URI kills the whole batch; mihomo Meta has no
