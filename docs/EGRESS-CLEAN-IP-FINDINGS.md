@@ -314,3 +314,28 @@ used for capacity planning or automated decisions.
    **Gate:** ≥ 120 cleans in the hour, with screened ≥ 555 k (≥ 9.3 k/min).
 5. **If yield < 0.14 /1k in step 4:** work on U3 (which slices yield), U5 (discovery),
    U2 (reset) before adding hardware; only then scale out (U7).
+
+---
+
+## Addendum (04:46 UTC) — V26–V30: marked direct path, DNS-over-TCP, post-switch yield
+
+### V26 — "Network down" root cause: nft `inet sing-box` hijacks all unmarked traffic into Throne, whose path flaps
+- `nft list table inet sing-box`: unmarked new TCP → `redirect to :38965` (ThroneCore); unmarked UDP/ICMP → nfqueue 100 (ThroneCore); mark `0x2023` → table 2022 → throne-tun; **mark `0x2024/0x2025` → returns early → main → eth0 direct**.
+- Same-socket comparison 04:24–04:26: `0x2024` TCP OK to 1.1.1.1:443 and to Throne proxy server 91.107.148.78:45961 in every sample; marked full HTTPS = 200 in 0.4–0.5 s (example.com, raw.githubusercontent.com); unmarked + `curl -x 2080` + `curl` direct fail together in 30–60 s windows. Failure = Throne's outbound session, not ISP/link/router; DNS also rides on Throne (resolved upstream 172.19.0.2).
+
+### V27 — Direct DNS-over-TCP works; local forwarder 127.0.0.1:5053 + resolved config
+- Marked direct path: UDP/53 timeout, DoT 853 reset, DoH 443 wrong-version/reset, router DNS timeout; **TCP/53 to 1.1.1.1 / 8.8.8.8 / 9.9.9.9 = OK 0.08–0.16 s**.
+- `egress-core/dns_tcp_fwd.py` (UDP 127.0.0.1:5053 → TCP/53 marked 0x2024), supervised service `dns-fwd`; `dig @127.0.0.1 -p 5053 example.com` NOERROR. systemd-resolved drop-in `/etc/systemd/resolved.conf.d/60-local-dnstcp-fwd.conf` (`DNS=127.0.0.1:5053`, `Domains=~.`) → `dig @127.0.0.53`/`getent` work while Throne is down.
+
+### V28 — SO_MARK LD_PRELOAD shim → marked fetch works end-to-end
+- `egress-core/so-mark.c` → `/home/gfardad/.local/state/egress-supply-loop/so-mark.so`; `fetch-subscriptions --mark 0x2024 --mark-shim <so>` runs curl under LD_PRELOAD; marked curl `--resolve` = 200 in 0.37 s while plain curl fails.
+- Live (04:44): `done: 3670 alive / 1330 dead links, 3,047,359 unique configs` → +2,973 fresh appended; next cycle 23,560 fetched → +60 fresh. supply-loop primary fetch = marked (`--fetch-mark` default 0x2024); proxy 2080 / iface remain fallbacks.
+
+### V29 — Harvester mihomo switched to routing-mark 0x2024 (8228) + DNS 127.0.0.1:5053
+- After restart (04:42): funnel `screened=3,002 → 66 distinct exit IPs → 27 clean, 29 burned` (≈9 clean/1k), pool clean 27 — vs `0 clean / 50,365 screened` just before the switch (routing-mark 0x2023 via Throne).
+
+### V30 — resolved EMFILE stable after LimitNOFILE=65536; fwd-aware watchdog
+- Drop-in `limits.conf` = 65536; EMFILE lines since the 04:17 restart: **0** (earlier 3,014 at 23:52, 715 at 04:10–11). Watchdog restarts resolved only if stub dead && forwarder (5053) answers; otherwise logs "upstream unreachable — not restarting".
+
+### U-list statuses after this round
+- U4 → addressed (V30); U8 → resolved (V26, Throne path not ISP); U14 → resolved (V26); U5 (discovery boost), U7 (multi-process), U11 (1500-sample slow-live) still open.
