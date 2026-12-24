@@ -446,9 +446,9 @@ async function main() {
     }
   }
   // Serving pins share the listener pool with screening. Cap them well below
-  // --slots (default min(24, slots/2)) and evict the oldest pin when full so
-  // screening always has free slots; otherwise pins fill the pool and every
-  // claim fails with "no free slot".
+  // --slots (default max(1, min(48, floor(slots / 4))) — 48 at 1024 slots) and
+  // evict the oldest pin when full so screening always has free slots;
+  // otherwise pins fill the pool and every claim fails with "no free slot".
   const maxPins = args.maxPins > 0 ? args.maxPins : Math.max(1, Math.min(48, Math.floor(args.slots / 4)));
 
   // Remove a clean pool entry from the local pool AND the merged broker pool
