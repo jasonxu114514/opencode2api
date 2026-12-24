@@ -64,6 +64,9 @@ function parseArgs(argv) {
     manualSupply: DEFAULT_MANUAL_SUPPLY,
     cycleInterval: 10 * 60 * 1000,
     discoveryInterval: 6 * 60 * 60 * 1000,
+    discoveryMaxRepos: 50,
+    discoveryMaxSubs: 300,
+    discoveryConcurrency: 8,
     linkSlice: 2000,
     fetchConcurrency: 10,
     fetchTimeout: 6000,
@@ -92,6 +95,9 @@ function parseArgs(argv) {
     else if (a === "--manual-supply") args.manualSupply = argv[++i];
     else if (a === "--cycle-interval") args.cycleInterval = Number(argv[++i]);
     else if (a === "--discovery-interval") args.discoveryInterval = Number(argv[++i]);
+    else if (a === "--discovery-max-repos") args.discoveryMaxRepos = Number(argv[++i]);
+    else if (a === "--discovery-max-subs") args.discoveryMaxSubs = Number(argv[++i]);
+    else if (a === "--discovery-concurrency") args.discoveryConcurrency = Number(argv[++i]);
     else if (a === "--link-slice") args.linkSlice = Number(argv[++i]);
     else if (a === "--fetch-concurrency") args.fetchConcurrency = Number(argv[++i]);
     else if (a === "--fetch-timeout") args.fetchTimeout = Number(argv[++i]);
@@ -364,8 +370,15 @@ async function main() {
       log("discovery: running scrape.mjs --if-needed --emit-links ...");
       const code = await runNode(
         path.join(HERE, "discovery", "scrape.mjs"),
-        ["--out", discoveryOut, "--if-needed", "--emit-links", linksPath,
-          ...(args.fetchIface ? ["--iface", args.fetchIface] : [])],
+        [
+          "--out", discoveryOut, "--if-needed",
+          "--min-interval-ms", String(args.discoveryInterval),
+          "--max-repos", String(args.discoveryMaxRepos),
+          "--max-subs", String(args.discoveryMaxSubs),
+          "--concurrency", String(args.discoveryConcurrency),
+          "--emit-links", linksPath,
+          ...(args.fetchIface ? ["--iface", args.fetchIface] : []),
+        ],
         { stdio: ["ignore", "pipe", "pipe"] }
       ).catch(() => 1);
       loop.lastDiscovery = Date.now();

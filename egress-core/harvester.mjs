@@ -425,15 +425,24 @@ async function main() {
   // nodeName -> provider line, kept loaded in mihomo while the node is pinned
   // (otherwise the next batch reload would drop it and its slot stops routing).
   const pinnedLines = new Map();
-  // Burn-requeue: burned (429) configs whose exit-IP refuse window (retryAfter
-  // or 1h) has not elapsed yet. Keyed by digest string -> { uri, exitIp,
-  // readyAt }. When readyAt passes the exit IP may have quota again, so the
-  // config is re-tested WITHOUT the hash-log skip (a recycled clean source
-  // that needs no new supply).
+  // Burn-plus-unknown-requeue queue, keyed by digest string -> { uri, exitIp,
+  // readyAt, tries? }. Two sources: burned (429) configs whose exit-IP refuse
+  // window (retryAfter or 1h) has not elapsed (re-tested once it does), and
+  // quota-unknown configs (exit IP resolved, quota probe errored e.g. upstream
+  // request failed) retried after a short delay while the proxy is still alive.
+  const QUOTA_UNKNOWN_RETRY_MS = 90_000;
+  const QUOTA_UNKNOWN_MAX_TRIES = 2;
   const burnQueue = new Map();
   if (Array.isArray(state.burnQueue)) {
     for (const e of state.burnQueue) {
-      if (e && e.digest && e.uri) burnQueue.set(String(e.digest), { uri: e.uri, exitIp: e.exitIp, readyAt: e.readyAt });
+      if (e && e.digest && e.uri) {
+        burnQueue.set(String(e.digest), {
+          uri: e.uri,
+          exitIp: e.exitIp,
+          readyAt: e.readyAt,
+          ...(e.tries ? { tries: e.tries } : {}),
+        });
+      }
     }
   }
   // Serving pins share the listener pool with screening. Cap them well below
@@ -621,6 +630,7 @@ async function main() {
       if (burnQueue.size > 0) {
         next.burnQueue = [...burnQueue.entries()].map(([digest, e]) => ({
           digest, uri: e.uri, exitIp: e.exitIp, readyAt: e.readyAt,
+          ...(e.tries ? { tries: e.tries } : {}),
         }));
       }
       saveState(args.stateFile, next);
@@ -769,7 +779,9 @@ async function main() {
               confirmed++;
             }
             // Burned (429): schedule for re-test once the refuse window
-            // elapses (quota may recover). Clean: remove any burn schedule.
+            // elapses (quota may recover). Quota-unknown (live exit, probe
+            // errored): retry after a short delay while the proxy is alive.
+            // Clean: remove any burn schedule.
             if (v.verdict === "burned" && v.exitIp) {
               const refuseMs = v.retryAfter ? Number(v.retryAfter) * 1000 : 60 * 60 * 1000;
               burnQueue.set(String(cand.digest), {
@@ -777,6 +789,17 @@ async function main() {
                 exitIp: v.exitIp,
                 readyAt: Date.now() + (Number.isFinite(refuseMs) && refuseMs > 0 ? refuseMs : 60 * 60 * 1000),
               });
+            } else if (v.verdict === "unknown" && v.stage === "quota" && v.exitIp) {
+              const prev = burnQueue.get(String(cand.digest));
+              const tries = Math.max(prev?.tries || 0, cand.tries || 0) + 1;
+              if (tries <= QUOTA_UNKNOWN_MAX_TRIES) {
+                burnQueue.set(String(cand.digest), {
+                  uri: cand.uri,
+                  exitIp: v.exitIp,
+                  readyAt: Date.now() + QUOTA_UNKNOWN_RETRY_MS,
+                  tries,
+                });
+              }
             } else if (v.verdict === "clean") {
               burnQueue.delete(String(cand.digest));
             }
@@ -958,7 +981,7 @@ async function main() {
       for (const [digest, e] of burnQueue) {
         if (!(e.readyAt <= nowMs)) continue;
         burnQueue.delete(digest);
-        dueBatch.push({ uri: e.uri, name: nodeNameFor(e.uri, dueBatch.length), digest: BigInt(digest) });
+        dueBatch.push({ uri: e.uri, name: nodeNameFor(e.uri, dueBatch.length), digest: BigInt(digest), tries: e.tries || 0 });
         if (dueBatch.length >= args.batchSize) break;
       }
       if (dueBatch.length > 0) {
