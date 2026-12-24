@@ -28,7 +28,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { digestOf, createHashLog } from "./hash-log.mjs";
 import { isSupportedConfigLine } from "./harvest-ingest.mjs";
@@ -56,6 +56,19 @@ function log(...a) {
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// Cheap DNS liveness probe (dig exit/output). Returns true on status NOERROR.
+function dnsProbe(server, host, timeoutSec = 2) {
+  try {
+    const r = spawnSync("dig", ["+time=" + timeoutSec, "+tries=1", "@" + server, host, "A"], {
+      timeout: (timeoutSec + 1) * 1000,
+      encoding: "utf8",
+    });
+    return /status: NOERROR/.test(r.stdout || "");
+  } catch {
+    return false;
+  }
+}
+
 function parseArgs(argv) {
   const home = process.env.HOME || os.homedir();
   const args = {
@@ -75,6 +88,8 @@ function parseArgs(argv) {
     fetchRecoveryTimeout: 8000,
     fetchRecoveryBackoffMs: 15000,
     fetchRecoveryMaxMs: 120000,
+    fetchFailBackoffMs: 60000,
+    dnsCheckInterval: 60000,
     fetchIface: "",
     slots: 64,
     portBase: 57000,
@@ -108,6 +123,8 @@ function parseArgs(argv) {
     else if (a === "--fetch-recovery-timeout") args.fetchRecoveryTimeout = Number(argv[++i]);
     else if (a === "--fetch-recovery-backoff-ms") args.fetchRecoveryBackoffMs = Number(argv[++i]);
     else if (a === "--fetch-recovery-max-ms") args.fetchRecoveryMaxMs = Number(argv[++i]);
+    else if (a === "--fetch-fail-backoff-ms") args.fetchFailBackoffMs = Number(argv[++i]);
+    else if (a === "--dns-check-interval") args.dnsCheckInterval = Number(argv[++i]);
     else if (a === "--fetch-iface") args.fetchIface = argv[++i];
     else if (a === "--slots") args.slots = Number(argv[++i]);
     else if (a === "--port-base") args.portBase = Number(argv[++i]);
@@ -371,6 +388,36 @@ async function main() {
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
 
+  // DNS watchdog: public resolvers get blocked/throttled intermittently and
+  // systemd-resolved has died of EMFILE before. Every dnsCheckInterval check
+  // the local stub and a public resolver; if BOTH fail, restart
+  // systemd-resolved (this process is root via sudo) and log the outcome.
+  let dnsWatchBusy = false;
+  let dnsWasDown = false;
+  const dnsTimer = setInterval(async () => {
+    if (dnsWatchBusy || shuttingDown) return;
+    dnsWatchBusy = true;
+    try {
+      const localOk = dnsProbe("127.0.0.53", "example.com");
+      const publicOk = localOk || dnsProbe("1.1.1.1", "example.com");
+      if (!localOk && !publicOk) {
+        if (!dnsWasDown) log("dns-watchdog: DNS dead (127.0.0.53 + 1.1.1.1) — restarting systemd-resolved");
+        dnsWasDown = true;
+        try {
+          spawnSync("systemctl", ["restart", "systemd-resolved"], { timeout: 15000 });
+        } catch { /* ignore */ }
+        const after = dnsProbe("127.0.0.53", "example.com");
+        log(`dns-watchdog: after systemd-resolved restart localOk=${after}`);
+      } else if (dnsWasDown) {
+        dnsWasDown = false;
+        log("dns-watchdog: DNS healthy again");
+      }
+    } finally {
+      dnsWatchBusy = false;
+    }
+  }, args.dnsCheckInterval);
+  if (dnsTimer.unref) dnsTimer.unref();
+
   // --- producer loop ---------------------------------------------------------
   for (; ;) {
     // 1. DISCOVER: top up links.txt from GitHub (on the slower interval).
@@ -407,36 +454,67 @@ async function main() {
       loop.linkCursor = nextCursor;
       fs.writeFileSync(slicePath, slice.join("\n") + "\n");
       log(`fetch: ${slice.length} links from cursor ${cursor} -> ${nextCursor} of ${usableLinks.length} (non-ovpn)`);
-      const code = await runNode(
-        path.join(HERE, "fetch-subscriptions.mjs"),
-        [
-          "--links", slicePath,
-          "--out", snapshotPath,
-          "--limit", String(slice.length),
-          "--concurrency", String(args.fetchConcurrency),
-          "--timeout", String(args.fetchTimeout),
-          "--retries", String(args.fetchRetries),
-          "--recovery-concurrency", String(args.fetchRecoveryConcurrency),
-          "--recovery-timeout", String(args.fetchRecoveryTimeout),
-          "--recovery-backoff-ms", String(args.fetchRecoveryBackoffMs),
-          "--recovery-max-ms", String(args.fetchRecoveryMaxMs),
-          ...(args.fetchIface ? ["--iface", args.fetchIface] : []),
-        ],
-        { stdio: ["ignore", "pipe", "pipe"] }
-      ).catch(() => 1);
-      log(`fetch: exit=${code}`);
-      fetched = readLines(snapshotPath).length;
+      const doFetch = async (iface, concurrency, timeout, tag) => {
+        const code = await runNode(
+          path.join(HERE, "fetch-subscriptions.mjs"),
+          [
+            "--links", slicePath,
+            "--out", snapshotPath,
+            "--limit", String(slice.length),
+            "--concurrency", String(concurrency),
+            "--timeout", String(timeout),
+            "--retries", String(args.fetchRetries),
+            "--recovery-concurrency", String(args.fetchRecoveryConcurrency),
+            "--recovery-timeout", String(args.fetchRecoveryTimeout),
+            "--recovery-backoff-ms", String(args.fetchRecoveryBackoffMs),
+            "--recovery-max-ms", String(args.fetchRecoveryMaxMs),
+            ...(iface ? ["--iface", iface] : []),
+          ],
+          { stdio: ["ignore", "pipe", "pipe"] }
+        ).catch(() => 1);
+        const n = readLines(snapshotPath).length;
+        log(`fetch${tag}: exit=${code} fetched=${n}`);
+        return n;
+      };
+      fetched = await doFetch("", args.fetchConcurrency, args.fetchTimeout, "");
+      if (fetched === 0 && args.fetchIface) {
+        // Direct path returned nothing: retry the SAME slice through the
+        // Throne tunnel (low concurrency: TUN trips a stream limit at high c).
+        log(`fetch: direct path returned 0 — retrying slice via ${args.fetchIface} (c<=8)`);
+        fetched = await doFetch(args.fetchIface, Math.min(args.fetchConcurrency, 8), 8000, "(fallback)");
+      }
+      if (fetched === 0) {
+        log(`fetch: both paths returned 0 — slice skipped (cursor advanced), backing off ${args.fetchFailBackoffMs}ms`);
+        await sleep(args.fetchFailBackoffMs);
+      }
     } else {
       log("fetch: links.txt is empty; skipping fetch");
     }
 
     // 3. APPEND: add fresh configs to supply.txt (deduped by digest).
+    const supplyBefore = fs.existsSync(supplyPath) ? fs.statSync(supplyPath).size : 0;
     const snapshotLines = fetched > 0 ? readLines(snapshotPath) : [];
     const appended = appendFresh(supplyPath, snapshotLines, appendSet);
+    const supplyAfter = fs.existsSync(supplyPath) ? fs.statSync(supplyPath).size : supplyBefore;
     loop.appendedTotal = (loop.appendedTotal || 0) + appended;
     loop.cycles = (loop.cycles || 0) + 1;
     saveJsonAtomic(loopJsonPath, loop);
     log(`append: ${appended} fresh of ${snapshotLines.length} fetched -> ${supplyPath} (total ${loop.appendedTotal})`);
+    // Per-append log: lets yield (clean per 1k) be attributed to supply byte
+    // ranges / link slices (U3).
+    try {
+      fs.appendFileSync(
+        path.join(stateDir, "appends.jsonl"),
+        JSON.stringify({
+          ts: nowIso(),
+          linkCursor: loop.linkCursor,
+          fromByte: supplyBefore,
+          toByte: supplyAfter,
+          fetched: snapshotLines.length,
+          fresh: appended,
+        }) + "\n"
+      );
+    } catch { /* ignore */ }
 
     if (args.once) break;
     await sleep(args.cycleInterval);

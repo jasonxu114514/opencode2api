@@ -666,7 +666,8 @@ async function main() {
     log(
       `funnel: screened=${funnel.screened} dead=${funnel.dead} dupIp=${funnel.duplicateIp} ` +
       `claimErr=${funnel.claimError} quota=${funnel.quotaReached} distinctExitIps=${distinctExitIps.size} ` +
-      `clean=${funnel.clean} burned=${funnel.burned}`
+      `clean=${funnel.clean} burned=${funnel.burned}` +
+      (tail ? ` offset=${committedOffset}` : "")
     );
   }
 
@@ -961,6 +962,25 @@ async function main() {
       }
     }
 
+    // DNS-outage guard. If DNS breaks mid-run (systemd-resolved outage, public
+    // UDP-53 blocked), mihomo cannot resolve api64.ipify.org / candidate
+    // hostnames and every probe fails → a whole batch would be hash-added as
+    // "dead" permanently (hash-log has no unmark). After a batch with >=500
+    // fresh configs and 0 cleans, verify DNS BEFORE reading/hash-adding the next
+    // batch; while DNS is dead, pause the read loop.
+    let dnsSuspect = false;
+    let dnsPauseLogged = false;
+    const dnsAlive = async (server) => {
+      const { execFile } = await import("node:child_process");
+      const { promisify } = await import("node:util");
+      const run = promisify(execFile);
+      try {
+        const { stdout } = await run("dig", ["+time=2", "+tries=1", `@${server}`, "api64.ipify.org", "A"], { timeout: 3500, encoding: "utf8" });
+        return /status: NOERROR/.test(stdout || "");
+      } catch { return false; }
+    };
+    const dnsHealthy = async () => (await dnsAlive("127.0.0.53")) || (await dnsAlive("1.1.1.1"));
+
     for (; ;) {
       if (stopping) break; // signal handler exits; safety
       if (pinnedSlots.size > 0 && Date.now() - lastPinHealth >= 30_000) {
@@ -970,6 +990,19 @@ async function main() {
         // it would re-enter the check on every loop iteration and starve
         // screening.
         lastPinHealth = Date.now();
+      }
+      if (dnsSuspect) {
+        while (!stopping && !(await dnsHealthy())) {
+          if (!dnsPauseLogged) {
+            log("dns-guard: DNS unhealthy after a 0-clean batch — pausing screening (no batches read / hash-added)");
+            dnsPauseLogged = true;
+          }
+          await sleep(15_000);
+        }
+        if (stopping) break;
+        if (dnsPauseLogged) log("dns-guard: DNS healthy again — resuming screening");
+        dnsPauseLogged = false;
+        dnsSuspect = false;
       }
       const lines = tail.readNew({ limit: args.batchSize });
       const fresh = [];
@@ -996,8 +1029,11 @@ async function main() {
       }
       if (fresh.length > 0) {
         log(`stream batch: ${fresh.length} fresh of ${lines.length} read (offset ${tail.offset})`);
+        const cleanBefore = funnel.clean;
         const r = await screenFresh(fresh);
+        const cleanDelta = funnel.clean - cleanBefore;
         log(`stream batch result: confirmed=${r.confirmed} requeued=${r.requeued}`);
+        if (fresh.length >= 500 && cleanDelta === 0) dnsSuspect = true;
         // Batch complete: commit the read offset, then persist pool/state and
         // the hash log. Order matters: pool+state first (never lose a clean
         // verdict), hashes second (a crash in between costs a re-screen at

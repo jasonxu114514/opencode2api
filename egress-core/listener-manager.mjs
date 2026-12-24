@@ -398,6 +398,8 @@ export function createListenerManager(options = {}) {
       `    - 127.0.0.53`,
       `    - 1.1.1.1`,
       `    - 8.8.8.8`,
+      `    - 9.9.9.9`,
+      `    - 208.67.222.222`,
       `proxy-providers:`,
       `  ${providerName}:`,
       `    type: file`,
