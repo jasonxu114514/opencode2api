@@ -50,8 +50,8 @@ export function isTransientStatus(status) {
 async function fetchWithRetry(url, args, timeoutMs, retries) {
   let res;
   for (let attempt = 0; attempt <= retries; attempt++) {
-    res = args.iface
-      ? await fetchLinkViaCurl(url, timeoutMs, args.iface)
+    res = args.iface || args.proxy
+      ? await fetchLinkViaCurl(url, timeoutMs, args.iface, args.proxy)
       : await fetchLink(url, timeoutMs);
     if (res.uris.length > 0) return res;
     if (attempt === retries || !isTransientStatus(res.status)) return res;
@@ -60,15 +60,17 @@ async function fetchWithRetry(url, args, timeoutMs, retries) {
   return res;
 }
 
-// Fetch a link via curl (used when --iface is given: bind the source address to
-// the Throne tunnel's IP so ISP-blocked hosts like raw.githubusercontent.com are
-// reachable). curl also gives a hard wall-clock timeout.
-async function fetchLinkViaCurl(url, timeoutMs, iface) {
+// Fetch a link via curl (used when --iface or --proxy is given: bind the source
+// address to the Throne tunnel's IP, or dial via a local proxy such as Throne's
+// mixed port 127.0.0.1:2080 — with `-x` curl hands the hostname to the proxy so
+// it does not depend on the host's (flaky) DNS or routing). curl also gives a
+// hard wall-clock timeout.
+async function fetchLinkViaCurl(url, timeoutMs, iface, proxy = "") {
   const secs = Math.max(1, Math.ceil(timeoutMs / 1000));
   const argv = [
     "-s", "-m", String(secs), "-L",
     "-H", "user-agent: Mozilla/5.0 (subscription-fetcher)",
-    "--interface", iface,
+    ...(proxy ? ["-x", proxy] : ["--interface", iface]),
     "-w", "\n__HTTP__%{http_code}",
     url,
   ];
@@ -101,6 +103,7 @@ function parseArgs(argv) {
     concurrency: DEFAULT_CONCURRENCY,
     timeout: DEFAULT_TIMEOUT_MS,
     iface: DEFAULT_IFACE,
+    proxy: "",
     retries: DEFAULT_RETRIES,
     recoveryConcurrency: DEFAULT_RECOVERY_CONCURRENCY,
     recoveryTimeout: DEFAULT_RECOVERY_TIMEOUT_MS,
@@ -115,6 +118,7 @@ function parseArgs(argv) {
     else if (a === "--concurrency") args.concurrency = Number(argv[++i]);
     else if (a === "--timeout") args.timeout = Number(argv[++i]);
     else if (a === "--iface") args.iface = argv[++i];
+    else if (a === "--proxy") args.proxy = argv[++i];
     else if (a === "--retries") args.retries = Number(argv[++i]);
     else if (a === "--recovery-concurrency") args.recoveryConcurrency = Number(argv[++i]);
     else if (a === "--recovery-timeout") args.recoveryTimeout = Number(argv[++i]);

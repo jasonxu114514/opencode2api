@@ -91,6 +91,7 @@ function parseArgs(argv) {
     fetchFailBackoffMs: 60000,
     dnsCheckInterval: 60000,
     fetchIface: "",
+    fetchProxy: "",
     slots: 64,
     portBase: 57000,
     harvestController: "http://127.0.0.1:19931",
@@ -126,6 +127,7 @@ function parseArgs(argv) {
     else if (a === "--fetch-fail-backoff-ms") args.fetchFailBackoffMs = Number(argv[++i]);
     else if (a === "--dns-check-interval") args.dnsCheckInterval = Number(argv[++i]);
     else if (a === "--fetch-iface") args.fetchIface = argv[++i];
+    else if (a === "--fetch-proxy") args.fetchProxy = argv[++i];
     else if (a === "--slots") args.slots = Number(argv[++i]);
     else if (a === "--port-base") args.portBase = Number(argv[++i]);
     else if (a === "--harvest-controller") args.harvestController = argv[++i];
@@ -474,7 +476,7 @@ async function main() {
       loop.linkCursor = nextCursor;
       fs.writeFileSync(slicePath, slice.join("\n") + "\n");
       log(`fetch: ${slice.length} links from cursor ${cursor} -> ${nextCursor} of ${usableLinks.length} (non-ovpn)`);
-      const doFetch = async (iface, concurrency, timeout, tag) => {
+      const doFetch = async (iface, concurrency, timeout, tag, proxy = "") => {
         const code = await runNode(
           path.join(HERE, "fetch-subscriptions.mjs"),
           [
@@ -489,6 +491,7 @@ async function main() {
             "--recovery-backoff-ms", String(args.fetchRecoveryBackoffMs),
             "--recovery-max-ms", String(args.fetchRecoveryMaxMs),
             ...(iface ? ["--iface", iface] : []),
+            ...(proxy ? ["--proxy", proxy] : []),
           ],
           { stdio: ["ignore", "pipe", "pipe"] }
         ).catch(() => 1);
@@ -497,6 +500,14 @@ async function main() {
         return n;
       };
       fetched = await doFetch("", args.fetchConcurrency, args.fetchTimeout, "");
+      if (fetched === 0 && args.fetchProxy) {
+        // Direct path returned nothing (broken host DNS/routing): retry the
+        // SAME slice through a local proxy (e.g. Throne mixed port 2080). With
+        // curl -x the proxy resolves the target hostname, so it does not depend
+        // on the host resolver at all. Low concurrency (TUN/proxy stream limit).
+        log(`fetch: direct path returned 0 — retrying slice via proxy ${args.fetchProxy} (c<=10)`);
+        fetched = await doFetch("", Math.min(args.fetchConcurrency, 10), 8000, "(proxy)", args.fetchProxy);
+      }
       if (fetched === 0 && args.fetchIface) {
         // Direct path returned nothing: retry the SAME slice through the
         // Throne tunnel (low concurrency: TUN trips a stream limit at high c).
