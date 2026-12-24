@@ -308,7 +308,7 @@ export function createListenerManager(options = {}) {
     // If every slot is busy (e.g. clean nodes pinned for serving), wait
     // briefly for a release instead of failing the candidate outright.
     let slot = null;
-    const waitDeadline = Date.now() + 4000;
+    const waitDeadline = Date.now() + 15000;
     for (; ;) {
       for (let i = 0; i < slots; i++) {
         const s = slotState.get(i);
