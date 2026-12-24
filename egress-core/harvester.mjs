@@ -524,32 +524,36 @@ async function main() {
     try {
       await loadProviderBatched(lm, "egress", saved.map((p) => p.uri));
     } catch { /* still try claiming; claim will fail if unloaded */ }
-    let alive = 0;
-    for (const p of saved) {
-      let slot = null;
-      try {
-        slot = await lm.claim({ nodeName: p.name, nodeNames: [p.name], urisByName: { [p.name]: p.uri } });
-        let ok = false;
+    const outcomes = await Promise.all(
+      saved.map(async (p) => {
+        let slot = null;
         try {
-          const { stdout } = await run(
-            "curl",
-            ["-s", "-m", "5", "-x", `socks5h://127.0.0.1:${slot.port}`, "https://api64.ipify.org"],
-            { timeout: 7000, encoding: "utf8" },
-          );
-          const out = String(stdout).trim();
-          ok = /^\d{1,3}(\.\d{1,3}){3}$/.test(out) || (out.includes(":") && /^[0-9a-fA-F:]+$/.test(out));
-        } catch { ok = false; }
-        if (ok && pool.nodes[p.key]) {
-          alive++;
-          pinnedSlots.set(p.name, { slot: slot.index, key: p.key, ip: p.ip });
-          pinnedLines.set(p.name, p.uri);
-          pool.nodes[p.key].proxy = `socks5h://127.0.0.1:${slot.port}`;
-          pool.nodes[p.key].verifiedAt = nowIso();
-        } else {
-          try { await lm.release(slot); } catch { /* ignore */ }
-          removePoolEntryEverywhere(p.key);
-        }
-      } catch {
+          slot = await lm.claim({ nodeName: p.name, nodeNames: [p.name], urisByName: { [p.name]: p.uri } });
+          let ok = false;
+          try {
+            const { stdout } = await run(
+              "curl",
+              ["-s", "-m", "5", "-x", `socks5h://127.0.0.1:${slot.port}`, "https://api64.ipify.org"],
+              { timeout: 7000, encoding: "utf8" },
+            );
+            const out = String(stdout).trim();
+            ok = /^\d{1,3}(\.\d{1,3}){3}$/.test(out) || (out.includes(":") && /^[0-9a-fA-F:]+$/.test(out));
+          } catch { ok = false; }
+          if (ok && pool.nodes[p.key]) return { p, slot, ok: true };
+        } catch { /* bind failed */ }
+        if (slot) { try { await lm.release(slot); } catch { /* ignore */ } }
+        return { p, slot: null, ok: false };
+      })
+    );
+    let alive = 0;
+    for (const { p, slot, ok } of outcomes) {
+      if (ok) {
+        alive++;
+        pinnedSlots.set(p.name, { slot: slot.index, key: p.key, ip: p.ip });
+        pinnedLines.set(p.name, p.uri);
+        pool.nodes[p.key].proxy = `socks5h://127.0.0.1:${slot.port}`;
+        pool.nodes[p.key].verifiedAt = nowIso();
+      } else {
         removePoolEntryEverywhere(p.key);
       }
     }
@@ -931,12 +935,17 @@ async function main() {
           ok: await pinSlotAlive(args.portBase + info.slot, 5),
         }))
       );
+      // Second chance with a longer timeout, in PARALLEL (a sequential retry
+      // loop over failing pins took 13.5 s per pin and stalled the loop).
+      await Promise.all(
+        results
+          .filter((r) => !r.ok)
+          .map(async (r) => {
+            await new Promise((res) => setTimeout(res, 1500));
+            r.ok = await pinSlotAlive(args.portBase + r.info.slot, 12);
+          })
+      );
       for (const r of results) {
-        if (!r.ok) {
-          // Second chance with a longer timeout before evicting.
-          await new Promise((res) => setTimeout(res, 1500));
-          r.ok = await pinSlotAlive(args.portBase + r.info.slot, 12);
-        }
         if (r.ok) continue;
         pinnedSlots.delete(r.name);
         pinnedLines.delete(r.name);
@@ -951,8 +960,12 @@ async function main() {
     for (; ;) {
       if (stopping) break; // signal handler exits; safety
       if (pinnedSlots.size > 0 && Date.now() - lastPinHealth >= 30_000) {
-        lastPinHealth = Date.now();
         await checkPinnedHealth();
+        // Stamp AFTER the check completes: the check itself can take longer
+        // than the interval when pins are slow to fail, and stamping before
+        // it would re-enter the check on every loop iteration and starve
+        // screening.
+        lastPinHealth = Date.now();
       }
       const lines = tail.readNew({ limit: args.batchSize });
       const fresh = [];
