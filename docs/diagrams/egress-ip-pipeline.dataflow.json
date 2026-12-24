@@ -1,0 +1,175 @@
+{
+  "schema_version": 1,
+  "diagram_type": "dataflow",
+  "meta": {
+    "title": "Egress IP Harvesting Pipeline",
+    "output": "docs/diagrams/egress-ip-pipeline.html",
+    "quality_profile": "showcase",
+    "locale": "en",
+    "viewBox": [
+      1080,
+      420
+    ]
+  },
+  "stages": [
+    {
+      "label": "Discover"
+    },
+    {
+      "label": "Fetch & append"
+    },
+    {
+      "label": "Load & claim"
+    },
+    {
+      "label": "Judge"
+    },
+    {
+      "label": "Pool & retries"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "sources",
+      "type": "backend",
+      "label": "Discovery & Feeds",
+      "sublabel": "GitHub \u00b7 Telegram \u00b7 proxy lists",
+      "stage": 0,
+      "row": 0,
+      "tag": "links.txt ~49.8k",
+      "width": 150
+    },
+    {
+      "id": "fetch",
+      "type": "backend",
+      "label": "Fetch & Append",
+      "sublabel": "snapshot \u2192 supply.txt (dedupe)",
+      "stage": 1,
+      "row": 0,
+      "tag": "4000-link slice",
+      "width": 150
+    },
+    {
+      "id": "harvester",
+      "type": "backend",
+      "label": "Harvester + mihomo",
+      "sublabel": "tail \u2192 filter \u2192 provider \u2192 slot",
+      "stage": 2,
+      "row": 0,
+      "tag": "2048 listeners",
+      "width": 150
+    },
+    {
+      "id": "judge",
+      "type": "security",
+      "label": "Harvest Judge",
+      "sublabel": "exit IP \u2192 dedupe \u2192 quota call",
+      "stage": 3,
+      "row": 0,
+      "tag": "broker :18790",
+      "width": 150
+    },
+    {
+      "id": "cleanpool",
+      "type": "database",
+      "label": "Clean Exit Pool",
+      "sublabel": "pinned socks5h://\u2026 TTL 6 h",
+      "stage": 4,
+      "row": 0,
+      "tag": "max 1024 pins",
+      "width": 150
+    },
+    {
+      "id": "queues",
+      "type": "messagebus",
+      "label": "Retry / Burn Queue",
+      "sublabel": "burnQueue \u00b7 retry \u00b7 recheck",
+      "stage": 4,
+      "row": 1,
+      "tag": "state persisted",
+      "width": 150
+    }
+  ],
+  "flows": [
+    {
+      "from": "sources",
+      "to": "fetch",
+      "label": "links \u2192 snapshot",
+      "classification": "fetch-subscriptions.mjs",
+      "variant": "emphasis",
+      "labelDy": -53
+    },
+    {
+      "from": "fetch",
+      "to": "harvester",
+      "label": "supply.txt \u2192 tail offset",
+      "classification": "append-only",
+      "variant": "emphasis",
+      "labelDy": -53
+    },
+    {
+      "from": "harvester",
+      "to": "judge",
+      "label": "claim slot \u00b7 socks5h://\u2026",
+      "classification": "exit-IP probe 4 s",
+      "variant": "emphasis",
+      "labelDy": -53
+    },
+    {
+      "from": "judge",
+      "to": "cleanpool",
+      "label": "200 OK \u2192 pin slot",
+      "classification": "clean \u00b7 6 h TTL",
+      "variant": "emphasis",
+      "labelDy": -53
+    },
+    {
+      "from": "judge",
+      "to": "queues",
+      "label": "429 / dead / unknown",
+      "classification": "re-test later",
+      "variant": "security",
+      "fromSide": "bottom",
+      "toSide": "top",
+      "via": [
+        [
+          745,
+          214
+        ],
+        [
+          960,
+          214
+        ]
+      ]
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "Discovery & supply",
+      "items": [
+        "Discovery scraper: GitHub repos + search every 15 min \u2192 links.txt (~49.9k)",
+        "Telegram (83 channels) + 26 proxy-list feeds: deduped appends, 0 fresh today",
+        "Fetch 4000-link slices + hot lane \u2192 appendFresh \u2192 supply.txt (3.92M)"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "Screening & cleanliness proof",
+      "items": [
+        "Harvester: tail supply \u2192 allowlist + poison filter \u2192 4000-wave load into 2048 slots",
+        "Judge: exit-IP probe (4 s) \u2192 6 h exit-IP dedupe \u2192 one quota call via broker :18790",
+        "200 non-empty = clean pin (6 h TTL) \u00b7 429 = burned (Retry-After) \u00b7 else unknown"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "Live funnel since 21:37Z restart (23:25Z snapshot)",
+      "items": [
+        "screened 100,444 \u2192 dead 95,786 (95.4%) \u00b7 dup-IP 3,766 \u00b7 quota 871 \u00b7 clean 18 \u00b7 burned 819",
+        "pins 41 clean (cap 1024) \u00b7 burnQueue 478 waiting for re-test",
+        "flags: workers = maxWorkers \u2212 pins \u00b7 restore re-stamps verifiedAt \u00b7 pins ipify-only"
+      ]
+    }
+  ]
+}
