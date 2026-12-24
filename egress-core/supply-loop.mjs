@@ -448,6 +448,9 @@ async function main() {
     const now = Date.now();
     if (!args.skipDiscovery && now - (loop.lastDiscovery || 0) >= args.discoveryInterval) {
       log("discovery: running scrape.mjs --if-needed --emit-links ...");
+      const usableLinkCount = () =>
+        readLines(linksPath).filter((l) => !/\.ovpn(\?|$)/i.test(l)).length;
+      const linksBeforeDiscovery = usableLinkCount();
       const seedsCandidates = [
         args.discoverySeeds,
         path.join(args.stateDir, "discovery-seeds.txt"),
@@ -490,7 +493,16 @@ async function main() {
         log(`discovery: direct path produced 0 providers — retrying via ${args.fetchIface}`);
         d = await doScrape(args.fetchIface, "(fallback)");
       }
+      const linksAfterDiscovery = usableLinkCount();
+      if (linksAfterDiscovery > linksBeforeDiscovery) {
+        // New links land at the END of links.txt; jump the fetch cursor to the
+        // first new link so fresh sources are fetched immediately instead of
+        // after another full pass over the (dedupe-exhausted) older list.
+        loop.linkCursor = linksBeforeDiscovery;
+        log(`discovery: +${linksAfterDiscovery - linksBeforeDiscovery} new links — fetch cursor -> ${linksBeforeDiscovery}`);
+      }
       loop.lastDiscovery = Date.now();
+      saveJsonAtomic(loopJsonPath, loop);
     }
 
     // 2. FETCH: take the next slice of links and fetch their configs.
