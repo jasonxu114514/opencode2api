@@ -81,6 +81,8 @@ function parseArgs(argv) {
     discoveryMaxRepos: 50,
     discoveryMaxSubs: 300,
     discoveryConcurrency: 8,
+    discoverySeeds: "",
+    discoverySearchPages: 2,
     linkSlice: 2000,
     fetchConcurrency: 10,
     fetchTimeout: 6000,
@@ -124,6 +126,8 @@ function parseArgs(argv) {
     else if (a === "--discovery-max-repos") args.discoveryMaxRepos = Number(argv[++i]);
     else if (a === "--discovery-max-subs") args.discoveryMaxSubs = Number(argv[++i]);
     else if (a === "--discovery-concurrency") args.discoveryConcurrency = Number(argv[++i]);
+    else if (a === "--discovery-seeds") args.discoverySeeds = argv[++i];
+    else if (a === "--discovery-search-pages") args.discoverySearchPages = Number(argv[++i]);
     else if (a === "--link-slice") args.linkSlice = Number(argv[++i]);
     else if (a === "--fetch-concurrency") args.fetchConcurrency = Number(argv[++i]);
     else if (a === "--fetch-timeout") args.fetchTimeout = Number(argv[++i]);
@@ -444,6 +448,12 @@ async function main() {
     const now = Date.now();
     if (!args.skipDiscovery && now - (loop.lastDiscovery || 0) >= args.discoveryInterval) {
       log("discovery: running scrape.mjs --if-needed --emit-links ...");
+      const seedsCandidates = [
+        args.discoverySeeds,
+        path.join(args.stateDir, "discovery-seeds.txt"),
+        path.join(HERE, "discovery", "seeds.txt"),
+      ].filter(Boolean);
+      const seedsPath = seedsCandidates.find((p) => fs.existsSync(p)) || "";
       const doScrape = async (iface, tag, proxy = "") => {
         const code = await runNode(
           path.join(HERE, "discovery", "scrape.mjs"),
@@ -452,8 +462,10 @@ async function main() {
             "--min-interval-ms", String(args.discoveryInterval),
             "--max-repos", String(args.discoveryMaxRepos),
             "--max-subs", String(args.discoveryMaxSubs),
+            "--search-pages", String(args.discoverySearchPages),
             "--concurrency", String(args.discoveryConcurrency),
             "--emit-links", linksPath,
+            ...(seedsPath ? ["--seeds", seedsPath] : []),
             ...(iface ? ["--iface", iface] : []),
             ...(proxy ? ["--proxy", proxy] : []),
           ],

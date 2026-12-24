@@ -48,6 +48,7 @@ Options:
   --min-providers <n>  minimum valid providers before a fresh report is reused (default: 1)
   --max-repos <n>      maximum GitHub repos whose README is scanned (default: 20)
   --max-subs <n>       maximum subscription URLs fetched (default: 40)
+  --search-pages <n>   GitHub search pages per query, 100 repos each (default: 2)
   --concurrency <n>    parallel fetches (default: 8)
   --timeout-ms <n>     per-request timeout in milliseconds (default: 15000)
   --mixed-port <n>     mihomo mixed-port (default: 7890)
@@ -76,10 +77,27 @@ const BUILTIN_DIRECT_URLS = [...BUILTIN_SUBSCRIPTION_URLS];
 
 const SEARCH_QUERIES = [
   'free vpn config',
-  'free proxy',
+  'free proxy subscription',
+  'free node subscription',
   'v2ray subscription',
-  'clash subscription',
+  'v2ray configs',
   'free v2ray',
+  'vless',
+  'vmess',
+  'vless configs',
+  'vmess configs',
+  'xray configs',
+  'clash subscription',
+  'clash config',
+  'sing-box config',
+  'shadowsocks subscription',
+  'hysteria2 config',
+  'v2ray aggregator',
+  'free nodes daily',
+  'topic:v2ray',
+  'topic:vless',
+  'topic:vmess',
+  'topic:clash-subscription',
 ];
 
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
@@ -108,6 +126,7 @@ function parseArgs(argv) {
     minProviders: 1,
     maxRepos: 20,
     maxSubs: 40,
+    searchPages: 2,
     concurrency: 8,
     timeoutMs: 15000,
     mixedPort: 7890,
@@ -175,6 +194,9 @@ function parseArgs(argv) {
         break;
       case '--max-subs':
         opts.maxSubs = parsePositiveInt('--max-subs', takeValue(), { min: 0 });
+        break;
+      case '--search-pages':
+        opts.searchPages = parsePositiveInt('--search-pages', takeValue(), { min: 1, max: 10 });
         break;
       case '--concurrency':
         opts.concurrency = parsePositiveInt('--concurrency', takeValue(), { min: 1, max: 64 });
@@ -440,7 +462,7 @@ async function loadSeedFile(path) {
   return { repos, urls, error: '' };
 }
 
-async function searchRepos({ timeoutMs, limit, warn }) {
+async function searchRepos({ timeoutMs, limit, warn, pages = 2 }) {
   const queries = SEARCH_QUERIES.slice();
   const found = [];
   const seen = new Set();
@@ -453,28 +475,35 @@ async function searchRepos({ timeoutMs, limit, warn }) {
 
   for (const query of queries) {
     if (found.length >= limit) break;
-    const endpoint = `https://api.github.com/search/repositories?q=${encodeURIComponent(query)}&sort=stars&order=desc&per_page=10`;
-    try {
-      const { text } = await fetchText(endpoint, { timeoutMs, headers });
-      let payload;
+    for (let page = 1; page <= pages; page += 1) {
+      if (found.length >= limit) break;
+      const endpoint = `https://api.github.com/search/repositories?q=${encodeURIComponent(query)}&sort=updated&order=desc&per_page=100&page=${page}`;
       try {
-        payload = JSON.parse(text);
-      } catch {
-        warn('search', endpoint, 'invalid GitHub search JSON');
-        continue;
-      }
-      const items = Array.isArray(payload?.items) ? payload.items : [];
-      for (const item of items) {
-        const fullName = item && typeof item.full_name === 'string' ? item.full_name : '';
-        if (addRepo(found, seen, fullName) && found.length >= limit) break;
-      }
-    } catch (error) {
-      const message = scrubMessage(error);
-      if (/HTTP (401|403|429)/.test(message)) {
-        warn('search', endpoint, `${message}; continuing with built-in seeds`);
+        const { text } = await fetchText(endpoint, { timeoutMs, headers });
+        let payload;
+        try {
+          payload = JSON.parse(text);
+        } catch {
+          warn('search', endpoint, 'invalid GitHub search JSON');
+          break;
+        }
+        const items = Array.isArray(payload?.items) ? payload.items : [];
+        if (items.length === 0) break;
+        for (const item of items) {
+          const fullName = item && typeof item.full_name === 'string' ? item.full_name : '';
+          if (addRepo(found, seen, fullName) && found.length >= limit) break;
+        }
+        if (items.length < 100) break;
+      } catch (error) {
+        const message = scrubMessage(error);
+        if (/HTTP (401|403|429)/.test(message)) {
+          // Rate limited: keep whatever we already found instead of dropping it.
+          warn('search', endpoint, `${message}; stopping search`);
+          return found;
+        }
+        warn('search', endpoint, message);
         break;
       }
-      warn('search', endpoint, message);
     }
   }
   return found;
@@ -589,6 +618,7 @@ async function main() {
     const found = await searchRepos({
       timeoutMs: opts.timeoutMs,
       limit: opts.maxRepos,
+      pages: opts.searchPages,
       warn,
     });
     for (const repo of found) addRepo(repoList, repoSeen, repo);

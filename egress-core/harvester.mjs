@@ -1004,56 +1004,11 @@ async function main() {
         dnsPauseLogged = false;
         dnsSuspect = false;
       }
-      const lines = tail.readNew({ limit: args.batchSize });
-      const fresh = [];
-      let skippedUnsupported = 0;
-      for (const raw of lines) {
-        const line = normalizeConfigLine(raw);
-        if (!line) continue;
-        const d = digestOf(line);
-        if (d === null) continue;
-        if (hashLog.has(d)) continue;
-        // Stream mode bypasses ingestSource, so apply the same allowlist +
-        // poison filter here: unsupported schemes (ss/socks4/https/wireguard…)
-        // and known mihomo-poison lines can never load, so mark them screened
-        // (never re-read) and keep them out of the provider.
-        if (!isSupportedConfigLine(line)) {
-          hashLog.add(d);
-          skippedUnsupported++;
-          continue;
-        }
-        fresh.push({ uri: line, name: nodeNameFor(line, fresh.length), digest: d });
-      }
-      if (skippedUnsupported > 0) {
-        log(`stream: skipped ${skippedUnsupported} unsupported/poison line(s) (marked screened)`);
-      }
-      if (fresh.length > 0) {
-        log(`stream batch: ${fresh.length} fresh of ${lines.length} read (offset ${tail.offset})`);
-        const cleanBefore = funnel.clean;
-        const r = await screenFresh(fresh);
-        const cleanDelta = funnel.clean - cleanBefore;
-        log(`stream batch result: confirmed=${r.confirmed} requeued=${r.requeued}`);
-        if (fresh.length >= 500 && cleanDelta === 0) dnsSuspect = true;
-        // Batch complete: commit the read offset, then persist pool/state and
-        // the hash log. Order matters: pool+state first (never lose a clean
-        // verdict), hashes second (a crash in between costs a re-screen at
-        // worst, never a lost clean exit).
-        committedOffset = tail.offset;
-        releaseExpiredPins();
-        persist();
-        hashLog.persist();
-        logFunnel();
-        continue;
-      }
-      if (lines.length > 0) {
-        // Duplicate-only batch: all already screened; commit + persist.
-        committedOffset = tail.offset;
-        releaseExpiredPins();
-        persist();
-        continue;
-      }
-
-      // Supply empty for now: try the retry queue before idling.
+      // Retry queue + due burn-queue entries run AHEAD of fresh batches so
+      // transient claim/load failures and quota-unknown/burned exits are
+      // re-tested while fresh supply keeps flowing (previously both blocks sat
+      // after the `continue`s below and only ran at supply EOF — a 1,930-entry
+      // burnQueue starved for as long as the supply tail was non-empty).
       let retryLines = [];
       try {
         if (fs.existsSync(retryPath)) {
@@ -1104,6 +1059,55 @@ async function main() {
         persist();
         hashLog.persist();
         logFunnel();
+        continue;
+      }
+
+      const lines = tail.readNew({ limit: args.batchSize });
+      const fresh = [];
+      let skippedUnsupported = 0;
+      for (const raw of lines) {
+        const line = normalizeConfigLine(raw);
+        if (!line) continue;
+        const d = digestOf(line);
+        if (d === null) continue;
+        if (hashLog.has(d)) continue;
+        // Stream mode bypasses ingestSource, so apply the same allowlist +
+        // poison filter here: unsupported schemes (ss/socks4/https/wireguard…)
+        // and known mihomo-poison lines can never load, so mark them screened
+        // (never re-read) and keep them out of the provider.
+        if (!isSupportedConfigLine(line)) {
+          hashLog.add(d);
+          skippedUnsupported++;
+          continue;
+        }
+        fresh.push({ uri: line, name: nodeNameFor(line, fresh.length), digest: d });
+      }
+      if (skippedUnsupported > 0) {
+        log(`stream: skipped ${skippedUnsupported} unsupported/poison line(s) (marked screened)`);
+      }
+      if (fresh.length > 0) {
+        log(`stream batch: ${fresh.length} fresh of ${lines.length} read (offset ${tail.offset})`);
+        const cleanBefore = funnel.clean;
+        const r = await screenFresh(fresh);
+        const cleanDelta = funnel.clean - cleanBefore;
+        log(`stream batch result: confirmed=${r.confirmed} requeued=${r.requeued}`);
+        if (fresh.length >= 500 && cleanDelta === 0) dnsSuspect = true;
+        // Batch complete: commit the read offset, then persist pool/state and
+        // the hash log. Order matters: pool+state first (never lose a clean
+        // verdict), hashes second (a crash in between costs a re-screen at
+        // worst, never a lost clean exit).
+        committedOffset = tail.offset;
+        releaseExpiredPins();
+        persist();
+        hashLog.persist();
+        logFunnel();
+        continue;
+      }
+      if (lines.length > 0) {
+        // Duplicate-only batch: all already screened; commit + persist.
+        committedOffset = tail.offset;
+        releaseExpiredPins();
+        persist();
         continue;
       }
 
