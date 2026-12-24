@@ -539,6 +539,7 @@ async function main() {
     const usableLinks = links.filter((l) => !/\.ovpn(\?|$)/i.test(l));
     let fetched = 0;
     let pendingCursor = null;
+    let fetchOk = false;
     if (usableLinks.length > 0) {
       const cursor = ((loop.linkCursor % usableLinks.length) + usableLinks.length) % usableLinks.length;
       const slice = usableLinks.slice(cursor, cursor + args.linkSlice);
@@ -569,7 +570,9 @@ async function main() {
           ],
           { stdio: ["ignore", "pipe", "pipe"] }
         ).catch(() => 1);
-        const n = readLines(snapshotPath).length;
+        const ok = code === 0;
+        const n = ok ? readLines(snapshotPath).length : 0;
+        fetchOk = ok;
         log(`fetch${tag}: exit=${code} fetched=${n}`);
         return n;
       };
@@ -590,7 +593,14 @@ async function main() {
         log(`fetch: direct path returned 0 — retrying slice via ${args.fetchIface} (c<=8)`);
         fetched = await doFetch(args.fetchIface, Math.min(args.fetchConcurrency, 8), 8000, "(fallback)");
       }
-      if (fetched === 0) {
+      if (!fetchOk) {
+        // Fetch process failed or was killed (e.g. SIGTERM shutdown): do not
+        // commit the cursor, so this slice is retried next cycle instead of
+        // being skipped permanently.
+        pendingCursor = null;
+        log(`fetch: attempt failed (non-zero exit) — slice will be retried, backing off ${args.fetchFailBackoffMs}ms`);
+        await sleep(args.fetchFailBackoffMs);
+      } else if (fetched === 0) {
         log(`fetch: both paths returned 0 — slice skipped (cursor advanced), backing off ${args.fetchFailBackoffMs}ms`);
         await sleep(args.fetchFailBackoffMs);
       }
