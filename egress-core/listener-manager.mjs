@@ -275,10 +275,16 @@ export function createListenerManager(options = {}) {
   // it under the expected name. Returns the (possibly rewritten) URI.
   function uriWithFragment(uri, nodeName) {
     if (typeof uri !== "string" || !nodeName) return uri;
-    // mihomo rejects a vmess:// URI that carries a #fragment; vmess proxies are
-    // named by their JSON `ps` field. Rewrite `ps` to the unique node name so
+    // Base64-JSON vmess:// URIs are named by their JSON `ps` field (mihomo
+    // rejects a #fragment on those). Rewrite `ps` to the unique node name so
     // the loaded proxy name matches what the harvester binds (this also avoids
     // name collisions between configs sharing a display name).
+    // URL-style vmess://uuid@host:port?... URIs are NOT base64 JSON: mihomo
+    // names them from the `#fragment` (verified), so stripping the fragment
+    // left them with garbage names ('', -01…) and every claim failed with
+    // "node cand-… not present in provider egress after refresh" (batch of
+    // 2026-12-24 12:16 — URL-style vmess is ~99% of that supply region).
+    // Append #nodeName for that form instead.
     if (uri.startsWith("vmess://")) {
       const h = uri.indexOf("#");
       const body = (h === -1 ? uri.slice(8) : uri.slice(8, h)).trim();
@@ -289,7 +295,7 @@ export function createListenerManager(options = {}) {
         json.ps = nodeName;
         return `vmess://${Buffer.from(JSON.stringify(json), "utf8").toString("base64")}`;
       } catch {
-        return h === -1 ? uri : uri.slice(0, h).trim();
+        return `vmess://${body}#${nodeName}`;
       }
     }
     const hashIdx = uri.indexOf("#");
