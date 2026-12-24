@@ -1,0 +1,259 @@
+# Clean-IP Egress — Verified Findings, Open Hypotheses, and the Road to 120 Clean IPs/hour
+
+_Last updated: 2026-12-24 ~03:00 UTC. Sources: `egress-supply-loop` logs/state, code on
+`feat/egress-observability`._
+
+## How this document is maintained (READ FIRST)
+
+- **Section 1 — VERIFIED.** Every item here was reproduced with a measurement or a
+  code-level test, with the evidence recorded. Safe to build on and to use in
+  operational decisions.
+- **Section 2 — UNVERIFIED.** Hypotheses, one-off observations and untested fixes.
+  Each item lists a concrete **test** and a **pass criterion**. **Nothing in
+  Section 2 may be used in any important path, budget, or decision until its test
+  passes; when it passes, move the item to Section 1 together with the evidence.**
+  If a test fails, rewrite or delete the item — do not "kind of" rely on it.
+
+---
+
+## 1. VERIFIED findings
+
+### V1 — "Dead" verdicts are genuinely unusable proxies, not a 4 s timeout artifact
+- Funnel `dead` = exit-IP probe (`curl -s -m 4 -x socks5h://127.0.0.1:<slot> https://api64.ipify.org`) returned no IP.
+- **Test:** 250 random already-screened dead configs, loaded into a separate mihomo
+  (own DNS), 8 parallel SOCKS lanes, **10 s** timeout → **0/250 returned an IP**.
+- Failure breakdown: 125 connect-fail (curl E7), 93 TLS error (E35), 32 timeout (E28).
+  95 % upper bound on a missed slow-live share ≈ 1.2 %.
+- Only 26 `non-IP response` empty bodies in the whole log vs >320 k curl failures.
+
+### V2 — Throne TUN fetch fails at burst concurrency; direct fetch does not have that limit
+- Same 150 links through `curl --interface 172.19.0.1`:
+  | concurrency / timeout | alive links | configs |
+  |---|---|---|
+  | 64 / 4 s | **0 / 150** | 0 |
+  | 8 / 8 s | 93 / 150 | 1762 |
+  | 24 / 8 s | 91 / 150 | 1718 |
+  | 32 / 8 s | 93 / 150 | 1762 |
+- Strings `tuic: too many open streams` exist in both `/usr/bin/mihomo` and
+  `/opt/Throne/ThroneCore`.
+- With `--fetch-iface` removed (direct internet), 5000-link slices gave:
+  | links | alive | dead | configs | fresh appended |
+  |---|---|---|---|---|
+  | 2500 | 2483 | 17 | 19,241 | 302 (slice already known) |
+  | 2500 | 2073 | 427 | 3,025,134 | 221,594 |
+  | 5000 | 3192 | 1808 | 310,237 | 52,467 |
+  | 5000 | 3076 | 1924 | 217,585 | 98,532 |
+
+### V3 — Per-claim full provider-file parse was the throughput bottleneck
+- Before (`ensureNodesInProvider` read + parsed the ~3.5 MB provider file for every
+  candidate): 2.1–3.1 k verdicts/min, node CPU ~114 %, ~55 verdicts/s.
+- After fast-path (skip parse when loaded-node cache covers the node; refresh cache
+  once after each batch reload): 10,000-config batch in **42–43 s** (238/s ≈
+  **14.3 k verdicts/min**), 12,430 verdicts in a 60 s window, node CPU ≈35 %.
+  Gain: 3–4×.
+
+### V4 — `claim()` 4 s wait deadline equals the 4 s probe timeout → spurious claim errors
+- With 1536 slots / 41 pinned: claimErr 1964/19,181 (10.2 %), 2960/93,474.
+- After wait deadline 4000 → **15000 ms** and `workers = maxWorkers − pinnedSlots.size`:
+  claimErr 19/8,027 (0.24 %). (A later run still showed 624/59k — see U9.)
+
+### V5 — Single harvester process plateaus at ~230 verdicts/s; more slots do not help
+- 1024 slots: 238/s (10k in 42 s). 1536 slots: 207/s (9331 in 45 s), 231/s (9933 in
+  43 s), 224/s (8080 in 36 s). Reverted to 1024 slots.
+
+### V6 — Clean exits die within minutes; pins need explicit persistence across restarts
+- Pin-health release times after clean: 43 s, 71 s, ~2 min, ~11–12 min. The 41 pins
+  restored at 01:15 were **all dead by 01:17:24**.
+- `state.pins` + parallel `restorePins()` verified: `restored 45/47` and
+  `restored 41/42 pinned clean exits after restart` in ~5 s.
+- Without persistence, a restart prunes slot-proxied pool entries (by design).
+
+### V7 — Serial pin-health retries + pre-stamped timer starved the screening loop (fixed)
+- Check retried each failing pin serially (1.5 s + 12 s ≈ 13.5 s/pin) and stamped
+  `lastPinHealth` *before* the check; once a check took >30 s the loop re-entered it
+  forever while pins were dying (no batch ran for 3+ min). Fixed: parallel retries,
+  stamp after the check completes.
+
+### V8 — Node v26.15.1: `process.exit()` hangs while a TLS fetch is pending; SIGKILL works
+- Repro: `node -e 'fetch("https://example.com").then(...); setTimeout(()=>process.exit(0),1500)'`
+  prints the exit trace and never terminates (8 s timeout). Same with
+  `process.reallyExit(0)` and with a pre-scheduled `SIGKILL` timer.
+  `process.kill(process.pid,"SIGKILL")` terminates immediately (rc 137, ~1 s).
+- Real effect: `fetch-subscriptions` printed `done:` at 01:36:22 and stayed alive
+  (0 % CPU, `epoll_wait`) until killed 13 min later; `scrape` sat idle after writing
+  its report for ~7 min. Both starve the supply loop.
+- Fix (verified): both CLIs SIGKILL themselves after `main`; `supply-loop` treats
+  `SIGKILL` + summary line (`done:` / `free-egress:`) as a clean exit. Mixed 60-link
+  test now exits in 9 s.
+
+### V9 — systemd-resolved EMFILE outage kills all probes
+- Journal at 23:52:56: 3,014 × `Failed to enumerate /run/systemd/resolve.hook/ contents: Too many open files`;
+  DNS queries timed out; fetch returned `0 alive / 1500 dead`; curl failed with
+  `Resolving timed out after ...`.
+- `systemctl restart systemd-resolved` restored DNS (getent/dig NOERROR).
+
+### V10 — Public UDP-53 DNS is intermittently blocked here; direct HTTP is intermittently slow
+- 01:20–01:33: `dig @1.1.1.1`, `@8.8.8.8`, `@9.9.9.9`, `@192.168.1.1` → timeouts.
+  02:11: `@1.1.1.1` and `@127.0.0.53` answer in 160–300 ms.
+- Direct `curl` to raw.githubusercontent.com: 200 at 5.9 s (01:24), 000 at 8 s (02:04).
+- During the DNS outage (01:09–01:39): funnel showed **quota = 0 over 90 k+ screened**
+  (all false-dead from DNS failure); the moment DNS worked again (01:39), a batch gave
+  37 distinct exit IPs and 11 clean in 3 s.
+- Current mihomo DNS: `enable: true`, `nameserver: [127.0.0.53, 1.1.1.1, 8.8.8.8]`.
+
+### V11 — Clean yield is content-dependent (measured windows)
+| window | verdicts | distinct exit IPs | clean | burned | clean / 1k |
+|---|---|---|---|---|---|
+| 22:09–23:35 (86 min) | 178,200 | 210 (168 new) | 10 | 174 (83 %) | 0.056 |
+| 00:33–01:00 (27 min) | 226,485 | 94 | 49 | 45 | 0.216 |
+| 01:35–02:13 (38 min) | 59,272 | 89 | 16 | 73 | 0.27 |
+
+Hourly clean verdicts (all day, log): 17h 17 · 18h 1 · 19h 0 · 20h 0 · 21h 1 ·
+22h 16 · 23h 4 · 00h **62** · 01h 22 · 02h 3 (to 02:13). **Total 126.**
+Batches can be 100 % dead (e.g. 58,556 dead before a burst of 37 exit IPs / 11 clean).
+
+### V12 — IPv6 exits are real and detectable only via dual-stack echo
+- `api.ipify.org` has A only; `api64.ipify.org` has A + AAAA. With api64:
+  **64 / 210** distinct exit IPs since 22:09 were IPv6 (was invisible before).
+- Clean IPv6 examples: `2a01:4f8:1c16:bd53::1`, `2a09:bac5:ed:3a5a::5d0:26`,
+  `2a12:bec4:1d41:d315::1`, `2a05:d016:…`, `2600:1f18:…`, `2001:41d0:…`.
+
+### V13 — Quota reset is NOT proven; burn-requeue yielded 0 cleans
+- Re-tested due burned entries (20:00 153, 20:10 154, 22:35 1, later batches): all dead.
+- `89.125.48.28` was clean twice (22:08:02 and 23:34:52) but **never had a 429
+  (burned) verdict** — this does not demonstrate a 429→200 reset.
+
+### V14 — Discovery (one working run)
+- 300 subscriptions / 50 repos attempted: **164 valid providers**, 49 repos, 45
+  readmes, 64 errors (subscription stage); `links.txt` 58,200 → 58,202 (**+2 new**).
+- The follow-up boosted run (150 repos / 1000 subs) ran during the DNS outage:
+  **0 providers** (`search: fetch failed`, readme timeouts).
+
+### V15 — Recovery-pass abort rule (fixed + synthetic verification)
+- Old rule aborted only when `aliveCount === 0 AND transientCount ≥ 50 % of completed`.
+  Non-transient failures (`http404/http403/http200-empty` — the normal answer of dead
+  subscription links) disabled the abort, so a 5,000-link recovery pass at c=12 could
+  grind ~2 h (observed: 9.5 min silent stall).
+- Fixed: abort when `aliveCount === 0` after `max(2*c, 24)` completions regardless of
+  failure kind, plus a wall-clock cap (`--recovery-max-ms`, default 120 s).
+  Synthetic mixed test (30 unreachable + 30 http-200-empty): aborted at 35/60 after
+  ~5.8 s, exit in 9 s.
+
+---
+
+## 2. UNVERIFIED — test before use
+
+Rules: each item lists **Test** and **Pass criterion**. Untested items must not be
+used for capacity planning or automated decisions.
+
+### U1 — Recovery pass no longer stalls on real dead subscription slices
+- **Why unproven:** V15 was verified on a synthetic mix; no real bad-window fetch
+  cycle has run since the fix.
+- **Test:** next real fetch cycle whose pass 1 aborts: confirm the log shows
+  `recovery pass aborted early after ≤ ~40/… links` and the cycle ends in < 90 s.
+- **Pass:** all real aborted cycles end < 90 s. **Fail:** any cycle > 150 s → inspect.
+
+### U2 — Quota resets after `retry-after` (~65–70 min)
+- **Test:** keep a burned (429) candidate whose proxy is still alive at `readyAt`
+  (or take a currently clean exit, exhaust it, re-probe at `first + retryAfter + 60 s`).
+- **Pass:** clean verdict at/after readyAt from a previously 429'd exit IP.
+
+### U3 — Clean-share differences are caused by content/provider, not luck
+- **Test:** tabulate `clean` and `distinct exit IPs` per supply slice (append batch)
+  over ≥200 k verdicts.
+- **Pass:** explain the 0.056 vs 0.27 /1k difference by slice/provider identity.
+
+### U4 — mihomo own DNS cache (enable:true) prevents systemd-resolved EMFILE at 14 k/min
+- **Test:** run at full throughput 30+ min with `nameserver: [127.0.0.53, …]`; watch
+  resolved fd count and journal EMFILE count.
+- **Pass:** 0 EMFILE lines and fd count stable.
+
+### U5 — Boosted discovery (150 repos / 1000 subs) adds meaningful new links
+- **Test:** run `scrape.mjs` when network healthy; compare added links vs baseline +2.
+- **Pass:** reproducible every 30 min, and added links yield configs that are fresh.
+
+### U6 — IPv6 vs IPv4 clean rate
+- **Test:** aggregate clean/burned by address family over ≥300 alive exit IPs.
+- **Pass:** family clean rates with confidence intervals (is IPv6 worth prioritising?).
+
+### U7 — Multi-process scale-out beyond ~230 verdicts/s
+- **Test:** second harvester process (separate ports ≥ 59000, own slots) on the same
+  supply; measure aggregate verdicts/s and CPU.
+- **Pass:** aggregate ≥ 1.5× without CPU saturation.
+
+### U8 — Cause of direct-network flakiness (ISP vs host load vs our own probe load)
+- **Test:** direct curl success rate at fixed cadence with harvester stopped vs running.
+- **Pass:** attribute flakiness (if it disappears when we stop → self-inflicted load).
+
+### U9 — Source of remaining `claimErr` (624 / 59 k after 01:35)
+- **Test:** log the error strings of `stage=claim` verdicts in a batch.
+- **Pass:** classify and reduce to < 0.1 %.
+
+### U10 — Quota-unknown retry (90 s, ≤ 2 tries) converts unknowns to clean/burned
+- **Test:** count quota-unknown verdicts and outcomes of their retries over 1 h.
+- **Pass:** or drop the feature if it yields nothing.
+
+### U11 — Slow-live share below 1.2 %
+- **Test:** repeat V1 with ≥ 1,500 samples at 10 s.
+- **Pass:** bound < 0.2 % (if a small tail exists, evaluate a 6 s bulk timeout).
+
+### U12 — Released exit IPs are re-discoverable (`seenExitIps.delete` on pin release)
+- **Test:** watch whether a released exit IP is ever re-probed and turns clean again.
+- **Pass:** at least one documented rediscovery (or remove the mechanism).
+
+### U13 — Raising fetch concurrency 48 → 64 helps (and does not trip throttles)
+- **Test:** read the `[http429=… err=…]` histogram from `done:` lines during bad cycles.
+- **Pass:** if errors are `err`/timeouts (not 429) and CPU allows, test 64 for a window.
+- **Fail:** if `http429` dominates → do NOT raise; back off or lower.
+
+### U14 — Exact failure mode inside Throne TUN is the TUIC stream limit
+- **Empirical fact (V2)** is proven (concurrency-dependent failures through the TUN).
+  The specific attribution to TUIC stream caps rests on the user-reported Throne log
+  (`too many open streams`) + the binary string. Treat as working theory only.
+
+---
+
+## 3. Reaching 120 clean IPs/hour — plan from verified facts only
+
+### 3.1 The arithmetic
+- Goal: 120 clean/h = 2/min.
+- Verified peak single-process throughput: 238 verdicts/s = **14.3 k/min = 858 k/h** (V3, V5).
+- Verified clean yields per 1 k screened: **0.056** (22:09 window), **0.216** (00:33–01:00),
+  **0.27** (01:35–02:13) (V11).
+- Required yield at peak throughput: `120 / 858 k = 0.14 per 1 k`.
+  → **Within the 0.216–0.27 measured windows; not within 0.056.**
+- Required throughput at 0.216 /1k: `120 / 0.000216 = 555 k verdicts/h = 9.3 k/min`
+  (65 % of peak).
+- Fresh config input: measured +506,363 fresh in 45 min (~**675 k/h**) during 00:33–01:18
+  (V2/V14 fetch logs) — above the 555 k/h requirement, below the 858 k/h peak.
+- Therefore 120/h is reachable **if** the pipeline runs continuously (≥ 9.3 k/min,
+  ideally ~14 k/min) on fresh supply with yield ≥ 0.14 /1k. Every ingredient has been
+  demonstrated; **continuity is what is missing.**
+
+### 3.2 What blocked continuous operation (all verified)
+| blocker | evidence | status |
+|---|---|---|
+| DNS outages (resolved EMFILE; public UDP-53 blocked; resolved slow via Throne) | V9, V10: quota=0 over 90 k+ verdicts; fetch 0 alive | mihomo DNS now cached, local stub first; still flaky externally |
+| Fetch child hang (Node `process.exit` bug; keep-alive sockets) | V8: 13 min + 7 min stalls | fixed with SIGKILL + summary-as-success |
+| Recovery pass grinding dead slices | V15: 9.5 min stall | fixed (abort rule + 120 s cap); real-world confirm pending (U1) |
+| Supply EOF → harvester idle | supply 412.2 MB consumed by 01:38; screened 0 for 30+ min | fetch failure in outage; loop restarted `cursor 0→5000` at 02:01 |
+| Harvested cleans die in minutes | V6: pins dead in 43 s – 12 min | pins persist across restart; clean *rate* unaffected |
+
+### 3.3 Step plan (each step has a pass gate; do not skip gates)
+1. **Deploy the stall fixes (done):** recovery abort rule + `--recovery-max-ms` (V15),
+   SIGKILL-exit + supply-loop success handling (V8), worker count = free slots and 15 s
+   claim wait (V4), parallel pin health (V7). **Gate:** a healthy-network 30-min run
+   with zero fetch cycles > 120 s; else inspect U1/U8.
+2. **Guarantee fresh-supply buffer:** keep ≥ 100 k fresh lines (~2–3 h of screening)
+   queued in `supply.txt` at all times; trigger fetch by backlog, not just by timer.
+   **Gate:** over 30 min, `appendedTotal` grows ≥ 300 k while harvester never idles
+   (screening rate stays ≥ 9 k/min). If not: enable/verify discovery (U5), raise
+   link-slice, or add link sources.
+3. **Guard against false-dead DNS windows:** add a watchdog — if a batch yields
+   `quota = 0` and > 90 % dead, verify DNS (`dig @127.0.0.53`, `@1.1.1.1`) before
+   consuming more supply; pause/advance-less rather than burning it. **Gate:** no
+   10 k+ all-dead stretch without an explicit DNS alarm in the log.
+4. **Measure a full hour:** run 60 continuous minutes; record screened, yield, cleans.
+   **Gate:** ≥ 120 cleans in the hour, with screened ≥ 555 k (≥ 9.3 k/min).
+5. **If yield < 0.14 /1k in step 4:** work on U3 (which slices yield), U5 (discovery),
+   U2 (reset) before adding hardware; only then scale out (U7).
