@@ -153,6 +153,7 @@ function parseArgs(argv) {
     maxSubs: 40,
     searchPages: 2,
     searchRepos: 200,
+    searchRotation: -1,
     concurrency: 8,
     timeoutMs: 15000,
     mixedPort: 7890,
@@ -230,6 +231,9 @@ function parseArgs(argv) {
         break;
       case '--search-repos':
         opts.searchRepos = parsePositiveInt('--search-repos', takeValue(), { min: 0, max: 5000 });
+        break;
+      case '--search-rotation':
+        opts.searchRotation = parsePositiveInt('--search-rotation', takeValue(), { min: 0, max: 100000 });
         break;
       case '--concurrency':
         opts.concurrency = parsePositiveInt('--concurrency', takeValue(), { min: 1, max: 64 });
@@ -501,7 +505,9 @@ async function searchRepos({ timeoutMs, limit, warn, pages = 2 }) {
   // few queries before a 403. Rotation spreads coverage across runs (all
   // queries get exercised over ~2-3 runs instead of only the first 5 forever).
   const allQueries = SEARCH_QUERIES.slice();
-  const rot = Math.floor(Date.now() / (30 * 60 * 1000)) % allQueries.length;
+  const rot = Number.isFinite(opts.searchRotationIdx) || (opts.searchRotationIdx && Number.isFinite(Number(opts.searchRotationIdx)))
+    ? ((Number(opts.searchRotationIdx) % allQueries.length) + allQueries.length) % allQueries.length
+    : Math.floor(Date.now() / (30 * 60 * 1000)) % allQueries.length;
   const queries = allQueries.slice(rot).concat(allQueries.slice(0, rot));
   const found = [];
   const seen = new Set();
@@ -653,6 +659,7 @@ async function main() {
       timeoutMs: opts.timeoutMs,
       limit: opts.searchRepos,
       pages: opts.searchPages,
+      searchRotationIdx: opts.searchRotation >= 0 ? opts.searchRotation : undefined,
       warn,
     });
     searchFoundCount = found.length;

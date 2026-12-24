@@ -514,6 +514,8 @@ async function main() {
         path.join(HERE, "discovery", "seeds.txt"),
       ].filter(Boolean);
       const seedsPath = seedsCandidates.find((p) => fs.existsSync(p)) || "";
+      const queriesPerRun = Math.max(1, Math.ceil(args.discoverySearchRepos / 100));
+      const searchRotation = (loop.discoveryRuns || 0) * queriesPerRun;
       const doScrape = async (iface, tag, proxy = "") => {
         const code = await runNode(
           path.join(HERE, "discovery", "scrape.mjs"),
@@ -524,6 +526,7 @@ async function main() {
             "--max-subs", String(args.discoveryMaxSubs),
             "--search-pages", String(args.discoverySearchPages),
             "--search-repos", String(args.discoverySearchRepos),
+            "--search-rotation", String(searchRotation),
             "--concurrency", String(args.discoveryConcurrency),
             "--timeout-ms", "8000",
             "--emit-links", linksPath,
@@ -587,6 +590,7 @@ async function main() {
         log("discovery: config ingest failed: " + String(e?.message || e));
       }
       loop.lastDiscovery = Date.now();
+      loop.discoveryRuns = (loop.discoveryRuns || 0) + 1;
       saveJsonAtomic(loopJsonPath, loop);
     }
 
