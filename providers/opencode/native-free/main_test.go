@@ -2471,6 +2471,46 @@ func TestRateLimitCooldownRecoversWhileQuotaBurnPersists(t *testing.T) {
 	}
 }
 
+func TestQuotaBurnHonorsRetryAfterWithinTTL(t *testing.T) {
+	fakeNow := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	poolPath := affinityPoolFile(t, fakeNow, 6*time.Hour, "node-a", "node-b")
+	cfg := testConfig(poolPath, "")
+	b := newTestBroker(t, cfg, &fakeSelector{}, nil)
+	b.now = func() time.Time { return fakeNow }
+
+	lease, err := b.acquireLease(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.burnQuotaLease(lease, defaultModel, "3600")
+	b.releaseLease(lease)
+
+	candidates := func(now time.Time) []poolNode {
+		b.selMu.Lock()
+		defer b.selMu.Unlock()
+		cands, err := b.candidateNodesLocked(defaultModel, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cands
+	}
+	hasNodeA := func(cands []poolNode) bool {
+		for _, c := range cands {
+			if c.Node == "node-a" {
+				return true
+			}
+		}
+		return false
+	}
+
+	if hasNodeA(candidates(fakeNow.Add(30 * time.Minute))) {
+		t.Fatalf("node-a recovered well before Retry-After")
+	}
+	if !hasNodeA(candidates(fakeNow.Add(61 * time.Minute))) {
+		t.Fatalf("node-a did not recover after Retry-After elapsed (TTL is 6h)")
+	}
+}
+
 func TestMultiProxyDirectParallelSessionsAndHealthActiveIPs(t *testing.T) {
 	now := time.Now()
 	proxyFile := filepath.Join(t.TempDir(), "proxies.txt")

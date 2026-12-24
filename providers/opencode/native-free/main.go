@@ -87,6 +87,10 @@ const (
 	defaultRetryCooldown         = 5 * time.Minute
 	maxRetryCooldown             = 24 * time.Hour
 	defaultQuotaBurn             = 24 * time.Hour
+	// minQuotaBurn floors a Retry-After-driven quota burn: a tiny Retry-After
+	// on a quota 429 must still exclude the exit longer than a transient rate
+	// limit cooldown.
+	minQuotaBurn                 = 10 * time.Minute
 	stateBurnRetention           = 7 * 24 * time.Hour
 
 	maxSessionPins = 65536
@@ -2647,8 +2651,18 @@ func (b *broker) burnQuotaLease(lease *nodeLease, modelID, retryAfter string) {
 			dur = ttlDur
 		}
 	}
-	if ra := retryAfterCooldown(retryAfter, now); ra > dur {
-		dur = ra
+	// Upstream's Retry-After states when this exit's free quota may return; burn
+	// until then (with a floor so a tiny Retry-After is not treated as a
+	// transient rate limit) but never longer than the exit's clean TTL.
+	if strings.TrimSpace(retryAfter) != "" {
+		if ra := retryAfterCooldown(retryAfter, now); ra > 0 {
+			if ra < minQuotaBurn {
+				ra = minQuotaBurn
+			}
+			if ra < dur {
+				dur = ra
+			}
+		}
 	}
 	until := now.Add(dur)
 	node := ""
