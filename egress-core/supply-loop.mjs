@@ -83,6 +83,11 @@ function parseArgs(argv) {
     discoveryConcurrency: 8,
     discoverySeeds: "",
     discoverySearchPages: 2,
+    telegramChannels: "",
+    telegramInterval: 5 * 60 * 1000,
+    telegramConcurrency: 8,
+    hotInterval: 5 * 60 * 1000,
+    hotSlices: 6,
     linkSlice: 2000,
     fetchConcurrency: 10,
     fetchTimeout: 6000,
@@ -128,6 +133,11 @@ function parseArgs(argv) {
     else if (a === "--discovery-concurrency") args.discoveryConcurrency = Number(argv[++i]);
     else if (a === "--discovery-seeds") args.discoverySeeds = argv[++i];
     else if (a === "--discovery-search-pages") args.discoverySearchPages = Number(argv[++i]);
+    else if (a === "--telegram-channels") args.telegramChannels = argv[++i];
+    else if (a === "--telegram-interval") args.telegramInterval = Number(argv[++i]);
+    else if (a === "--telegram-concurrency") args.telegramConcurrency = Number(argv[++i]);
+    else if (a === "--hot-interval") args.hotInterval = Number(argv[++i]);
+    else if (a === "--hot-slices") args.hotSlices = Number(argv[++i]);
     else if (a === "--link-slice") args.linkSlice = Number(argv[++i]);
     else if (a === "--fetch-concurrency") args.fetchConcurrency = Number(argv[++i]);
     else if (a === "--fetch-timeout") args.fetchTimeout = Number(argv[++i]);
@@ -442,6 +452,31 @@ async function main() {
   }, args.dnsCheckInterval);
   if (dnsTimer.unref) dnsTimer.unref();
 
+  // Rank 4000-link walk slices by observed fresh yield (appends.jsonl records
+  // one row per walk slice with its ending linkCursor). The hot-lane re-fetches
+  // the top slices every --hot-interval instead of waiting for a full walk
+  // (walks take ~25-30 min; big aggregators update more often than that).
+  function computeHotSliceStarts(usableLen) {
+    const maxStarts = Math.max(1, args.hotSlices);
+    const byBin = new Map();
+    try {
+      const rows = fs.readFileSync(path.join(stateDir, "appends.jsonl"), "utf8").split(/\r?\n/).filter(Boolean);
+      for (const raw of rows) {
+        let r;
+        try { r = JSON.parse(raw); } catch { continue; }
+        if (typeof r.linkCursor !== "number" || !(r.fresh > 0)) continue;
+        if (r.linkCursor < args.linkSlice) continue; // skip wrap rows
+        const bin = Math.floor((r.linkCursor - args.linkSlice) / args.linkSlice);
+        byBin.set(bin, (byBin.get(bin) || 0) + r.fresh);
+      }
+    } catch { return []; }
+    return [...byBin.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, maxStarts)
+      .map(([bin]) => bin * args.linkSlice)
+      .filter((s) => s < usableLen);
+  }
+
   // --- producer loop ---------------------------------------------------------
   for (; ;) {
     // 1. DISCOVER: top up links.txt from GitHub (on the slower interval).
@@ -532,6 +567,43 @@ async function main() {
       saveJsonAtomic(loopJsonPath, loop);
     }
 
+    // 1b. TELEGRAM: mine public channel preview pages (via local proxy) for
+    // fresh configs — independent of GitHub link updates.
+    const nowTg = Date.now();
+    const tgChannels = args.telegramChannels || path.join(stateDir, "telegram-channels.txt");
+    if (args.telegramInterval > 0 && nowTg - (loop.lastTelegram || 0) >= args.telegramInterval && fs.existsSync(tgChannels)) {
+      const tgOut = path.join(stateDir, "telegram-configs.txt");
+      const tgCode = await runNode(
+        path.join(HERE, "telegram-mine.mjs"),
+        [
+          "--channels", tgChannels,
+          "--out", tgOut,
+          "--proxy", args.fetchProxy || "http://127.0.0.1:2080",
+          "--concurrency", String(args.telegramConcurrency),
+          "--timeout-ms", "8000",
+        ],
+        { stdio: ["ignore", "pipe", "pipe"] }
+      ).catch(() => 1);
+      let tgLines = [];
+      try { tgLines = readLines(tgOut); } catch { /* ignore */ }
+      const before = fs.existsSync(supplyPath) ? fs.statSync(supplyPath).size : 0;
+      const tgFresh = appendFresh(supplyPath, tgLines, appendSet);
+      const after = fs.existsSync(supplyPath) ? fs.statSync(supplyPath).size : before;
+      if (tgFresh > 0) {
+        loop.appendedTotal = (loop.appendedTotal || 0) + tgFresh;
+        try {
+          fs.appendFileSync(
+            path.join(stateDir, "appends.jsonl"),
+            JSON.stringify({ ts: nowIso(), linkCursor: "telegram", fromByte: before, toByte: after, fetched: tgLines.length, fresh: tgFresh }) + "\n"
+          );
+        } catch { /* ignore */ }
+      }
+      log(`telegram: exit=${tgCode} ${tgFresh} fresh of ${tgLines.length} configs (total ${loop.appendedTotal})`);
+      try { fs.rmSync(tgOut, { force: true }); } catch { /* ignore */ }
+      loop.lastTelegram = Date.now();
+      saveJsonAtomic(loopJsonPath, loop);
+    }
+
     // 2. FETCH: take the next slice of links and fetch their configs.
     const links = readLines(linksPath);
     // Skip OpenVPN *.ovpn config files: they are not proxy-subscription URIs
@@ -540,16 +612,30 @@ async function main() {
     let fetched = 0;
     let pendingCursor = null;
     let fetchOk = false;
+    let isHot = false;
+    let sliceStart = 0;
     if (usableLinks.length > 0) {
-      const cursor = ((loop.linkCursor % usableLinks.length) + usableLinks.length) % usableLinks.length;
-      const slice = usableLinks.slice(cursor, cursor + args.linkSlice);
-      const nextCursor = (cursor + slice.length) % usableLinks.length;
+      const nLinks = usableLinks.length;
+      sliceStart = ((loop.linkCursor % nLinks) + nLinks) % nLinks;
+      if (args.hotInterval > 0 && Date.now() - (loop.lastHot || 0) >= args.hotInterval) {
+        const hotStarts = computeHotSliceStarts(nLinks);
+        if (hotStarts.length > 0) {
+          const hotIdx = (loop.hotIdx || 0) % hotStarts.length;
+          sliceStart = hotStarts[hotIdx];
+          loop.hotIdx = hotIdx + 1;
+          loop.lastHot = Date.now();
+          isHot = true;
+        }
+      }
+      const slice = usableLinks.slice(sliceStart, sliceStart + args.linkSlice);
+      const nextCursor = isHot ? null : (sliceStart + slice.length) % nLinks;
       // Do NOT persist nextCursor yet: a restart/SIGTERM mid-fetch would skip
       // this slice forever. It is committed in the APPEND block below, after
-      // the fetch completes (including the fetched===0 skip path).
+      // the fetch completes (including the fetched===0 skip path). Hot-lane
+      // slices never advance the walk cursor (pendingCursor stays null).
       pendingCursor = nextCursor;
       fs.writeFileSync(slicePath, slice.join("\n") + "\n");
-      log(`fetch: ${slice.length} links from cursor ${cursor} -> ${nextCursor} of ${usableLinks.length} (non-ovpn)`);
+      log(`fetch${isHot ? " [hot]" : ""}: ${slice.length} links from cursor ${sliceStart} -> ${nextCursor ?? "hot"} of ${nLinks} (non-ovpn)`);
       const doFetch = async (iface, concurrency, timeout, tag, proxy = "", useMark = false) => {
         const code = await runNode(
           path.join(HERE, "fetch-subscriptions.mjs"),
@@ -625,7 +711,7 @@ async function main() {
         path.join(stateDir, "appends.jsonl"),
         JSON.stringify({
           ts: nowIso(),
-          linkCursor: loop.linkCursor,
+          linkCursor: isHot ? `hot:${sliceStart}` : loop.linkCursor,
           fromByte: supplyBefore,
           toByte: supplyAfter,
           fetched: snapshotLines.length,
