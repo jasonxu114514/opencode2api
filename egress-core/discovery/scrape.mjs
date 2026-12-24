@@ -499,14 +499,15 @@ async function loadSeedFile(path) {
   return { repos, urls, error: '' };
 }
 
-async function searchRepos({ timeoutMs, limit, warn, pages = 2 }) {
-  // Rotate the query order per 30-min window: unauthenticated GitHub search
-  // allows ~10 requests/min, so each discovery run only gets through the first
-  // few queries before a 403. Rotation spreads coverage across runs (all
-  // queries get exercised over ~2-3 runs instead of only the first 5 forever).
+async function searchRepos({ timeoutMs, limit, warn, pages = 2, searchRotationIdx }) {
+  // Rotate the query order per 30-min window (or use an explicit per-run
+  // rotation index from supply-loop's discoveryRuns counter): unauthenticated
+  // GitHub search allows ~10 requests/min, so each discovery run only gets
+  // through the first few queries before a 403. Rotation spreads coverage
+  // across runs instead of only exercising the first queries forever.
   const allQueries = SEARCH_QUERIES.slice();
-  const rot = Number.isFinite(opts.searchRotationIdx) || (opts.searchRotationIdx && Number.isFinite(Number(opts.searchRotationIdx)))
-    ? ((Number(opts.searchRotationIdx) % allQueries.length) + allQueries.length) % allQueries.length
+  const rot = Number.isFinite(searchRotationIdx) && searchRotationIdx >= 0
+    ? searchRotationIdx % allQueries.length
     : Math.floor(Date.now() / (30 * 60 * 1000)) % allQueries.length;
   const queries = allQueries.slice(rot).concat(allQueries.slice(0, rot));
   const found = [];
