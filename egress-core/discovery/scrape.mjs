@@ -99,6 +99,29 @@ const SEARCH_QUERIES = [
   'topic:vless',
   'topic:vmess',
   'topic:clash-subscription',
+  '免费节点',
+  'v2ray 节点',
+  '免费 v2ray',
+  'clash 订阅',
+  '节点订阅',
+  'бесплатные ноды',
+  'v2ray подписка',
+  'vless подписка',
+  'کانفیگ v2ray',
+  'v2ray رایگان',
+  'فیلترشکن رایگان',
+  'free vless',
+  'vless nodes',
+  'free clash subscription',
+  'clash meta config',
+  'sing-box subscription',
+  'xray vless config',
+  'hysteria2 nodes',
+  'tuic config',
+  'v2ray configs daily',
+  'free proxy nodes',
+  'freenode',
+  'v2ray sub link',
 ];
 
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
@@ -468,7 +491,13 @@ async function loadSeedFile(path) {
 }
 
 async function searchRepos({ timeoutMs, limit, warn, pages = 2 }) {
-  const queries = SEARCH_QUERIES.slice();
+  // Rotate the query order per 30-min window: unauthenticated GitHub search
+  // allows ~10 requests/min, so each discovery run only gets through the first
+  // few queries before a 403. Rotation spreads coverage across runs (all
+  // queries get exercised over ~2-3 runs instead of only the first 5 forever).
+  const allQueries = SEARCH_QUERIES.slice();
+  const rot = Math.floor(Date.now() / (30 * 60 * 1000)) % allQueries.length;
+  const queries = allQueries.slice(rot).concat(allQueries.slice(0, rot));
   const found = [];
   const seen = new Set();
   const token = (process.env.GITHUB_TOKEN || '').trim();
