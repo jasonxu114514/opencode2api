@@ -386,15 +386,16 @@ export function createListenerManager(options = {}) {
       `routing-mark: ${routingMark}`,
       `external-controller: ${controller.replace(/^https?:\/\//, "")}`,
       `secret: ${secret}`,
-      // Own resolver: with enable:false mihomo resolves every candidate
-      // hostname through the system resolver (systemd-resolved), and at
-      // screening rates (~10k verdicts/min) that millions-of-lookups load
-      // exhausted systemd-resolved's fd table (EMFILE) and killed host DNS.
+      // Own DNS cache (enable:true) so lookup volume does not hammer the
+      // system resolver, but point at the local stub FIRST: UDP 53 to public
+      // resolvers (1.1.1.1/8.8.8.8) gets throttled/blocked from this host
+      // under load, while 127.0.0.53 resolves (via the Throne tunnel DNS).
       `dns:`,
       `  enable: true`,
       `  listen: 127.0.0.1:15353`,
       `  ipv6: true`,
       `  nameserver:`,
+      `    - 127.0.0.53`,
       `    - 1.1.1.1`,
       `    - 8.8.8.8`,
       `proxy-providers:`,

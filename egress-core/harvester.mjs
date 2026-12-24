@@ -813,7 +813,11 @@ async function main() {
       let confirmed = 0;
       let requeued = 0;
       const workers = Array.from(
-        { length: Math.max(1, Math.min(maxWorkers, acceptedBatch.length)) },
+        // Pinned clean slots are held by the serving pool, so keep the
+        // candidate worker count within the FREE slot count; otherwise the
+        // excess workers sit in claim() waiting >4 s and fail with
+        // "no free slot" (observed ~3% claimErr at 1536 workers / 41 pins).
+        { length: Math.max(1, Math.min(maxWorkers - pinnedSlots.size, acceptedBatch.length)) },
         async () => {
           while (idx < acceptedBatch.length) {
             const cand = acceptedBatch[idx++];
