@@ -1039,6 +1039,43 @@ async function main() {
         continue;
       }
 
+      // Recheck queue: previously-dead configs re-tested after a delay (a
+      // dead proxy at first screening is not permanently dead — free proxies
+      // flap). Lines are NOT skipped by hashLog, so a survivor re-enters as a
+      // fresh clean exit. supply-loop / an operator drops lines into
+      // <harvestDir>/recheck.txt.
+      let recheckLines = [];
+      try {
+        const recheckPath = path.join(args.harvestDir, "recheck.txt");
+        if (fs.existsSync(recheckPath)) {
+          recheckLines = fs
+            .readFileSync(recheckPath, "utf8")
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter(Boolean);
+          fs.rmSync(recheckPath, { force: true });
+        }
+      } catch { recheckLines = []; }
+      const recheckBatch = [];
+      for (const line of recheckLines) {
+        const norm = normalizeConfigLine(line);
+        if (!norm) continue;
+        const d = digestOf(norm);
+        if (d === null) continue;
+        recheckBatch.push({ uri: norm, name: nodeNameFor(norm, recheckBatch.length), digest: d });
+        if (recheckBatch.length >= args.batchSize) break;
+      }
+      if (recheckBatch.length > 0) {
+        log(`recheck batch: ${recheckBatch.length} dead configs re-tested`);
+        // Longer 6s probe: slower live exits shouldn't be re-killed by 4s timeout.
+        const r = await screenFresh(recheckBatch, { probeTimeoutMs: 6000 });
+        log(`recheck batch result: confirmed=${r.confirmed} requeued=${r.requeued}`);
+        persist();
+        hashLog.persist();
+        logFunnel();
+        continue;
+      }
+
       // Due burn-queue entries: exit IPs whose 429 refuse window elapsed are
       // re-testable (quota recovers). Re-test them WITHOUT the hash-log skip —
       // a recycled clean source that needs no new supply.
