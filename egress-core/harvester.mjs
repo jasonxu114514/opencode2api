@@ -1046,7 +1046,7 @@ async function main() {
       // <harvestDir>/recheck.txt.
       let recheckLines = [];
       try {
-        const recheckPath = path.join(args.harvestDir, "recheck.txt");
+        const recheckPath = `${args.harvestDir}/recheck.txt`;
         if (fs.existsSync(recheckPath)) {
           recheckLines = fs
             .readFileSync(recheckPath, "utf8")
@@ -1054,8 +1054,12 @@ async function main() {
             .map((l) => l.trim())
             .filter(Boolean);
           fs.rmSync(recheckPath, { force: true });
+          log(`recheck: read ${recheckLines.length} lines from ${recheckPath}`);
         }
-      } catch { recheckLines = []; }
+      } catch (e) {
+        recheckLines = [];
+        log(`recheck: read error: ${String(e?.message || e)}`);
+      }
       const recheckBatch = [];
       for (const line of recheckLines) {
         const norm = normalizeConfigLine(line);
