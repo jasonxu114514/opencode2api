@@ -48,6 +48,7 @@ Options:
   --min-providers <n>  minimum valid providers before a fresh report is reused (default: 1)
   --max-repos <n>      maximum GitHub repos whose README is scanned (default: 20)
   --max-subs <n>       maximum subscription URLs fetched (default: 40)
+  --emit-configs <f>   write all validated proxy URIs (materialized uri-lists) to file f for the supply-loop
   --search-pages <n>   GitHub search pages per query, 100 repos each (default: 2)
   --concurrency <n>    parallel fetches (default: 8)
   --timeout-ms <n>     per-request timeout in milliseconds (default: 15000)
@@ -136,6 +137,7 @@ function parseArgs(argv) {
     user: 'free',
     password: '',
     emitLinks: '',
+    emitConfigs: '',
     iface: '',
     proxy: '',
   };
@@ -168,6 +170,9 @@ function parseArgs(argv) {
         break;
       case '--emit-links':
         opts.emitLinks = takeValue();
+        break;
+      case '--emit-configs':
+        opts.emitConfigs = takeValue();
         break;
       case '--iface':
         opts.iface = takeValue();
@@ -750,6 +755,28 @@ async function main() {
     if (added.length > 0) {
       const sep = existing && !existing.endsWith('\n') ? '\n' : '';
       await writePrivateFile(emitPath, `${existing}${sep}${added.join('\n')}\n`);
+    }
+  }
+
+  // Materialize every validated proxy URI list into one config snapshot so the
+  // supply-loop can append them straight into supply.txt (digest-deduped).
+  // Without this the validated configs are discarded and fresh supply is
+  // limited to whatever re-fetching provider links yields later.
+  if (opts.emitConfigs && valid.length > 0) {
+    const cfgPath = resolve(opts.emitConfigs);
+    const seenCfg = new Set();
+    const out = [];
+    for (const provider of valid) {
+      if (provider.type !== 'file' || !provider.text) continue;
+      for (const line of provider.text.split(/\r?\n/)) {
+        const l = line.trim();
+        if (!l || seenCfg.has(l)) continue;
+        seenCfg.add(l);
+        out.push(l);
+      }
+    }
+    if (out.length > 0) {
+      await writePrivateFile(cfgPath, `${out.join('\n')}\n`);
     }
   }
 

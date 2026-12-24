@@ -468,6 +468,7 @@ async function main() {
             "--search-pages", String(args.discoverySearchPages),
             "--concurrency", String(args.discoveryConcurrency),
             "--emit-links", linksPath,
+            "--emit-configs", path.join(discoveryOut, "configs.txt"),
             ...(seedsPath ? ["--seeds", seedsPath] : []),
             ...(iface ? ["--iface", iface] : []),
             ...(proxy ? ["--proxy", proxy] : []),
@@ -501,6 +502,31 @@ async function main() {
         loop.linkCursor = linksBeforeDiscovery;
         log(`discovery: +${linksAfterDiscovery - linksBeforeDiscovery} new links — fetch cursor -> ${linksBeforeDiscovery}`);
       }
+      // Ingest the configs scrape already downloaded & validated (materialized
+      // uri-list providers) directly into supply.txt — every discovery run can
+      // inject up to ~1M candidate configs, digest-deduped by appendSet.
+      try {
+        const discCfgPath = path.join(discoveryOut, "configs.txt");
+        if (fs.existsSync(discCfgPath)) {
+          const discLines = readLines(discCfgPath);
+          const before = fs.existsSync(supplyPath) ? fs.statSync(supplyPath).size : 0;
+          const discFresh = appendFresh(supplyPath, discLines, appendSet);
+          const after = fs.existsSync(supplyPath) ? fs.statSync(supplyPath).size : before;
+          if (discFresh > 0) {
+            loop.appendedTotal = (loop.appendedTotal || 0) + discFresh;
+            try {
+              fs.appendFileSync(
+                path.join(stateDir, "appends.jsonl"),
+                JSON.stringify({ ts: nowIso(), linkCursor: "discovery", fromByte: before, toByte: after, fetched: discLines.length, fresh: discFresh }) + "\n"
+              );
+            } catch { /* ignore */ }
+          }
+          log(`discovery: ${discFresh} fresh of ${discLines.length} materialized configs appended (total ${loop.appendedTotal})`);
+          try { fs.rmSync(discCfgPath, { force: true }); } catch { /* ignore */ }
+        }
+      } catch (e) {
+        log("discovery: config ingest failed: " + String(e?.message || e));
+      }
       loop.lastDiscovery = Date.now();
       saveJsonAtomic(loopJsonPath, loop);
     }
@@ -511,11 +537,15 @@ async function main() {
     // and only waste fetch slices (11.5k of the discovered link list).
     const usableLinks = links.filter((l) => !/\.ovpn(\?|$)/i.test(l));
     let fetched = 0;
+    let pendingCursor = null;
     if (usableLinks.length > 0) {
       const cursor = ((loop.linkCursor % usableLinks.length) + usableLinks.length) % usableLinks.length;
       const slice = usableLinks.slice(cursor, cursor + args.linkSlice);
       const nextCursor = (cursor + slice.length) % usableLinks.length;
-      loop.linkCursor = nextCursor;
+      // Do NOT persist nextCursor yet: a restart/SIGTERM mid-fetch would skip
+      // this slice forever. It is committed in the APPEND block below, after
+      // the fetch completes (including the fetched===0 skip path).
+      pendingCursor = nextCursor;
       fs.writeFileSync(slicePath, slice.join("\n") + "\n");
       log(`fetch: ${slice.length} links from cursor ${cursor} -> ${nextCursor} of ${usableLinks.length} (non-ovpn)`);
       const doFetch = async (iface, concurrency, timeout, tag, proxy = "", useMark = false) => {
@@ -572,6 +602,7 @@ async function main() {
     const snapshotLines = fetched > 0 ? readLines(snapshotPath) : [];
     const appended = appendFresh(supplyPath, snapshotLines, appendSet);
     const supplyAfter = fs.existsSync(supplyPath) ? fs.statSync(supplyPath).size : supplyBefore;
+    if (pendingCursor !== null) loop.linkCursor = pendingCursor;
     loop.appendedTotal = (loop.appendedTotal || 0) + appended;
     loop.cycles = (loop.cycles || 0) + 1;
     saveJsonAtomic(loopJsonPath, loop);
