@@ -672,6 +672,41 @@ func loadCleanPool(path string) (*cleanPool, error) {
 	return &pool, nil
 }
 
+// cleanPoolFileCache caches the parsed clean-exit pool keyed by file mtime+size
+// so per-request candidate lookups and health checks do not re-read/re-parse a
+// multi-thousand-entry JSON file every time.
+var cleanPoolFileCache struct {
+	mu      sync.Mutex
+	path    string
+	modTime time.Time
+	size    int64
+	pool    *cleanPool
+}
+
+func loadCleanPoolCached(path string) (*cleanPool, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	cleanPoolFileCache.mu.Lock()
+	defer cleanPoolFileCache.mu.Unlock()
+	if cleanPoolFileCache.pool != nil &&
+		cleanPoolFileCache.path == path &&
+		cleanPoolFileCache.size == info.Size() &&
+		cleanPoolFileCache.modTime.Equal(info.ModTime()) {
+		return cleanPoolFileCache.pool, nil
+	}
+	pool, err := loadCleanPool(path)
+	if err != nil {
+		return nil, err
+	}
+	cleanPoolFileCache.path = path
+	cleanPoolFileCache.modTime = info.ModTime()
+	cleanPoolFileCache.size = info.Size()
+	cleanPoolFileCache.pool = pool
+	return pool, nil
+}
+
 // cleanNodes returns the unexpired clean nodes, newest verdict per node name,
 // minus anything burned in this run. The result is sorted by exit IP so
 // rotation and tests are deterministic.
@@ -926,7 +961,7 @@ func saveBrokerState(path string, state brokerState) error {
 }
 
 func poolNodeSet(path string) map[string]bool {
-	pool, err := loadCleanPool(path)
+	pool, err := loadCleanPoolCached(path)
 	if err != nil {
 		return nil
 	}
@@ -1930,7 +1965,7 @@ func (b *broker) health(w http.ResponseWriter, _ *http.Request) {
 			cleanCount = cleanByModel[b.cfg.model]
 		}
 	} else {
-		pool, err := loadCleanPool(b.cfg.cleanPool)
+		pool, err := loadCleanPoolCached(b.cfg.cleanPool)
 		if err != nil {
 			poolOK = false
 		} else {
@@ -2580,7 +2615,7 @@ func (b *broker) candidateNodesLocked(modelID string, now time.Time) ([]poolNode
 		}
 		return nextCleanNodes(filtered, b.lastNode), nil
 	}
-	pool, err := loadCleanPool(b.cfg.cleanPool)
+	pool, err := loadCleanPoolCached(b.cfg.cleanPool)
 	if err != nil {
 		return nil, fmt.Errorf("load clean-exit pool: %w", err)
 	}

@@ -159,6 +159,7 @@ export class LivePoolAdmission {
     };
     this.lastSyncMs = 0;
     this.lastSyncResult = { entries: 0, added: 0, removed: 0, rebound: 0, error: null };
+    this._poolCache = null;
     this.lastPersistMs = 0;
     this.startedAtMs = this.nowMs();
     this.started = false;
@@ -245,7 +246,27 @@ export class LivePoolAdmission {
       if (entry.untilMs <= nowMs) this.burned.delete(id);
     }
 
-    const { entries, error } = readLiveCleanEntries(this.cleanPoolPath, this.model, nowMs);
+    let entries;
+    let error = null;
+    let stat = null;
+    try {
+      stat = fs.statSync(this.cleanPoolPath, { bigint: true });
+    } catch {
+      error = "read_failed";
+    }
+    if (!error) {
+      // Reuse the parsed pool when the file has not changed; a 1000-entry+
+      // clean-exit.json is re-read on every sync otherwise.
+      const cacheKey = `${stat.mtimeNs}:${stat.size}`;
+      if (!force && this._poolCache && this._poolCache.key === cacheKey) {
+        entries = this._poolCache.entries.filter((entry) => entry.expiresAt > nowMs);
+      } else {
+        const read = readLiveCleanEntries(this.cleanPoolPath, this.model, nowMs);
+        error = read.error;
+        entries = read.entries;
+        if (!error) this._poolCache = { key: cacheKey, entries: read.entries };
+      }
+    }
     if (error) {
       this.lastSyncResult = { entries: 0, added: 0, removed: 0, rebound: 0, error };
       return this.lastSyncResult;

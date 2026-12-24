@@ -445,11 +445,16 @@ async function main() {
       }
     }
   }
-  // Serving pins share the listener pool with screening. Cap them well below
-  // --slots (default max(1, min(48, floor(slots / 4))) — 48 at 1024 slots) and
-  // evict the oldest pin when full so screening always has free slots;
-  // otherwise pins fill the pool and every claim fails with "no free slot".
-  const maxPins = args.maxPins > 0 ? args.maxPins : Math.max(1, Math.min(48, Math.floor(args.slots / 4)));
+  // Serving pins share the listener pool with screening. With an explicit
+  // --max-pins the caller sizes the split; otherwise hold as many clean pins
+  // as fit after reserving `max-workers` slots for screening (falling back to
+  // the legacy small-pool split only when that yields fewer than 48 pins).
+  // The old hard cap of 48 kept the clean pool tiny no matter how many slots
+  // or clean exits were available.
+  const autoPins = Math.max(1, args.slots - Math.min(args.maxWorkers, args.slots - 1));
+  const maxPins = args.maxPins > 0
+    ? args.maxPins
+    : (autoPins >= 48 ? autoPins : Math.max(1, Math.min(48, Math.floor(args.slots / 4))));
 
   // Remove a clean pool entry from the local pool AND the merged broker pool
   // (used on pin eviction / TTL expiry so the broker stops dialing a slot that

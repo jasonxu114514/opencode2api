@@ -115,6 +115,7 @@ function parseArgs(argv) {
     fetchMarkShim: "/home/gfardad/.local/state/egress-supply-loop/so-mark.so",
     slots: 64,
     portBase: 57000,
+    maxPins: 0,
     harvestController: "http://127.0.0.1:19931",
     batchSize: 10000,
     batchLoadCap: 4000,
@@ -170,6 +171,7 @@ function parseArgs(argv) {
     else if (a === "--batch-size") args.batchSize = Number(argv[++i]);
     else if (a === "--batch-load-cap") args.batchLoadCap = Number(argv[++i]);
     else if (a === "--max-workers") args.maxWorkers = Number(argv[++i]);
+    else if (a === "--max-pins") args.maxPins = Number(argv[++i]);
     else if (a === "--broker") args.broker = argv[++i];
     else if (a === "--merge-pool") args.mergePool = argv[++i];
     else if (a === "--model") args.model = argv[++i];
@@ -383,6 +385,7 @@ async function main() {
       "--max-workers", String(args.maxWorkers),
       "--slots", String(args.slots),
       "--port-base", String(args.portBase),
+      ...(args.maxPins > 0 ? ["--max-pins", String(args.maxPins)] : []),
       "--harvest-controller", args.harvestController,
       "--harvest-dir", path.join(stateDir, "harvester"),
       "--out", harvesterOut,
