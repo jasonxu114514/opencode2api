@@ -36,6 +36,7 @@ const DEFAULT_RETRIES = 0;
 const DEFAULT_RECOVERY_CONCURRENCY = 12;
 const DEFAULT_RECOVERY_TIMEOUT_MS = 8000;
 const DEFAULT_RECOVERY_BACKOFF_MS = 15000;
+const DEFAULT_RECOVERY_MAX_MS = 120000;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -104,6 +105,7 @@ function parseArgs(argv) {
     recoveryConcurrency: DEFAULT_RECOVERY_CONCURRENCY,
     recoveryTimeout: DEFAULT_RECOVERY_TIMEOUT_MS,
     recoveryBackoffMs: DEFAULT_RECOVERY_BACKOFF_MS,
+    recoveryMaxMs: DEFAULT_RECOVERY_MAX_MS,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -117,6 +119,7 @@ function parseArgs(argv) {
     else if (a === "--recovery-concurrency") args.recoveryConcurrency = Number(argv[++i]);
     else if (a === "--recovery-timeout") args.recoveryTimeout = Number(argv[++i]);
     else if (a === "--recovery-backoff-ms") args.recoveryBackoffMs = Number(argv[++i]);
+    else if (a === "--recovery-max-ms") args.recoveryMaxMs = Number(argv[++i]);
     else throw new Error("unknown arg " + a);
   }
   if (!args.links) throw new Error("--links is required");
@@ -276,16 +279,21 @@ async function main() {
   );
 
   const results = new Array(batch.length);
-  async function runPass(indices, concurrency, timeoutMs, retries, abortOnZero = false) {
+  async function runPass(indices, concurrency, timeoutMs, retries, abortOnZero = false, maxMs = 0) {
     let i = 0;
     let completed = 0;
     let aliveCount = 0;
     let transientCount = 0;
     let aborted = false;
     const abortReasons = new Map();
+    const passStart = Date.now();
     const workers = Array.from({ length: Math.min(concurrency, indices.length) }, async () => {
       for (; ;) {
         if (aborted) return;
+        if (maxMs > 0 && Date.now() - passStart >= maxMs) {
+          aborted = true;
+          return;
+        }
         const pos = i++;
         if (pos >= indices.length) return;
         const idx = indices[pos];
@@ -298,9 +306,13 @@ async function main() {
           abortReasons.set(key, (abortReasons.get(key) || 0) + 1);
           if (isTransientStatus(res.status)) transientCount++;
         }
-        // A burst over the stream limit / host throttle fails every in-flight
-        // fetch; once a couple of waves all failed, stop wasting timeouts.
-        if (abortOnZero && !aborted && completed >= Math.max(2 * concurrency, 24) && aliveCount === 0 && transientCount >= completed * 0.5) {
+        // Zero alive results after a couple of waves -> stop, regardless of
+        // the failure kind. The earlier transient>=50% guard never fired when
+        // non-transient failures dominated (http404/http403/http200-empty, the
+        // normal answer of dead subscription links), so the recovery pass
+        // ground through thousands of links at 2 attempts x timeout each
+        // (observed: 9.5 min silent stall on 5,000 links at c=12).
+        if (abortOnZero && !aborted && completed >= Math.max(2 * concurrency, 24) && aliveCount === 0) {
           aborted = true;
         }
       }
@@ -326,7 +338,7 @@ async function main() {
       await sleep(args.recoveryBackoffMs);
     }
     log(`recovery pass: ${retryIdx.length} unfetched/transient-failed links at concurrency ${args.recoveryConcurrency}`);
-    const pass2 = await runPass(retryIdx, args.recoveryConcurrency, args.recoveryTimeout, 1, true);
+    const pass2 = await runPass(retryIdx, args.recoveryConcurrency, args.recoveryTimeout, 1, true, args.recoveryMaxMs);
     if (pass2.aborted) log(`recovery pass aborted early after ${pass2.completed}/${retryIdx.length} links`);
   }
 

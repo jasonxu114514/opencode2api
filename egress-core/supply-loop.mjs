@@ -74,6 +74,7 @@ function parseArgs(argv) {
     fetchRecoveryConcurrency: 12,
     fetchRecoveryTimeout: 8000,
     fetchRecoveryBackoffMs: 15000,
+    fetchRecoveryMaxMs: 120000,
     fetchIface: "",
     slots: 64,
     portBase: 57000,
@@ -106,6 +107,7 @@ function parseArgs(argv) {
     else if (a === "--fetch-recovery-concurrency") args.fetchRecoveryConcurrency = Number(argv[++i]);
     else if (a === "--fetch-recovery-timeout") args.fetchRecoveryTimeout = Number(argv[++i]);
     else if (a === "--fetch-recovery-backoff-ms") args.fetchRecoveryBackoffMs = Number(argv[++i]);
+    else if (a === "--fetch-recovery-max-ms") args.fetchRecoveryMaxMs = Number(argv[++i]);
     else if (a === "--fetch-iface") args.fetchIface = argv[++i];
     else if (a === "--slots") args.slots = Number(argv[++i]);
     else if (a === "--port-base") args.portBase = Number(argv[++i]);
@@ -412,6 +414,7 @@ async function main() {
           "--recovery-concurrency", String(args.fetchRecoveryConcurrency),
           "--recovery-timeout", String(args.fetchRecoveryTimeout),
           "--recovery-backoff-ms", String(args.fetchRecoveryBackoffMs),
+          "--recovery-max-ms", String(args.fetchRecoveryMaxMs),
           ...(args.fetchIface ? ["--iface", args.fetchIface] : []),
         ],
         { stdio: ["ignore", "pipe", "pipe"] }
