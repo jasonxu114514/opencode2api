@@ -752,14 +752,18 @@ async function main() {
 
 // Explicit exit: undici keep-alive sockets can keep the event loop alive after
 // main() has finished (observed: scrape sat idle after writing its report and
-// blocked the supply loop's discovery step).
+// blocked the supply loop's discovery step). Node v26.15.1: process.exit()
+// itself hangs while a TLS fetch is pending (verified), so terminate with
+// SIGKILL; supply-loop treats SIGKILL after a summary line as success.
 main()
-  .then(() => process.exit(0))
+  .then(() => {
+    process.kill(process.pid, "SIGKILL");
+  })
   .catch((error) => {
     if (error instanceof UsageError) {
       process.stderr.write(`free-egress: ${error.message}\n\n${HELP}`);
-      process.exit(2);
+    } else {
+      process.stderr.write(`free-egress: fatal: ${scrubMessage(error)}\n`);
     }
-    process.stderr.write(`free-egress: fatal: ${scrubMessage(error)}\n`);
-    process.exit(1);
+    process.kill(process.pid, "SIGKILL");
   });

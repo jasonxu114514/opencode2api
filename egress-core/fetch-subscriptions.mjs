@@ -380,12 +380,17 @@ async function main() {
 // tests and the subscription-pipeline) without requiring --links.
 if (process.argv[1] && import.meta.url === new URL(`file://${process.argv[1]}`).href) {
   // Explicit exit: an aborted pass can leave undici keep-alive sockets open,
-  // which keeps the event loop alive forever after main() has logged done
-  // (observed: 13 min hang that blocked the supply loop).
+  // which keeps the event loop alive forever after main() has logged done.
+  // Node v26.15.1 bug: process.exit() itself HANGS while a TLS fetch is
+  // pending (verified: prints "Exited the environment" then never returns;
+  // even a pre-scheduled SIGKILL timer never fires). SIGKILL terminates
+  // immediately; supply-loop treats SIGKILL after a "done:" line as success.
   main()
-    .then(() => process.exit(0))
+    .then(() => {
+      process.kill(process.pid, "SIGKILL");
+    })
     .catch((e) => {
       log("fatal:", String(e?.stack || e));
-      process.exit(1);
+      process.kill(process.pid, "SIGKILL");
     });
 }

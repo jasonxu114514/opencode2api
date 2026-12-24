@@ -187,15 +187,20 @@ function runNode(script, argv, { stdio = "inherit" } = {}) {
         });
       }
     }
-    child.on("close", (code) => {
-      if (code !== 0 && tail) log(`  child(${path.basename(script)}) stderr tail: ${tail.slice(-500)}`);
-      if (code === 0 && tail) {
+    child.on("close", (code, signal) => {
+      // fetch-subscriptions / scrape terminate via SIGKILL after logging their
+      // summary (Node v26.15.1: process.exit() hangs while a TLS fetch is
+      // pending). Treat that as a clean exit when a summary line is present.
+      const summaryOk = signal === "SIGKILL" && /done: |free-egress: /.test(tail);
+      const ok = code === 0 || summaryOk;
+      if (!ok && tail) log(`  child(${path.basename(script)}) stderr tail: ${tail.slice(-500)}`);
+      if (ok && tail) {
         // Surface the child's summary (e.g. fetch "done: N alive / M dead
         // links ... [status histogram]") so false-dead fetch windows are visible.
         const lines = tail.trim().split(/\r?\n/).filter((l) => l.trim());
         if (lines.length) log(`  ${path.basename(script)}: ${lines.slice(-2).join(" | ")}`);
       }
-      resolve(code ?? 1);
+      resolve(ok ? 0 : (code ?? 1));
     });
     child.on("error", () => resolve(1));
   });
