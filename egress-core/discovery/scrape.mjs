@@ -750,12 +750,16 @@ async function main() {
   process.exitCode = 0;
 }
 
-main().catch((error) => {
-  if (error instanceof UsageError) {
-    process.stderr.write(`free-egress: ${error.message}\n\n${HELP}`);
-    process.exitCode = 2;
-    return;
-  }
-  process.stderr.write(`free-egress: fatal: ${scrubMessage(error)}\n`);
-  process.exitCode = 1;
-});
+// Explicit exit: undici keep-alive sockets can keep the event loop alive after
+// main() has finished (observed: scrape sat idle after writing its report and
+// blocked the supply loop's discovery step).
+main()
+  .then(() => process.exit(0))
+  .catch((error) => {
+    if (error instanceof UsageError) {
+      process.stderr.write(`free-egress: ${error.message}\n\n${HELP}`);
+      process.exit(2);
+    }
+    process.stderr.write(`free-egress: fatal: ${scrubMessage(error)}\n`);
+    process.exit(1);
+  });
