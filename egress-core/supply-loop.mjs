@@ -425,8 +425,9 @@ async function main() {
         const after = dnsProbe("127.0.0.53", "example.com");
         log(`dns-watchdog: after systemd-resolved restart localOk=${after}`);
       } else if (!localOk && !fwdOk) {
-        if (!dnsWasDown) log("dns-watchdog: local stub AND DNS forwarder dead (upstream unreachable) — not restarting resolved");
+        if (!dnsWasDown) log("dns-watchdog: local stub AND DNS forwarder dead — restarting dns-tcp-fwd (if systemd unit) and not resolved");
         dnsWasDown = true;
+        try { spawnSync("systemctl", ["start", "dns-tcp-fwd"], { timeout: 10000 }); } catch { /* ignore */ }
       } else if (dnsWasDown) {
         dnsWasDown = false;
         log("dns-watchdog: DNS healthy again");
