@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "updatedAt": "2026-12-14T00:00:00.000Z",
+  "nodes": {
+    "203.0.113.10": {
+      "ip": "203.0.113.10",
+      "node": "Example | SE | VLESS | 1",
+      "status": "clean",
+      "verifiedAt": "2026-12-14T00:00:00.000Z",
+      "ttlMs": 21600000,
+      "model": "deepseek-v4.1-flash-free"
+    },
+    "203.0.113.11": {
+      "ip": "203.0.113.11",
+      "node": "Example | SG | HYSTERIA2 | 2",
+      "status": "burned",
+      "verifiedAt": "2026-12-13T00:00:00.000Z",
+      "ttlMs": 172800000,
+      "model": "deepseek-v4.1-flash-free"
+    }
+  }
+}

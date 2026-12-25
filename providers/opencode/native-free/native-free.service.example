@@ -1,0 +1,77 @@
+# Example systemd --user unit for providers/opencode/native-free.
+#
+# Install (paths are placeholders; adjust before use):
+#   cp native-free.service.example ~/.config/systemd/user/native-free.service
+#   mkdir -p ~/.config/native-free ~/.local/state/native-free
+#   # create ~/.config/native-free/env with mode 0600, containing
+#   #   MIHOMO_SECRET=<controller-secret>
+#   #   MIHOMO_PROXY=http://<proxy-user>:<proxy-password>@127.0.0.1:17892
+#   #   NATIVE_FREE_ORG_ID=<workspace-id>
+#   #   NATIVE_FREE_SESSION=<official-session-id>
+#   # Never commit this environment file.
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now native-free.service
+#
+# Never put a token, controller secret, or proxy password in this file.
+
+[Unit]
+Description=OpenCode free-tier native broker (native-free)
+Documentation=file:///opt/opencode2api/providers/opencode/native-free/OPERATIONS.md
+After=network-online.target
+Wants=network-online.target
+# If mihomo is a user unit, start after it as well:
+# After=mihomo.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/opencode2api
+SyslogIdentifier=native-free
+EnvironmentFile=%h/.config/native-free/env
+
+# NATIVE_FREE_ORG_ID and NATIVE_FREE_SESSION (or --org-id/--session flags)
+# are required. Keep both values out of committed files.
+ExecStart=/opt/opencode2api/providers/opencode/native-free/native-free \
+    --listen 127.0.0.1:8790 \
+    --controller http://127.0.0.1:17893 \
+    --clean-pool %h/.local/state/native-free/clean-exit.json \
+    --credential-db %h/.local/share/opencode/opencode.db
+
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+
+# Sandboxing: the broker only reads the credential DB, the body template, and
+# the clean pool; its only writable location is the state directory. The
+# IP filter below assumes the broker reaches upstream only through a local
+# mihomo proxy (MIHOMO_PROXY). Direct no-proxy mode and kernels/systemd
+# without cgroup-BPF support require removing the two IPAddress* lines.
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+LockPersonality=yes
+CapabilityBoundingSet=
+IPAddressAllow=localhost
+IPAddressDeny=any
+StateDirectory=native-free
+StateDirectoryMode=0700
+ReadWritePaths=%h/.local/state/native-free
+UMask=0077
+
+[Install]
+WantedBy=default.target

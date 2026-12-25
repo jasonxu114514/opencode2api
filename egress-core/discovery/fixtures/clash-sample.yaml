@@ -1,0 +1,20 @@
+mixed-port: 7890
+mode: rule
+log-level: warning
+proxies:
+  - name: "fixture-proxy-1"
+    type: socks5
+    server: 203.0.113.10
+    port: 1080
+  - name: "fixture-proxy-2"
+    type: http
+    server: proxy2.example.com
+    port: 8080
+proxy-groups:
+  - name: "FIXTURE"
+    type: select
+    proxies:
+      - fixture-proxy-1
+      - fixture-proxy-2
+rules:
+  - MATCH,FIXTURE

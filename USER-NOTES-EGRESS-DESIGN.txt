@@ -1,0 +1,238 @@
+================================================================================
+USER NOTES ON EGRESS DESIGN — captured 2026-12-22T01:39Z (worktree
+feat/egress-observability). Each note is quoted verbatim, then answered with
+facts verified against source this session. Facts are marked [VERIFIED] with
+file:line, [INFERENCE] where reasoned, [UNVERIFIED] where not yet checked.
+================================================================================
+
+--------------------------------------------------------------------------------
+NOTE 1 — Throne exit IP for connecting to proxies/VPNs
+--------------------------------------------------------------------------------
+USER: "for the part you said about dead proxies and dead vpn configs. are you
+sure we try to connect to that vpns/proxys with the throne eexit ip (non-isp
+ip) because ISP drop many of them, the fact that throne dosnt is the part that
+makes us uses throne to exit from this network and we uses that exit IP that
+throne provides to connect to all the proxys and VPNs we find"
+
+ANSWER: YES — the connecting IP is the Throne exit IP, not the ISP IP.
+[VERIFIED] ip rule 9001: "from all fwmark 0x2023 lookup 2022"; table 2022
+routes 0.0.0.0/2, 64.0.0.0/3, 96.0.0.0/4, ... (full IPv4 split) via
+172.19.0.2 dev throne-tun.
+[VERIFIED] mihomo-broker config sets routing-mark: 8227 (= 0x2023), so every
+socket mihomo dials is marked and forced through throne-tun.
+[VERIFIED] scan.mjs pre-filter and judge.mjs both dial THROUGH the mihomo
+proxy (scan.mjs:54-58 preFilterConnect uses options.proxy; judge.mjs:503 sends
+x-native-proxy). The broker mihomo (18892/18893) is the one with routing-mark,
+so candidate connections egress via Throne's IP.
+IMPLICATION: Throne path is CONFIRMED (candidate connections egress via the
+Throne exit IP, not the ISP IP), so the ISP-drop concern is already handled by
+the Throne first-hop design. HOWEVER the dead-rate is NOT yet measured per
+candidate: preFilterConnect has no node arg and probes the single globally
+selected exit (see NOTE 4), so "failed=81/100" cannot prove configs are
+genuinely dead. Dead-rate stays UNMEASURED until each candidate has its own
+endpoint. Any future non-mihomo dialer MUST also route via Throne or it will
+see false deaths.
+
+--------------------------------------------------------------------------------
+NOTE 2 — Selector race is a design problem, concurrency is the key
+--------------------------------------------------------------------------------
+USER: "Selector race seams like an code or design problem, not something
+impossible to solve, because the concurrency is the key."
+
+ANSWER: AGREED. The race is an artifact of ONE global selector, not a physics
+limit. [VERIFIED] judge.mjs:210-214 selectNode() does
+PUT /proxies/egress-pool {name} — a single global mihomo selector. Concurrent
+judges overwrite each other's selection, so verdicts get attributed to the
+wrong node (scan.mjs:644-648 warns exactly this). Two clean fixes, either
+removes the race and unlocks real concurrency:
+  (a) per-candidate local proxy endpoint (see NOTE 3), or
+  (b) keep one mihomo but give each judge its own selector group / its own
+      mihomo instance so selection is per-judge, not global.
+With the race gone, judge concurrency can scale to match candidate supply.
+
+--------------------------------------------------------------------------------
+NOTE 3 — Direct-dial judge (a) vs per-judge mihomo (b): which and why
+--------------------------------------------------------------------------------
+USER: "what is difference between '(a) Direct-dial judge' and '(b) Per-judge
+mihomo instance', and if one is better why we build the other one?"
+
+ANSWER — correction first: my earlier "(a) send X-Native-Proxy:
+http://<node-exit>:<port> straight to the broker" was WRONG as written.
+[VERIFIED] validateNativeProxy (main.go:3059-3074) only accepts
+http/https/socks5/socks5h proxy URLs. The egress-pool leaves are raw
+vless/vmess/hy2/trojan endpoints, NOT HTTP proxies, so you cannot hand the
+broker a bare node endpoint. [VERIFIED] judge currently sends the SHARED mihomo
+mixed listener (judge.mjs:129-130 nativeProxy() -> proxyUrlForEnv(options.proxy),
+sent as x-native-proxy at judge.mjs:503). That shared listener is exactly why
+the selector race exists.
+
+The REAL per-candidate path: a local proxy endpoint per candidate.
+[VERIFIED] candidate-mihomo.mjs already builds a per-candidate mihomo in its
+own netns with its own mixedPort (candidate-mihomo.mjs:144) and a host veth
+(:135-136, :171-177). That local mixed port IS an http/socks proxy endpoint.
+[VERIFIED] the broker already reads a per-node proxy: poolNode.Proxy
+(main.go:590 field, main.go:2899-2901 transportFor(lease.node.Proxy)).
+[VERIFIED] BUT lib.mjs canonicalEntry currently STRIPS the proxy field, so the
+pool never carries it today — that strip must be removed for this to work.
+
+Difference:
+  (a) "Direct-dial judge" = judge dials a PER-CANDIDATE local proxy endpoint
+      (the candidate's own mihomo mixed port, or a lightweight per-candidate
+      proxy) and passes it via X-Native-Proxy / pool entry proxy. No global
+      selector. Cheapest, matches the broker's existing per-request exit path.
+  (b) "Per-judge mihomo instance" = spin a full mihomo per judge (netns, veth,
+      Throne mark). Heavier (one mihomo process + netns per concurrent judge),
+      but gives each judge a fully isolated Throne-forced egress and its own
+      selector — strongest isolation, also race-free.
+
+Which is better: (a) for throughput/scale — it is far lighter and reuses the
+broker's native per-request exit routing. (b) only if you need each judge's
+egress Throne-forced in its OWN namespace (strongest isolation / the double-VPN
+mandate). We build (b) only where (a)'s shared-egress assumption is not enough;
+for the harvester's volume target, (a) is the right primary and (b) is the
+isolation fallback. (Both still require the lib.mjs proxy-strip fix.)
+
+--------------------------------------------------------------------------------
+NOTE 4 — Candidate supply, dedupe, exit-IP measurement, unified table
+--------------------------------------------------------------------------------
+USER: "15,761 candidates is thing we have now, getting many many many (10K for
+example) subscription link from github repositorys that provide free VPN and
+free proxy is fast that each subscription gives us so many (for example 1M
+configs), but as the pool getts bigger its better so before we TCP ping them we
+dedupe (an dedupe that we drop the names away, so 2 different names with same
+exact config drops) and then we do the TCP test and before it gose to quata test
+we connect to that and sends a request to cloudflare or something that tells us
+that proxy/vpn exit IP, because having multiple config with same IPs dont gives
+us multiple quata when IP is same, and we cant measure the exit IP by the input
+IP of that vpn/proxy, usually vpns are tunnels so they may have different IPs.
+(it needs that from each config that gets here we save its exit IP with ttl to
+1H so an 429 or something like that drops after sometime, and because we dedupe
+these new config with the table that holds the 429 and active exit IPs we must
+make sure the exit IPs of all 3 (429s that we didnt allowed come to table, 429s
+that gets retry_after (they rate limited when they was inside the pool) and the
+ones that are under use or on ready mode) is inside that table so we dont add an
+new config with same exit IP when it provides nothing to the pool)"
+
+ANSWER: This is the correct pipeline. Facts that support/shape each step:
+
+  * Supply: [VERIFIED] egress-pool currently holds 15,761 nodes;
+    egress-provider.yaml is 22,528 lines. Ingesting ~10K subscription feeds is
+    an ingestion-scale problem, not a selector problem — the pipeline below is
+    what makes big supply usable.
+
+  * Dedupe by config (drop same-exact-config under different names):
+    [VERIFIED] the pool is keyed by "node|model" and selectScanCandidates
+    already dedupes by node name and tracks covered IPs (lib.mjs coveredIps).
+    A config-content dedupe (hash the URI/config, drop identical configs even
+    under different names) is a NEW layer but fits the existing structure.
+
+  * TCP test before quota: [VERIFIED] preFilterConnect (scan.mjs:54) is a TCP
+    CONNECT test. IMPORTANT CORRECTION: [VERIFIED] preFilterConnect takes NO
+    node parameter and scan.mjs:655-657 calls it once per pair against the
+    SINGLE globally-selected exit — it does NOT test each candidate's own
+    endpoint, so today it cannot cull dead candidates per-candidate. It only
+    becomes a real per-candidate cull once each candidate has its own local
+    proxy endpoint (NOTE 3a). Raising its concurrency alone fixes nothing.
+
+  * Exit-IP measurement via Cloudflare/ipify (not input IP): [VERIFIED] judge
+    already measures the real exit IP through the proxy (judge.mjs IP_URL =
+    api.ipify.org, parseExitIp). VPNs are tunnels so input IP != exit IP — the
+    design must measure exit IP by sending a request THROUGH the config, exactly
+    as judge does. This must happen BEFORE the quota test so same-exit-IP
+    configs collapse to one quota unit.
+
+  * Exit-IP TTL 1h + unified table of all 3 IP classes: [VERIFIED] the pool
+    already separates clean/burned/unknown with per-status TTLs
+    (lib.mjs DEFAULT_TTLS: clean 6h, burned 1h, unknown 15min). The user's
+    "1h" matches the burned TTL. The requirement to union ALL exit IPs —
+    (1) 429s never allowed in, (2) 429s with retry_after (rate-limited inside
+    the pool), (3) in-use / ready — into ONE table so a new config with an
+    already-covered exit IP is dropped, is a NEW cross-status exit-IP index.
+    Today coveredIps is computed per-scan from the pool (lib.mjs), but it is
+    NOT a persistent cross-run table that also remembers refused 429s. That
+    persistent unified exit-IP table (with TTLs) is the key new component.
+
+  * retry_after = "don't re-try this IP", not "wait": [VERIFIED] burnQuotaLease
+    (main.go:2641-2653) burns for max(node TTL, retryAfter); for clean entries
+    node TTL is 6h, so a burn can last ~6h, not just retry_after. With 15K+
+    candidates there is always another IP, so the harvester should mark the
+    burned exit-IP do-not-reuse-until <t> and move to a FRESH candidate
+    immediately — never block on reset. [Note: burn duration is max(TTL,
+    retryAfter), so "1h" for refused IPs is a policy choice the unified table
+    must enforce independently of the broker's burn TTL.]
+
+--------------------------------------------------------------------------------
+CORRECTIONS TO MY EARLIER CLAIMS (recorded so they are not repeated)
+--------------------------------------------------------------------------------
+1. "Pool/credential quota is shared across exits" — WRONG per user. Quota is
+   treated as PER-IP. Design toward per-IP burn + harvester volume, NOT a
+   shared-credential ceiling.
+2. "~0 clean IPs/min fill rate" — measured from batches #16-21, which all ran
+   AFTER the 00:38:55Z quota event; NOT a healthy fill rate. The only pre-quota
+   datapoint is batch #1 [VERIFIED]: 00:37:20->00:38:29, judged=19 clean=16
+   burned=0 failed=81 selected=100 => ~16 clean / ~69s ~= 14 clean IPs/min.
+   NOTE: batch #1 ran under the --concurrency 8 restart (limit=100); the
+   earlier concurrency-1 log (00:33-00:37, limit=50) was overwritten, so NO
+   concurrency-1 fill rate is [VERIFIED]. Batches #2-#7 show clean=0-5, but the
+   cause is NOT "credential exhaust" (quota is per-IP, see Correction #1) — it
+   is unmeasured until per-candidate endpoints exist. A true steady-state fill
+   rate needs a post-reset run at high concurrency.
+3. "Direct-dial via bare node endpoint" — WRONG (see NOTE 3): endpoints are not
+   HTTP proxies; the per-candidate path is a local proxy endpoint per candidate.
+4. "Lean on parallel pre-filter to cull dead" — WRONG as-is: pre-filter probes
+   the single global exit, not per-candidate (see NOTE 4). Must be per-candidate
+   endpoint first.
+
+--------------------------------------------------------------------------------
+NOTE 5 — Buffer is not throughput; harvest headroom is mandatory
+--------------------------------------------------------------------------------
+USER: "an quick note, we shouldt relys on big storage of clean IPs, the 1K-3K
+is good, but system must make more that what 500 RPM neededs, i mean this 1K
+3K is just to make sure we have IPs in the hand ready for use so we dont make
+ttft high for scaping an node when that session id is now. but it dont mean that
+an buffer can solve the throughput, no matter of how much we buffer they
+sometimes slowly decays and most importantly if we use more that what gets into
+the pool, pool getts empty (so now we are talking about constant 500 rpms,
+nearly 600 clean IPs an hour, i know at the end of that hour the old thing that
+got 429 will came back and we can use them and its like an loop, but becuase of
+decay its essential to have an system that can make harvest these IPs not just
+loop them, i mean loop helps (thing that got 429 will become useable again) us
+so much, but on a system that constantly must answers 500 RPM things like
+downtime and throttling and... arent allowed at all, so having headroom (on both
+buffers and headroom on rates, because in real usecase usually everything
+happens as worst they can) is way better that getting into problem"
+
+ANSWER: AGREED — this reframes the target from "stockpile" to "sustainable
+production rate + headroom." Facts that shape it:
+
+  * Burn math: [ARITHMETIC] 500 RPM = 30,000 req/hour. At the observed ~40-50
+    req/IP before per-IP 429 (500 RPM run: ~450 attempts / 11 exits ~= 41),
+    that is ~600-750 exits burned/hour. A 1K-3K buffer therefore covers only
+    ~1.3-5 hours of burn — a buffer, NOT a solution. (Not [VERIFIED]: this is
+    arithmetic from observed req/IP, not source-verified.)
+  * Decay/loop: [VERIFIED] burned entries return via TTL (burned TTL 1h,
+    lib.mjs DEFAULT_TTLS), so 429'd IPs do come back — but ONLY after TTL, and
+    decay means some never return cleanly. Looping alone cannot guarantee zero
+    downtime; the harvester must OUT-PRODUCE the burn continuously.
+  * Headroom requirement: production rate must exceed consumption rate with
+    margin (worst-case assumption), on BOTH buffer depth AND rate. If
+    harvest_rate < burn_rate, the pool drains regardless of buffer size.
+  * TTFT guard: the 1K-3K ready pool exists so a session never waits to scrape
+    a fresh node (keeps TTFT low); it is a latency buffer, not a throughput
+    fix. These are two separate subsystems: (a) ready-pool latency buffer,
+    (b) continuous harvester with rate headroom.
+
+  IMPLICATION FOR DESIGN: the harvester is a first-class continuous producer,
+  not a backfill-on-empty job. Sizing must be: harvest_rate >= burn_rate *
+  headroom_factor (headroom_factor > 1, worst-case). Buffer depth (1K-3K) is
+  chosen separately for TTFT, not for throughput survival.
+
+--------------------------------------------------------------------------------
+TARGET (user's stated goal)
+--------------------------------------------------------------------------------
+Hold 500-1000 clean IPs ALWAYS READY to serve a 500 RPM burst; each session ID
+mapped to a DIFFERENT node; rotate node on quota-out. Harvester must be made
+fast/deep enough (dedupe -> per-candidate TCP -> exit-IP measure -> quota) to
+refill to ~3x the minimum continuously. Concurrency is the key; the selector
+race and the per-candidate pre-filter/endpoint gaps are the blockers to solve.
+================================================================================

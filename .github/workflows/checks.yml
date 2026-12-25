@@ -13,10 +13,14 @@ concurrency:
   group: checks-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  GOFLAGS: -mod=readonly
+
 jobs:
   build:
     name: Go ${{ matrix.go }} / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -33,9 +37,36 @@ jobs:
       - name: Build
         run: go build -trimpath ./cmd/opencode2api
 
+  test:
+    name: Tests (Go + Node tools)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Test Go packages
+        run: go test -timeout 10m ./...
+      - name: Build native-free tool
+        run: go build -o /tmp/native-free ./providers/opencode/native-free
+      - name: Reject official-client clean-exit oracle
+        run: |
+          if grep -RInE '/usr/bin/opencode|OFFICIAL_OPENCODE' providers/opencode/clean-exit; then
+            echo 'clean-exit must use the native broker, not the official client' >&2
+            exit 1
+          fi
+      - name: Test Node tools
+        run: node --test --test-timeout=120000 egress-core providers/opencode
+
   format:
     name: Formatting and WebUI syntax
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5

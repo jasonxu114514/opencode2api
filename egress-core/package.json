@@ -1,0 +1,13 @@
+{
+  "name": "egress-core",
+  "version": "0.1.0",
+  "description": "Provider-agnostic proxy/IP harvester, reachability validator, slot manager, and exit scheduler",
+  "type": "module",
+  "license": "GPL-3.0-or-later",
+  "bin": {
+    "egress-core": "./cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test ."
+  }
+}

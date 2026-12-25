@@ -78,6 +78,8 @@ func bunClientHello() *utls.ClientHelloSpec {
 				utls.PKCS1WithSHA384,
 				utls.PSSWithSHA512,
 				utls.PKCS1WithSHA512,
+				utls.SignatureScheme(0x0807),
+				utls.SignatureScheme(0x0603),
 				utls.PKCS1WithSHA1,
 			}},
 			&utls.SCTExtension{},

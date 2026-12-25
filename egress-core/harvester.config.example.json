@@ -1,0 +1,29 @@
+{
+  "state_dir": "/tmp/egress-core-main",
+  "bootstrap_source": "/path/to/Bootstrap.txt",
+  "slots": [2, 3, 4, 5],
+  "concurrency": 32,
+  "direct": false,
+  "shard_slots": true,
+  "urls_per_batch": 4,
+  "loop_sources": true,
+  "status_interval_ms": 3000,
+  "ip_echo_urls": [
+    "https://checkip.amazonaws.com",
+    "https://ipinfo.io/ip",
+    "https://api.ipify.org"
+  ],
+  "probe_targets": [
+    "https://www.gstatic.com/generate_204",
+    "https://checkip.amazonaws.com"
+  ],
+  "stages": {
+    "configs": { "target": 2000, "low_water": 1000 },
+    "live": { "target": 200, "low_water": 150, "concurrency": 32 },
+    "hot": { "target": 50, "low_water": 50, "concurrency": 8 }
+  },
+  "seed_files": [],
+  "subscription_files": [],
+  "config_ttl_ms": 14400000,
+  "live_ttl_ms": 1800000
+}

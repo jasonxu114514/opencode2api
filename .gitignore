@@ -23,3 +23,14 @@ test/
 # Local credentials, deployment backups, and verification artifacts
 .local/
 *.availability.json
+
+# providers/opencode/native-free: built broker binary, local clean pool/state, and logs
+/native-free
+/native-free.exe
+/providers/opencode/native-free/native-free
+/providers/opencode/native-free/native-free.exe
+clean-exit.json
+.clean-exit.json.*.tmp
+native-free*.log
+
+.worktrees/
