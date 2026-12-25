@@ -479,7 +479,7 @@ capacity) and **14×–42× actual** at K=40 (1.1×–3.3× peak), and **56×–
   and `slots = 4,024–4,774`; fresh 500–625/h TTL; inflow 3.55M–13.3M/h
   (56×–209× actual).
 - **K=40 — not reachable today; structurally feasible only for TTL-only
-  after supply scaling.** R=750 fits maxPins and `slots = 1,792`; needs
+  after supply scaling.** R=750 fits maxPins and `slots = 1,774`; needs
   ~14× current config inflow TTL-only (42× churn) and 125–375 fresh cleans/h.
   A full-time 222/s sweep gives ≈113 cleans/h ≈ 450 RPM TTL / ≈150 RPM churn
   *upper bound before considering old-inventory yield*; so sustained 500 RPM
@@ -495,7 +495,7 @@ capacity) and **14×–42× actual** at K=40 (1.1×–3.3× peak), and **56×–
 ### 6.3 Serving, pin, and broker constraints (dependencies, outside this design's code scope)
 
 - Slots required = `R + 1,024` screening workers: K=3 11,024; K=8–10
-  4,024–4,774; K=40 1,792; K=200 1,174 (current 2,048).
+  4,024–4,774; K=40 1,774; K=200 1,174 (current 2,048).
 - `maxPins` must be ≥ R; router `buffer_size: 4096` is below R=10,000 at K=3.
 - Broker `--max-concurrency 64`: serving at 500 RPM needs ~37 average
   concurrent attempts (8.33 req/s × 1.656 attempts/success × 2.67 s mean;
