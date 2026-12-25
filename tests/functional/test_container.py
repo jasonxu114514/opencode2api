@@ -18,6 +18,17 @@ IMAGE = os.environ.get("OPENCODE2API_IMAGE")
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
 
+def publishable_port():
+    """A free port the Docker daemon can also bind (a daemon in WSL/VM can see different reservations)."""
+    for _ in range(50):
+        port = free_port()
+        p = subprocess.run(["docker", "run", "--rm", "-p", f"127.0.0.1:{port}:80", "alpine", "true"],
+                           capture_output=True, text=True, timeout=60)
+        if p.returncode == 0:
+            return port
+    raise AssertionError("no publishable host port found")
+
+
 def docker(*args, check=True, timeout=60):
     p = subprocess.run(["docker", *args], capture_output=True, text=True, timeout=timeout)
     if check and p.returncode != 0:
@@ -96,7 +107,7 @@ class TestContainer(unittest.TestCase):
     def test_seeded_config_serves_traffic_through_published_ports(self):
         mock = Mock(host="0.0.0.0")
         self.addCleanup(mock.close)
-        api, web = free_port(), free_port()
+        api, web = publishable_port(), publishable_port()
         seed = self.seed_file({
             "listen": "0.0.0.0:8080", "server_keys": ["sk-container"], "zen_keys": ["zk-container"], "prefer": "zen",
             "keys_direct": True,
@@ -141,7 +152,7 @@ class TestContainer(unittest.TestCase):
 
     def test_explicit_listen_override_is_honoured(self):
         seed = self.seed_file({"listen": "127.0.0.1:9999", "server_keys": ["a"], "zen_keys": ["z"], "webui": {"enabled": False}})
-        port = free_port()
+        port = publishable_port()
         name, _ = self.run_container(
             "-p", f"127.0.0.1:{port}:7777", "-v", f"{seed}:/run/config/seed.json:ro", volume=self.volume(),
             env={"CONFIG_SEED_PATH": "/run/config/seed.json", "LISTEN_ADDRESS": "0.0.0.0:7777"})

@@ -226,6 +226,23 @@ Ranked by value per hour.
 - **No live credentials of any kind were used.** No Zen or Go key, no OAuth
   token, no WARP registration, no outbound inference call.
 
+## Update: gaps closed in `test_skipped.py`
+
+| ID | Now | Notes |
+| --- | --- | --- |
+| PRO-09 | covered | Needs the anonymous lane **and a second exit**: the failed exit is excluded from the continuation, so with one exit the stream ends with an error (also asserted). The harness uses two local CONNECT proxies. |
+| PRO-10 | covered, 1 known failure | 429 on a title request yields a synthesized title (stream form). The non-streaming form returns `502 unsupported upstream response` on the anonymous lane: the synthesized JSON is passed through the forced-stream collapse (`gateway.go:543`). Marked `expectedFailure`. |
+| PRO-05 | covered | Anthropic `tool_result` and Responses `function_call_output` images reach the Chat upstream; malformed image parts are rejected with 400. |
+| POL-01 | covered | Distinct sessions use every key; one session is sticky. |
+| POL-03 | covered | Abuse 403 is not retried in a loop and the exit is parked; the shape-gate 403 is not treated as abuse. |
+| POL-04 | covered | Needs a model the **live** catalog describes (non-deprecated free model); the tests pick one from `models.opencode.ai` and skip when it is unreachable. The probe endpoint ignores its body and sweeps all automatic models, so tests poll `/api/models/availability`. A 500 does not disable a model; `model_not_found` does; restore re-enables it. |
+| ADM-02 | partial to covered | `PUT /api/account` drops sessions and the old password, `config/reload`, `config/reveal` and unknown-model handling. `POST /api/models/probe` with an unknown model returns 200 with an empty list (it does not reject, unlike restore and manual). |
+| NET-02 | covered | CONNECT-capable mock proxy; live versus dead proxy check, inference through the proxy, proxy credentials never in the config API or logs. |
+
+Also: the anonymous lane is reachable without product changes via `upstream.anonymous`.
+`fault_injection.py` was run three times: `requests=732 alive=True request_panic=0 unexpected_5xx=0`.
+The container suite (3 tests) passes; the harness now picks Docker-publishable ports (WSL/Docker Desktop reservations differ from what Python can bind) and lets the kernel assign the mock port.
+
 ## Reproducing
 
 ```sh

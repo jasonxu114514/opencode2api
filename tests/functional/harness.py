@@ -71,7 +71,7 @@ class Mock:
         self.script = script
         self.requests = []
         self.lock = threading.Lock()
-        self.port = free_port()
+        self.port = 0
         mock = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -147,7 +147,10 @@ class Mock:
             def handle_error(self, request, client_address):
                 pass  # clients (the gateway) legitimately abort connections
 
-        self.server = Server((host, self.port), Handler)
+        # Let the kernel pick the port at bind time: probing a port first and binding it later
+        # races with other listeners (and, behind WSL's localhost relay, poisons the port).
+        self.server = Server((host, 0), Handler)
+        self.port = self.server.server_address[1]
         self.server.daemon_threads = True
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
