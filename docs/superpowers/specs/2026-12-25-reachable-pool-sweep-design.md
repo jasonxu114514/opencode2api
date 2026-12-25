@@ -38,6 +38,21 @@ The user wants:
 5. Reach a **hard target of 500 RPM sustained** (30,000 requests/hour) on the
    OpenCode free tier and anything available on the internet.
 
+**What the pile actually contains:** 4.25M proxy *configs*, not 4.25M distinct
+IPs. ~4.5% of configs are reachable and only ~0.4% resolve to a distinct live
+exit IP (~18.7k distinct exits across the whole pile at 0.44%; many configs
+collapse to the same exit IP). Nothing loadable is thrown away permanently:
+unsupported/poison lines are the only hard drop (mihomo cannot load them);
+every other candidate keeps a retry path (§5.9).
+
+**500 stable IPs vs 500 RPM:** 500 resident clean IPs support only `500 × K`
+req/h, where `K` is the requests one clean exit can serve per quota window
+(~1 h). 500 IPs reach 500 RPM only if `K ≥ 60`; at the observed K≈3 shared-IP
+yield they give ~25 RPM. Required resident clean exits are
+`R = ceil(30,000 / K)` — see §6.0. The 500 RPM target is non-negotiable; the
+gates size the required workstreams (serving capacity, discovery, screening
+concurrency), they do not decide whether to pursue it.
+
 ---
 
 ## 2. Goals / non-goals / anti-goals
@@ -55,8 +70,9 @@ The user wants:
 - G3: Fresh-tail screening and all existing re-test paths keep working
   unchanged; scheduling priority preserved.
 - G4: Crash-safe cursors/state; restart resumes mid-sweep and mid-refetch.
-- G5: Explicit capacity model with measured gates toward the 500 RPM target;
-  no unmeasured scaling claims.
+- G5: Explicit capacity model with measured gates toward the 500 RPM hard
+  target (non-negotiable; gates size workstreams, not pursuit); no unmeasured
+  scaling claims.
 
 **Non-goals**
 - No redesign of the serving router/broker or error contract (503 when no
@@ -423,6 +439,25 @@ multiple processes.
   quota→clean yield (per probe and per distinct exit), clean arrival/h, sweep
   throughput (configs/s), claimErr rate, broker concurrency used by promoter.
 
+### 5.9 No-trash candidate lifecycle / retry ladder
+
+No loadable candidate or live exit is permanently discarded; every non-clean
+state has an explicit retry path:
+
+| Event | Action | Retry path |
+|---|---|---|
+| New config appended | P2 fresh stream, full judge | — |
+| Liveness passes | upsert exit IP; backups stored | refresh at `next_live_check_at` |
+| Quota 200 (clean) | clean pool + reachable pool; quota eligibility suspended | passive router/broker re-admit within 6 h TTL; after expiry/eviction promoter re-probes after 1 h backoff |
+| 429 burned | stays in reachable pool; `burned_until` = Retry-After or 1 h | promoter / `burnQueue` re-test after window |
+| Quota unknown/timeout | stays in pool; `next_quota_check_at` = now + 90 s | `burnQueue` retry (≤2 tries) |
+| Duplicate exit IP | URI added as backup (cap 3) | available if primary fails |
+| Primary liveness fails | try backups sequentially (≤2) | promote first live backup |
+| All configs for exit IP fail liveness | removed from active reachable pool only; URIs remain in `supply.txt` | next inventory sweep + refetch lane re-test it; never permanently trashed |
+| Front of refetch-seen window | re-fetched known config enqueued when unseen | `refetch-seen` rotates (~1M) so old configs re-enter |
+| Sweep EOF | wrap offset to 0; pass++ | every pass re-tests the full inventory |
+| Unsupported/poison line | dropped at ingest (mihomo cannot load) | only re-evaluated if the scheme/parser allowlist expands |
+
 ---
 
 ## 6. Capacity model for the 500 RPM hard target
@@ -443,6 +478,24 @@ Demand **D = 30,000 requests/hour** (500 RPM). Definitions:
   minutes** of 500 RPM accumulated once over a ~5.3 h sweep — not recurring
   supply. Re-sweeps collapse the same exit IPs; V39 indicates old inventory
   yield is far lower than fresh (2,000 dead rechecked → 4 exit IPs, 0 clean).
+
+### 6.0 What "500 stable IPs" means for 500 RPM
+
+500 RPM = 30,000 req/h. A clean exit serves `K` requests per quota window
+(~1 h), so 500 resident clean IPs support `500 × K` req/h:
+
+| K (req/clean exit/h) | Throughput from 500 clean IPs | RPM |
+|---|---|---|
+| 3 (shared public) | 1,500/h | 25 |
+| 40 (home IP) | 20,000/h | 333 |
+| 60 | 30,000/h | 500 |
+| 200 (tier max hypothesis) | 100,000/h | 1,667 |
+
+So **500 resident clean IPs** is a useful interim target (today: 51 clean
+pins, cap 1,024) but reaches 500 RPM only if `K ≥ 60`. Required resident clean
+exits for 500 RPM are `R = ceil(30,000 / K)`: 10,000 (K=3), 3,750 (K=8),
+3,000 (K=10), 750 (K=40), 150 (K=200). Gate 0a measures K; until then, both
+the 500-IP target and the R-based target are tracked.
 
 ### 6.1 Requirement table (planning bands; recompute after Gates 0/1)
 
@@ -467,30 +520,33 @@ requirements are **2.9×–8.6× actual** even at K=200 (0.22×–0.67× peak sl
 capacity) and **14×–42× actual** at K=40 (1.1×–3.3× peak), and **56×–209×**
 (K=8–10) / **186×–556×** (K=3) actual.
 
-### 6.2 Per-K verdict against today's pipeline
+### 6.2 Per-K requirements / path to 500 RPM
 
-- **K=3 — not reachable.** Needs R=10,000 clean pins vs 1,024 maxPins (9.8×)
-  and `slots = R + 1,024 = 11,024` vs 2,048 (5.4×); fresh cleans 1,667–5,000/h
-  vs 13.2/h (126×–379×); config inflow 11.8M–35.5M/h vs 63.8k/h actual
-  (186×–556×); even a full-time 222/s sweep only yields ~113–150 cleans/h
-  (≈680–900 resident TTL / ≈225–300 churn → ~34–45 RPM TTL / ~11–15 RPM
-  churn if old inventory matched fresh yields).
-- **K=8–10 — not reachable.** R=3,000–3,750 still exceeds pins (2.9×–3.7×)
-  and `slots = 4,024–4,774`; fresh 500–625/h TTL; inflow 3.55M–13.3M/h
-  (56×–209× actual).
-- **K=40 — not reachable today; structurally feasible only for TTL-only
-  after supply scaling.** R=750 fits maxPins and `slots = 1,774`; needs
-  ~14× current config inflow TTL-only (42× churn) and 125–375 fresh cleans/h.
-  A full-time 222/s sweep gives ≈113 cleans/h ≈ 450 RPM TTL / ≈150 RPM churn
-  *upper bound before considering old-inventory yield*; so sustained 500 RPM
-  still requires new discovery flow.
-- **K=200 — structurally compatible with current pins/slots/broker** (R=150,
-  `slots = 1,174`), but requires 2.9×–8.6× current config inflow
-  (178–533k/h), 25–75 fresh cleans/h (2×–6×), and the K=200 tier behavior
-  itself is unmeasured.
-- **No K scenario is reachable from today's sustained 63.8k/h config inflow.**
-  New unique-exit supply (discovery + refetch + sweep) is the #1 bottleneck
-  alongside the unmeasured K.
+500 RPM is non-negotiable; each K scenario defines the workstreams required
+against today's capacity. "500 clean IPs" yields the §6.0 RPM only.
+
+- **K=3** — requires R=10,000 clean pins (vs 1,024 maxPins), `slots = 11,024`
+  (vs 2,048), 1,667–5,000 fresh cleans/h (vs 13.2/h), 11.8M–35.5M configs/h
+  (186×–556× today's 63.8k/h inflow); 500 clean IPs give ~25 RPM. Required
+  workstreams: serving-pin/slot scaling (11k+), discovery/source scaling,
+  multi-process screening (single process plateaus ~230/s). A full-time 222/s
+  sweep yields only ~113–150 cleans/h if old inventory matched fresh yields.
+- **K=8–10** — requires R=3,000–3,750 clean pins, `slots = 4,024–4,774`,
+  500–625 fresh cleans/h (TTL), 3.55M–13.3M configs/h (56×–209× today);
+  500 clean IPs give ~67–83 RPM. Same workstreams as K=3 at smaller scale.
+- **K=40** — R=750 fits current maxPins; `slots = 1,774` fits 2,048; needs
+  0.89M–2.66M configs/h (14×–42× today) and 125–375 fresh cleans/h. 500 clean
+  IPs give ~333 RPM; 750 clean IPs give 500 RPM. A full-time 222/s sweep is
+  ~450 RPM TTL / ~150 RPM churn upper bound, so new discovery flow is still
+  required.
+- **K=200** — R=150 and `slots = 1,174` fit today's pins/slots/broker; needs
+  178–533k configs/h (2.9×–8.6× today) and 25–75 fresh cleans/h, plus Gate 0a
+  confirmation of K=200. 500 clean IPs would allow ~1,667 RPM (pool can be
+  smaller).
+- **No scenario is satisfied by today's sustained 63.8k/h inflow.** Closing
+  that gap — new unique-exit supply (discovery + refetch + sweep) and, for
+  K≤10, serving/screening scale-out — is the core of the 500 RPM program, not
+  an optional follow-up.
 
 ### 6.3 Serving, pin, and broker constraints (dependencies, outside this design's code scope)
 
@@ -502,8 +558,8 @@ capacity) and **14×–42× actual** at K=40 (1.1×–3.3× peak), and **56×–
   p95 5–7 s spikes exceed 64), plus promoter probes: at K=3 125–375 worker
   slots / 63–189 concurrent broker calls; K=8–10 38–142 workers / 19–71
   calls; K=40 10–28 workers / 5–14 calls; K=200 ~2–8 workers / 0.4–1.1
-  probes/s. K≤10 is infeasible on broker concurrency alone without a
-  larger/capped probe path.
+  probes/s. K≤10 needs a larger/capped probe path and broker-concurrency
+  headroom (beyond today's 64).
 - Sweep/refresh capacity: a single harvester process plateaus at ~230
   verdicts/s (V5). At 222/s, 4.25M lines ≈ 5.3 h; the §5.4 bounded fairness
   rule under continuous P2–P5 backlog can stretch a pass to ~31.5 h.
@@ -545,11 +601,11 @@ capacity) and **14×–42× actual** at K=40 (1.1×–3.3× peak), and **56×–
   it or only periodic refetch/refresh.
 - **Gate 2 (pool + scope decision)**: after reachable pool + backfill sweep,
   measure pool size, unique live exits/h, clean/h, and re-validate §6.1.
-  Open the follow-on serving-capacity + discovery-scaling design whenever
-  `R > maxPins`, `slots < R + 1,024`, router buffer < R, or broker
-  concurrency (serving + promoter) exceeds 64. This A/B/C design delivers the
-  reachable pool, sweep, refetch, and promoter — prerequisites for the 500
-  RPM program, not the whole program.
+  Open the follow-on serving-capacity + discovery-scaling workstreams
+  whenever `R > maxPins`, `slots < R + 1,024`, router buffer < R, or broker
+  concurrency (serving + promoter) exceeds 64 — required workstreams for the
+  hard 500 RPM target, not optional. This A/B/C design delivers the reachable
+  pool, sweep, refetch, and promoter — prerequisites for the 500 RPM program.
 - **Acceptance (serving benchmark, out of scope to implement here)**: sustain
   500 RPM with zero client-visible 503/429 while the pool never exhausts,
   backed by measured K, sustained config inflow ≥ the table requirement,
@@ -565,9 +621,9 @@ capacity) and **14×–42× actual** at K=40 (1.1×–3.3× peak), and **56×–
   parallel with implementation).
 - Single-process judge plateau (~230 verdicts/s, V5) and claimErr scaling;
   >1,024 concurrent workers needs more slots/processes.
-- Discovery volume: no K scenario is reachable from today's 63.8k/h sustained
-  config inflow; source expansion is a separate required workstream driven by
-  Gates 1–2.
+- Discovery volume: no K scenario is satisfied by today's 63.8k/h sustained
+  config inflow; closing the gap is a required workstream of the 500 RPM
+  program driven by Gates 1–2.
 - Serving capacity (resident clean pin slots, router buffer, broker
   concurrency) is outside this design's code scope; current 2,048 listeners /
   1,024 pins cannot hold R for K≤40.
