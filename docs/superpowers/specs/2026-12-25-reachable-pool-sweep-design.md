@@ -1,0 +1,614 @@
+# Reachable Pool + Inventory Sweep + Refetch Lane — Design
+
+Worktree: `feat/egress-observability`. Date: 2026-12-25.
+Basis: user request (periodic re-testing of the historical config inventory
+into a separate reachable pool, fed alongside fresh supply, to serve a hard
+target of **500 RPM sustained** on OpenCode free tier and internet-available
+free proxies) + measured findings V5, V39, V50–V52 and the 2026-12-23 unified
+supply loop design.
+
+Supersedes the 2026-12-23 anti-goal *"Do not re-fetch or re-screen the entire
+5M supply each cycle."* This design intentionally re-scans the inventory in
+bounded, resumable, low-priority batches and stores liveness-verified exits in
+a reachable pool.
+
+---
+
+## 1. Intent and why
+
+Today the pipeline only screens **new** supply bytes (stream tail), and fresh
+supply is nearly dry: proxy lists and Telegram append 0 fresh, typical fetch
+cycles append 0–264 fresh (occasional hot-slice bursts), and 95.5% of fresh
+configs are dead. Old configs already in `supply.txt` are never re-tested
+automatically, even though free proxies flap and can revive. Meanwhile the
+judge spends a 4 s exit-IP probe on every raw candidate and only ~0.74% reach
+the quota oracle.
+
+The user wants:
+
+1. Periodically (e.g. every ~6 h when capacity allows) walk the historical
+   inventory in small batches, liveness-test everything, and save everything
+   alive into a separate **reachable pool**.
+2. When fresh supply is low, feed quota testing/serving from that already-live
+   pool instead of mostly-dead raw supply.
+3. Keep the reachable pool refreshed and validated so there is a large ready
+   reservoir.
+4. Use **all three lanes** (A: full periodic inventory sweep, B: two-tier TTL
+   reachable pool + quota promoter, C: subscription re-fetch stream) together.
+5. Reach a **hard target of 500 RPM sustained** (30,000 requests/hour) on the
+   OpenCode free tier and anything available on the internet.
+
+---
+
+## 2. Goals / non-goals / anti-goals
+
+**Goals**
+- G1: A persistent `reachable-pool` of unique live exit IPs (URI + backups +
+  liveness/quota metadata), populated by liveness-only testing (no quota
+  calls).
+- G2: Three intake lanes feed the same pool:
+  - A — resumable bulk sweep of `supply.txt`;
+  - B — reachable TTL refresh + quota promoter (turn live entries into clean
+    exits via the existing quota judge);
+  - C — subscription re-fetch lane that liveness-screens re-fetched known
+    snapshot lines with a cooldown, bypassing the append-only hash dedupe.
+- G3: Fresh-tail screening and all existing re-test paths keep working
+  unchanged; scheduling priority preserved.
+- G4: Crash-safe cursors/state; restart resumes mid-sweep and mid-refetch.
+- G5: Explicit capacity model with measured gates toward the 500 RPM target;
+  no unmeasured scaling claims.
+
+**Non-goals**
+- No redesign of the serving router/broker or error contract (503 when no
+  clean exit remains stays). Only the pool it consumes is produced here, and
+  the capacity section states the serving-side dependencies this target
+  creates.
+- No change to quota-judge semantics, anonymous template, or burn policy.
+- No external database server and no new dependencies. The reachable pool may
+  use Node's built-in `node:sqlite` (`DatabaseSync`, verified present in Node
+  v26.15.1); cursors/queues stay in the existing JSON state file.
+- No weakening of liveness/quota checks (liveness-only mode never marks clean).
+
+**Anti-goals**
+- Never spend quota in a liveness-only sweep or refresh.
+- Never place retry/recheck/burnQueue behind fresh supply (the 1,930-entry
+  burnQueue starvation regression documented at `harvester.mjs:1012-1016`).
+- Never let the sweep or refetch lane starve fresh screening, retries, or pin
+  health. Sweep preemption is bounded by the §5.4 rule (at most one batch per
+  stall window, never ahead of P0/P1).
+- Never grow files/indexes without bound (rotation/cooldowns/backpressure).
+- Never declare an exit "clean" from a liveness probe; only a quota 200 does.
+
+---
+
+## 3. Constraints (verified)
+
+Unified live snapshot at **2026-12-25T00:16:08Z** (elapsed 2.645 h since the
+21:37:41Z harvester restart) unless noted:
+
+- **Inventory**: `supply.txt` = 4,246,068 lines / 933,036,815 B (889.8 MiB),
+  append-only, at EOF (`harvester offset 930,796,979`, 99.8% consumed);
+  `links.txt` = 61,565 lines, 49,992 non-ovpn subscription URLs; manual seed
+  11,178 lines. Fresh appends since restart: 168,681 = **63.8k/h** (from
+  `appends.jsonl`; bursts and idle cycles average to this).
+- **Hash logs** (`hash-log.mjs`, rotation at `orderLen > maxEntries`, keeps
+  `floor(maxEntries * 0.9)`; `KEEP_RATIO = 0.9` line 24, rotation lines
+  124–125):
+  - `appended.hashes.bin`: max 5,000,000 (`supply-loop.mjs:339`), 32,234,696 B
+    = 4,029,337 digests (30.74 MiB).
+  - `screened-hashes.bin`: max 2,000,000 (`harvester.mjs:116`), 15,665,544 B
+    = 1,958,193 digests (14.94 MiB). At rotation, 200,001 oldest digests drop
+    (2,000,001 → 1,800,000).
+- **Funnel** (`harvester.log` 00:16:08Z): screened 163,013 → dead 155,695
+  (95.5%), duplicate exit IP 6,088, claimErr 21, quota stage 1,209, distinct
+  exit IPs 589, clean 35, burned 1,124; pins 51 clean (max 1,024); burnQueue
+  486; burned map 476. `harvest-pool.json` 51 clean; `clean-exit.json` 51
+  clean + 22 stale `unknown` entries from Dec 22.
+- **Rates** (small-sample, noisy; planning bands in §6):
+  - live configs `(duplicateIp + quota) / screened` = 4.48%;
+  - unique live exit IPs = 589 / 163,013 = 0.36% of screened (~223/h over
+    2.645 h);
+  - quota probes per distinct exit = 1,209 / 589 = 2.05 (earlier snapshot
+    1.74); clean per quota probe = 35/1,209 = 2.9%; clean per distinct exit =
+    35/589 = 5.9% (earlier 18/571 = 3.2%);
+  - clean arrival = 35 / 2.645 h = **13.2/h** (earlier 8.7/h; Poisson noise
+    from tiny counts);
+  - 9,999 fresh configs judged in 45.0 s = **222 candidates/s** with 985
+    workers (`1024 − 39 pins` at that time; formula `harvester.mjs:826`,
+    claimErr note `:824-825`). **V5:** a single harvester process plateaus at
+    ~230 verdicts/s (1,024 slots: 238/s; 1,536 slots: 207–231/s). More
+    workers/slots in one process do not raise the plateau; >1,024
+    concurrent workers requires multiple processes / more slots.
+- **Quota behavior**:
+  - V50 benchmark: each clean exit served ~2–3 requests before 429 on shared
+    public IPs (31 exits served 90 OKs with 57 internal 429 reroutes).
+  - V51: a 429-burned exit recycles after `Retry-After` (~1 h) while its
+    clean-exit entry is inside its 6 h TTL (`ttlMs = 6h`, `harvester.mjs:594`).
+  - V52: home IP gave 40 requests then 429 with `Retry-After: 3855` (~64 min);
+    anonymous and credential modes share the same IP bucket.
+  - Reset timing varies: V49 observed 429 → 200 recovery in 25–30 min; V52
+    observed 64–72 min refuse windows. The true per-IP allowance and reset
+    model (fixed window vs Retry-After from exhaustion) are unmeasured.
+- **Old-inventory yield is likely worse than fresh**: V39 re-tested 2,000
+  random dead configs → only 4 exit IPs, 0 clean; a 47k-fresh burst → 19 exit
+  IPs → 17 burned, 0 clean. The planning ratios from fresh supply are an
+  upper bound for the historical pile until calibrated (§6 Gate 1).
+- **Existing mechanisms to reuse**:
+  - `harvest-judge.mjs`: exit-IP probe (4 s; 6 s for recheck/burn), exit-IP
+    TTL dedupe map (Map<ip, expiry> lines 141–162; burned Retry-After or 1 h
+    lines 211–216), one broker quota call `POST /v1/chat/completions`
+    (`stream:false`, `X-Native-Proxy`, 200+content=clean, 429=burned,
+    else unknown).
+  - `harvester.mjs` stream loop (order at 987–1111): pin health (30 s) → DNS
+    guard → `retry.txt` (hash-skipped, append/truncate) → `recheck.txt`
+    (destructive: read then `rmSync` before judging, no writer in
+    `egress-core`, no due timer, not hash-skipped; `harvester.mjs:1047-1086`)
+    → due `burnQueue` (in-memory + `state.burnQueue`; `:1088-1109`) → fresh
+    tail.
+  - `listener-manager.mjs`: 2,048 listeners on ports 26000–28047; pins share
+    slots with screening; `claim()` waits up to 15 s (`listener-manager.mjs:321`).
+  - `supply-loop.mjs`: discovery/telegram/proxy-list/fetch/append + spawned
+    harvester. Live systemd unit `/etc/systemd/system/supply-loop.service`
+    ExecStart: `--slots 2048 --port-base 26000 --max-pins 1024 --batch-size
+    10000 --batch-load-cap 4000 --max-workers 1024 --discovery-max-repos 1900
+    --discovery-search-repos 800 --discovery-max-subs 9000
+    --discovery-concurrency 64 --discovery-search-pages 1
+    --discovery-interval 900000 --link-slice 4000 --fetch-concurrency 64
+    --fetch-timeout 8000 --cycle-interval 10000 --hot-interval 120000
+    --telegram-interval 120000 --telegram-concurrency 12`.
+  - State file is `~/.local/state/egress-supply-loop/harvester-state.json`
+    (keys: cursor, waveOffset, burned, offset, burnQueue, pins, updatedAt),
+    not inside `egress-core/`.
+  - Serving-side files referenced only as constraints: router
+    `buffer_size: 4096` (`native-free/router.config.json`); broker
+    `--max-concurrency 64` (systemd unit); clean pool
+    `~/.local/state/native-free/clean-exit.json`.
+  - Node builtins only in `egress-core`; Node v26.15.1 has `node:sqlite`.
+
+---
+
+## 4. Approaches
+
+**A. Full periodic inventory sweep.** Walk `supply.txt` in 10k batches,
+liveness-only, write survivors to the reachable pool. Resumable offset.
+Pros: catches revived old configs, simple. Cons: re-probes ~95% dead configs
+every pass; single-process plateau makes a 4.25M pass ~5.3 h at ~222/s;
+competes with fresh/pins; alone gives no live-pool TTL or quota conversion.
+
+**B. Two-tier TTL pool + quota promoter.** Keep liveness-verified entries in a
+pool keyed by exit IP; refresh them on a TTL; promote quota-eligible entries
+through the existing judge. Pros: effort goes to live proxies; pool stays
+warm; turns live exits into clean exits efficiently. Cons: needs a seed
+source and a sweep to discover revived exits.
+
+**C. Refetch lane.** Pipe re-fetched subscription snapshots into a
+liveness-only queue with a per-digest cooldown, bypassing append-only dedupe.
+Pros: catches configs that reappear in active subscriptions faster than a
+bulk sweep. Cons: snapshots are 200k–750k lines each and mostly overlap;
+must be cooldown-gated so inflow stays bounded.
+
+**Chosen: A + B + C together (user selection).** One reachable pool, three
+intake lanes plus the existing fresh tail:
+- A discovers revived/old live exits across the full accumulated inventory.
+- B keeps live exits fresh and converts quota-eligible ones to clean exits.
+- C gives recently-fetched/reappearing configs a higher-priority liveness path
+  than the bulk sweep.
+- Fresh stream (full judge) remains the primary new-config path.
+
+Why not single approaches: C misses configs whose source link disappeared; A
+alone wastes effort re-probing dead configs and does not keep a live pool; B
+has no seed without A/C.
+
+---
+
+## 5. The design
+
+### 5.1 Components and files
+
+| Piece | Change |
+|---|---|
+| `egress-core/reachable-pool.mjs` (new module) | SQLite-backed store (`reachable-pool.sqlite`, built-in `node:sqlite`) keyed by exit IP; transactional batch upserts; due-selection via indexed `nextLiveCheckAt` / `nextQuotaCheckAt`; backups cap 3; TTL helpers. Pure module for unit tests. SQLite avoids rewriting a 50–150 MB JSON blob per batch at the pool sizes §6 requires. |
+| `egress-core/harvest-judge.mjs` | Add a liveness-only path: exit-IP probe + `livenessSeenIps` dedupe + latency; **no quotaJudge call**. Full judge unchanged; quota path accepts `allowSeenExit` for promoter entries. |
+| `egress-core/harvester.mjs` | Scheduler priority, new lanes (reachable refresh, quota promoter, refetch, sweep), liveness-only verdicts, reachable-pool upserts, extended state, worker-count fix. |
+| `egress-core/supply-loop.mjs` + `fetch-subscriptions.mjs` | Feed Lane C: known (non-appended) fetched lines through a `refetch-seen` hash-log and append unseen lines to `refetch-feed.txt` (bounded; §5.5). |
+| `~/.local/state/egress-supply-loop/harvester-state.json` (existing) | Add `sweep: {offset, pass, passStartedAt, lastCompletedAt}`, `refetch: {offset}`, `reachable: {lastRefreshAt}`. Single-writer atomic persistence. |
+| `~/.local/state/egress-supply-loop/reachable-pool.sqlite` | New reachable pool store (§5.2). |
+
+Defaults chosen by the author (builder may tune):
+
+- Sweep batch: 10,000 lines; refetch drain batch: 2,000–10,000; refresh batch:
+  1,000–2,000; promoter batch: 64–256 with capped concurrency (≤16 in-flight
+  quota calls default).
+- Reachable liveness TTL: 30–60 min (configurable).
+- Max configs per exit IP: 3 (primary + 2 backups).
+- Refetch seen-log maxEntries: ~1,000,000 (rotation to 900k).
+- 4 s liveness probe for the sweep initially; keep 6 s for rechecks/burn.
+- `sweepMaxStallMs`: 10 min (fairness preemption window, §5.4).
+- `cleanRepromoteBackoffMs`: 1 h after clean-entry expiry/eviction (§5.2).
+
+### 5.2 Reachable pool store
+
+SQLite table (logical record fields; column names may be adjusted):
+
+```sql
+CREATE TABLE nodes (
+  exit_ip TEXT PRIMARY KEY,
+  primary_uri TEXT NOT NULL,
+  primary_digest TEXT NOT NULL,
+  primary_protocol TEXT,
+  primary_node TEXT,
+  backups_json TEXT NOT NULL DEFAULT '[]',      -- max 2 backups
+  first_seen_at TEXT,
+  last_live_at TEXT,
+  last_live_latency_ms INTEGER,
+  last_source TEXT,                              -- fresh|sweep|refetch|refresh
+  last_quota_verdict TEXT,                       -- clean|burned|unknown
+  last_quota_at TEXT,
+  retry_after_sec INTEGER,
+  burned_until TEXT,
+  next_live_check_at TEXT,
+  next_quota_check_at TEXT
+);
+CREATE INDEX idx_nodes_next_live ON nodes(next_live_check_at);
+CREATE INDEX idx_nodes_next_quota ON nodes(next_quota_check_at);
+```
+
+Rules:
+- Deduped by exit IP (the quota unit). Backup URIs for the same exit IP are
+  capped at 3 total (primary + 2 backups).
+- **Every full-judge verdict with an exit IP feeds the pool** (P1/P2/P3, fresh
+  and retry alike) via one shared upsert: clean/burned/unknown write
+  `last_quota_*`, `burned_until`, `next_quota_check_at`, timestamps, and
+  backup URIs. Clean pins therefore also exist in the reachable pool; while
+  the clean pool entry is valid, quota eligibility is suspended (no promoter
+  work).
+- A liveness pass updates `last_live_at`, latency, source, and refreshes
+  `next_live_check_at`. If the primary URI fails, try backups sequentially (at
+  most 2 extra probes, only on primary failure) and promote the first live
+  backup; remove the entry only when all configs for the exit IP fail (the
+  URIs remain in `supply.txt` for future sweeps/refetch).
+- `next_quota_check_at` transitions:
+  - never quota-tested → now (eligible for promoter);
+  - burned → `burned_until` (`Retry-After` seconds, default 1 h);
+  - unknown quota error → now + 90 s (matching existing quota-unknown retry);
+  - clean, while the clean entry (`clean-exit.json`/`harvest-pool.json`) is
+    valid → no promoter work; recycling after a serving-side 429 within the
+    6 h clean TTL is **passive** (router/broker re-admission) — do not
+    re-probe;
+  - clean entry expired or evicted → `now + cleanRepromoteBackoffMs` (default
+    1 h), then the promoter re-validates with one quota call (one OK).
+- Atomic per-batch transactions; no full-file rewrite per batch. Memory: do
+  not materialize 50–150k rows in one JSON object; query due rows by index and
+  keep only bounded TTL maps in memory.
+
+### 5.3 Judge modes and dedupe maps
+
+Two distinct seen maps, so pool knowledge never blocks its own quota test:
+
+- **`quotaSeenIps`** — quota gate for the full judge, seeded only from clean
+  pool entries (6 h) and the burned map (`Retry-After`/1 h); short in-flight
+  reservation while `quotaJudge` runs. It is **not** seeded from the reachable
+  pool.
+- **`livenessSeenIps`** — collapse map for liveness passes, seeded from
+  reachable-pool `last_live_at + TTL` plus in-flight reservations; used only
+  by the liveness-only judge and never consulted by the quota gate.
+
+Modes:
+- **Full judge** (existing, unchanged): exit-IP probe → `quotaSeenIps`
+  dedupe/reserve → broker quota call → clean / burned / unknown → pin clean
+  slot, merge `clean-exit.json`, upsert reachable pool.
+- **Promoter quota pass (P3)**: for a reachable-pool entry whose
+  `next_quota_check_at <= now`, claim a slot and run the quota path with
+  `allowSeenExit` for that entry (the entry is already past its own
+  burn/timer checks). The promoter reserves the IP in `quotaSeenIps` (short
+  TTL) while in flight and writes clean/burned/unknown back to the pool and
+  burn map. Promoter concurrency is capped (default ≤16 in-flight; batch
+  64–256) so it cannot monopolize worker slots or broker concurrency ahead of
+  fresh supply.
+- **Liveness-only judge** (new): claim slot → exit-IP probe (`api64.ipify.org`
+  and fallbacks; latency measured) → `livenessSeenIps` dedupe/reserve →
+  verdict `live` / `duplicate-ip` / `dead`, with `exitIp` and `latencyMs`.
+  Releases the slot; **never** calls `/v1/chat/completions`; never marks clean.
+- Duplicate exit IP (liveness): add the URI as a backup in the reachable pool
+  (cap 3) instead of dropping it.
+
+### 5.4 Scheduler priority (preserves existing re-test order)
+
+Batch selection checks in this order; each batch is bounded (10k default) and
+the loop re-checks from P0 after every batch:
+
+- **P0** pin health check (30 s) and DNS guard (existing). Never preempted.
+- **P1** due `retry.txt` → `recheck.txt` → `burnQueue` — **ahead of fresh
+  supply** (same order as today; `harvester.mjs:1012-1016`). Never preempted
+  by lower priorities.
+- **P2** fresh stream batch (tail `supply.txt`, full judge; existing).
+- **P3** reachable quota promoter: entries with `next_quota_check_at <= now`
+  (full judge, capped concurrency). If clean pin count is below target, P3
+  may run ahead of P2, but at most one promoter batch per 4 fresh batches
+  (configurable) so P3 never starves fresh supply.
+- **P4** reachable liveness refresh: entries with `next_live_check_at <= now`
+  (liveness-only).
+- **P5** refetch lane: `refetch-feed.txt` lines (liveness-only, cooldown-gated).
+- **P6** bulk inventory sweep: `supply.txt` from `sweep.offset`
+  (liveness-only, resumable).
+- **Bounded sweep fairness**: while a sweep pass is active and incomplete,
+  P0/P1 stay first; if no P6 batch has run for `sweepMaxStallMs` (default
+  10 min) and P0/P1 have no due work, schedule **one** P6 10k batch ahead of
+  P2–P5. This bounds sweep starvation to one batch per stall window; under
+  continuous P2–P5 saturation a 4.25M pass stretches to roughly 6× the
+  222/s baseline (~31.5 h), so the 6 h cadence target only holds when spare
+  capacity exists. The preemption share is capped (it may not preempt P0/P1
+  and may not take more than one batch per stall window).
+
+Worker-count fix required: replace
+`Math.max(1, Math.min(maxWorkers - pinnedSlots.size, acceptedBatch.length))`
+(`harvester.mjs:826`) with
+`Math.max(1, Math.min(maxWorkers, args.slots - pinnedSlots.size, acceptedBatch.length))`
+(in stream scope the slot count is `args.slots`; `maxWorkers` is already
+clamped by `args.slots` at `harvester.mjs:774`). With the current unit
+(`--max-workers 1024 --max-pins 1024 --slots 2048`), screening workers must
+remain `args.slots − pins` rather than `maxWorkers − pins`, otherwise
+screening drops to ~0 as pins fill. Whether to raise `maxWorkers` above 1,024
+requires the concurrency benchmark (§6), and V5's single-process plateau
+(~230 verdicts/s) means >1,024 workers requires more slots/listeners and/or
+multiple processes.
+
+### 5.5 Lane C — refetch feed
+
+- In `supply-loop.mjs`, after each fetch runs `appendFresh`, take the lines
+  that were **already known** (not newly appended by `appendFresh` in this
+  fetch; new lines are handled once by the P2 fresh stream and are not
+  duplicated into Lane C; newly appended configs are not added to
+  `refetch-seen` so they become eligible on a later re-fetch). Filter with
+  `isSupportedConfigLine`, digest, and check a dedicated `refetch-seen.bin`
+  hash-log (`maxEntries` ~1M). Unseen lines are appended to
+  `refetch-feed.txt` and added to `refetch-seen` at enqueue time; after
+  `refetch-seen` rotates (~1M enqueues), old known configs become eligible
+  again.
+- The harvester skips a refetch line without probing when its digest matches
+  an active reachable-pool primary/backup whose `last_live_at` is within the
+  liveness TTL.
+- `refetch-feed.txt` is bounded: supply-loop enforces a size/line cap
+  (backpressure: skip enqueueing when the file is above cap); the harvester
+  tails it by `refetch.offset` and resets the offset if the file shrinks
+  (same semantics as `supply-tail.mjs`). Rotation/compaction keeps recent
+  unread lines.
+- Harvester drains it in liveness-only mode at P5; survivors upsert into the
+  reachable pool. New configs still go through `appendFresh → supply.txt →
+  fresh stream` (P2). No quota calls in this lane.
+
+### 5.6 Lane A — inventory sweep
+
+- Reads `supply.txt` from `state.sweep.offset` in 10k-line batches, skipping
+  blank/invalid lines (`normalizeConfigLine`/`isSupportedConfigLine`), and
+  runs liveness-only judging.
+- Offset advances only after the batch's reachable-pool updates and state are
+  persisted (crash-safe; restart re-reads the in-flight batch).
+- At EOF: record `lastCompletedAt`, increment `pass`, reset offset to 0 for
+  the next pass when due. No hash-log dependency (this lane intentionally
+  revisits old configs). `livenessSeenIps` TTL is 30–60 min, so across a
+  ~5.3 h pass the same live exit IP can be re-probed 5–10 times; metrics must
+  distinguish unique exits from duplicate probes, and repeated probes of the
+  same IP within the TTL collapse as `duplicate-ip`.
+- Runs when P0–P5 have no work and obeys the §5.4 bounded fairness rule. It
+  never runs ahead of P0/P1.
+
+### 5.7 Persistence and crash safety
+
+- Existing atomic tmp+rename writes for JSON pools/state; SQLite transactions
+  for the reachable pool.
+- **Required commit order** (existing code writes `savePool → saveState →
+  mergeCleanInto → hashLog.persist`; the design requires the new store before
+  cursor advance): commit the batch's `harvest-pool.json` +
+  `reachable-pool.sqlite` transaction + `clean-exit.json` merge **before**
+  advancing `sweep.offset` / `refetch.offset` / `committedOffset` in
+  `harvester-state.json`; hash-log persistence last. Clean results survive a
+  crash via `harvest-pool.json` even if `clean-exit.json` is stale.
+- In-memory dedupe seeding (matching §5.3):
+  - `quotaSeenIps`: clean pool entries (`verifiedAt + ttlMs`) + burned map.
+    **Not** seeded from the reachable pool.
+  - `livenessSeenIps`: reachable pool `last_live_at + liveness TTL` + in-flight
+    reservations.
+- Existing signal handling flushes state before exit.
+
+### 5.8 Metrics
+
+- Periodic log line extending `funnel`: `reachable=size`, `dueRefresh`,
+  `dueQuota`, sweep offset/pass, refetch backlog, lane verdict counters
+  (`sweepLive/Dead/Dup`, `refetchLive/Dead`, `promotedClean/Burned`), unique
+  exits vs duplicate probe counts, sweep yield per 1k lines (live unique
+  exits and clean per screened).
+- Key rates to report: sustained config inflow (fresh appends/h + refetch
+  feed/h + sweep/h), unique live exits/h, reachable pool size/age histogram,
+  quota→clean yield (per probe and per distinct exit), clean arrival/h, sweep
+  throughput (configs/s), claimErr rate, broker concurrency used by promoter.
+
+---
+
+## 6. Capacity model for the 500 RPM hard target
+
+Demand **D = 30,000 requests/hour** (500 RPM). Definitions:
+- `K` = served requests per clean exit per quota window (~1 h);
+- `q` = clean per distinct live exit (planning band **3.2%**; snapshot 35/589
+  = 5.9% and 18/571 = 3.2% earlier, Poisson CI wide ~2–6%);
+- `l` = unique live exits per screened config (planning band **0.44%**;
+  snapshot 589/163,013 = 0.36%);
+- quota probes per distinct exit ≈ **1.74–2.05** observed; `q_probe` ≈ 2.9%
+  snapshot (planning 1.8–3.2%);
+- current sustained config inflow **63.8k/h** (fresh appends; supply at EOF);
+  peak single-process judge rate ~**222–238/s ≈ 800k/h** (V5 plateau ~230/s);
+- entire inventory is a **finite stock**: 4,246,068 lines at `l=0.44%` →
+  ~18.7k unique live exits (upper bound), at `q=3.2%` → ~598 cleans →
+  ~1,794 served requests at K=3 (+~598 positive-probe OKs). That is **~3.6
+  minutes** of 500 RPM accumulated once over a ~5.3 h sweep — not recurring
+  supply. Re-sweeps collapse the same exit IPs; V39 indicates old inventory
+  yield is far lower than fresh (2,000 dead rechecked → 4 exit IPs, 0 clean).
+
+### 6.1 Requirement table (planning bands; recompute after Gates 0/1)
+
+`R = D/K` resident quota-live clean exits; TTL-only fresh = `R/6h`; churn
+fresh ≈ `R/2h` (conservative: V51's ~2 h mean survival included old 48-pin
+eviction; dead-only hazard + 6 h TTL suggests ~3 h mean without cap
+evictions); unique exits/h = fresh/q; probes/h = unique × 1.9; configs/h =
+unique/l. "Pool stock S" = unique live pool entries needed to supply the
+fresh-clean rate at q.
+
+| K (req/clean exit/h) | R resident | Fresh cleans/h TTL / churn | Unique exits/h needed TTL / churn | Quota probes/h TTL / churn | Configs/h TTL / churn | Pool stock S (distinct exits) TTL / churn |
+|---|---|---|---|---|---|---|
+| 3 (shared public, V50) | 10,000 | 1,667 / 5,000 | 52,083 / 156,250 | 90k–104k / 271k–312k | 11.8M / 35.5M | 52k / 156k |
+| 8–10 (unmeasured hypothesis) | 3,000–3,750 | 500–625 / 1,500–1,875 | 15.6k–19.5k / 47k–59k | 27k–39k / 81k–117k | 3.55M–4.44M / 10.65M–13.32M | 15.6k–19.5k / 47k–59k |
+| 40 (one home IP, V52) | 750 | 125 / 375 | 3,906 / 11,719 | 6.8k–7.4k / 20.3k–22.3k | 0.89M / 2.66M | 3.9k / 11.7k |
+| 200 (unmeasured tier max) | 150 | 25 / 75 | 781 / 2,344 | 1.36k–1.5k / 4.1k–4.5k | 178k / 533k | 0.78k / 2.34k |
+
+Configs/s at TTL / churn: K=3 3,289 / 9,864; K=8–10 986–1,233 / 2,959–3,700;
+K=40 247 / 739; K=200 49 / 148.
+Compare to actual sustained 63.8k/h and peak 800k/h: the continuous inflow
+requirements are **2.9×–8.6× actual** even at K=200 (0.22×–0.67× peak slot
+capacity) and **14×–42× actual** at K=40 (1.1×–3.3× peak), and **56×–209×**
+(K=8–10) / **186×–556×** (K=3) actual.
+
+### 6.2 Per-K verdict against today's pipeline
+
+- **K=3 — not reachable.** Needs R=10,000 clean pins vs 1,024 maxPins (9.8×)
+  and `slots = R + 1,024 = 11,024` vs 2,048 (5.4×); fresh cleans 1,667–5,000/h
+  vs 13.2/h (126×–379×); config inflow 11.8M–35.5M/h vs 63.8k/h actual
+  (186×–556×); even a full-time 222/s sweep only yields ~113–150 cleans/h
+  (≈680–900 resident TTL / ≈225–300 churn → ~34–45 RPM TTL / ~11–15 RPM
+  churn if old inventory matched fresh yields).
+- **K=8–10 — not reachable.** R=3,000–3,750 still exceeds pins (2.9×–3.7×)
+  and `slots = 4,024–4,774`; fresh 500–625/h TTL; inflow 3.55M–13.3M/h
+  (56×–209× actual).
+- **K=40 — not reachable today; structurally feasible only for TTL-only
+  after supply scaling.** R=750 fits maxPins and `slots = 1,792`; needs
+  ~14× current config inflow TTL-only (42× churn) and 125–375 fresh cleans/h.
+  A full-time 222/s sweep gives ≈113 cleans/h ≈ 450 RPM TTL / ≈150 RPM churn
+  *upper bound before considering old-inventory yield*; so sustained 500 RPM
+  still requires new discovery flow.
+- **K=200 — structurally compatible with current pins/slots/broker** (R=150,
+  `slots = 1,174`), but requires 2.9×–8.6× current config inflow
+  (178–533k/h), 25–75 fresh cleans/h (2×–6×), and the K=200 tier behavior
+  itself is unmeasured.
+- **No K scenario is reachable from today's sustained 63.8k/h config inflow.**
+  New unique-exit supply (discovery + refetch + sweep) is the #1 bottleneck
+  alongside the unmeasured K.
+
+### 6.3 Serving, pin, and broker constraints (dependencies, outside this design's code scope)
+
+- Slots required = `R + 1,024` screening workers: K=3 11,024; K=8–10
+  4,024–4,774; K=40 1,792; K=200 1,174 (current 2,048).
+- `maxPins` must be ≥ R; router `buffer_size: 4096` is below R=10,000 at K=3.
+- Broker `--max-concurrency 64`: serving at 500 RPM needs ~37 average
+  concurrent attempts (8.33 req/s × 1.656 attempts/success × 2.67 s mean;
+  p95 5–7 s spikes exceed 64), plus promoter probes: at K=3 125–375 worker
+  slots / 63–189 concurrent broker calls; K=8–10 38–142 workers / 19–71
+  calls; K=40 10–28 workers / 5–14 calls; K=200 ~2–8 workers / 0.4–1.1
+  probes/s. K≤10 is infeasible on broker concurrency alone without a
+  larger/capped probe path.
+- Sweep/refresh capacity: a single harvester process plateaus at ~230
+  verdicts/s (V5). At 222/s, 4.25M lines ≈ 5.3 h; the §5.4 bounded fairness
+  rule under continuous P2–P5 backlog can stretch a pass to ~31.5 h.
+  `livenessSeenIps` TTL 30–60 min means a 5.3 h pass re-probes the same live
+  exit IPs 5–10 times unless dedupe TTL is aligned to pass length.
+- Pool size for K=3–10 is S=15.6k–156k entries, plus liveness refresh load
+  S/TTL (18.7k at 30 min = 37k probes/h ≈ 10/s; 52k–156k = 104k–312k/h ≈
+  29–87/s), consuming a large share of the ~230/s plateau. This is why the
+  pool store must be SQLite, not a rewritten JSON blob.
+- Quota probe cost: only positive probes consume quota (one OK per fresh
+  clean: +1,667/h TTL or +5,000/h churn at K=3 = +5.6%/+16.7% over 30k
+  served; +1.7–6.3% at K=8–10; +0.4–1.3% at K=40; ≤0.25% at K=200). Keep
+  clean-origin exits on **passive** router/broker re-admission within the 6 h
+  TTL; do not re-probe after serving-side 429s (re-probing adds ~+33% OK cost
+  at K=3); promoter re-validates only when a clean entry expires/evicts.
+- `R = D/K` is a lower bound: if the reset window adds Retry-After time
+  (`(W + RetryAfter)/W`, up to ~2.1× for 60 min + 64 min), R and fresh rates
+  scale up accordingly. V49 saw 25–30 min recovery vs V52 64–72 min windows —
+  measure both.
+
+### 6.4 Measurement gates
+
+- **Gate 0a (quota model — Phase 0, runs in parallel with core A/B/C
+  implementation; does not block building)**: on ≥10 fresh exits (new clean
+  verdicts from the live pipeline) plus any unshared egress available (home
+  IP, IPv6 exits, newly discovered proxies), send requests sequentially at a
+  low rate over ≥2 quota windows until 429; record requests-per-IP,
+  `Retry-After`, reset timing, and duty-cycle factor. This sets K and the
+  10–60× sizing swing.
+- **Gate 0b (concurrency/probe cost)**: benchmark 256/512/1,024 workers at
+  fixed slots/pins; add slots/ports or multiple harvester processes to test
+  >1,024 workers (single process plateaus ~230/s per V5) and record
+  throughput + claimErr (known ~3% at 1,536 workers / 41 pins). Compare
+  2 s vs 4 s liveness probe timeouts for false-dead rate.
+- **Gate 1 (inventory yield calibration)**: sweep the first 100k lines of
+  `supply.txt` and measure unique live exits/1k and clean/1k before assuming
+  `l=0.44%`/`q=3.2%` for old inventory (V39 suggests old yield is much
+  lower). Gate decides whether a full inventory pass at 6 h cadence is worth
+  it or only periodic refetch/refresh.
+- **Gate 2 (pool + scope decision)**: after reachable pool + backfill sweep,
+  measure pool size, unique live exits/h, clean/h, and re-validate §6.1.
+  Open the follow-on serving-capacity + discovery-scaling design whenever
+  `R > maxPins`, `slots < R + 1,024`, router buffer < R, or broker
+  concurrency (serving + promoter) exceeds 64. This A/B/C design delivers the
+  reachable pool, sweep, refetch, and promoter — prerequisites for the 500
+  RPM program, not the whole program.
+- **Acceptance (serving benchmark, out of scope to implement here)**: sustain
+  500 RPM with zero client-visible 503/429 while the pool never exhausts,
+  backed by measured K, sustained config inflow ≥ the table requirement,
+  measured sweep/fresh clean yields, `R ≤ maxPins`, `slots ≥ R + 1,024`, and
+  broker concurrency headroom.
+
+---
+
+## 7. Risks / open questions
+
+- `K` (requests per clean exit per window) and the reset model are unmeasured;
+  the capacity table branches 10–60× on it. Gate 0a must run first (in
+  parallel with implementation).
+- Single-process judge plateau (~230 verdicts/s, V5) and claimErr scaling;
+  >1,024 concurrent workers needs more slots/processes.
+- Discovery volume: no K scenario is reachable from today's 63.8k/h sustained
+  config inflow; source expansion is a separate required workstream driven by
+  Gates 1–2.
+- Serving capacity (resident clean pin slots, router buffer, broker
+  concurrency) is outside this design's code scope; current 2,048 listeners /
+  1,024 pins cannot hold R for K≤40.
+- Pool size S=15.6k–156k entries at K=3–10; SQLite storage and liveness
+  refresh load (29–87 probes/s) consume meaningful probe capacity.
+- Old-inventory yield may be far below fresh (V39); the 4.25M pile is a
+  finite one-shot stock (~598 cleans at planning q), not recurring supply.
+- Storage/IO of refetch feed and sweep progress must stay bounded; file
+  rotation/backpressure is builder detail.
+- Clean-exit legacy quirks (pin restore re-stamping `verifiedAt` without quota
+  re-check; 22 stale unknown entries in `clean-exit.json`) are pre-existing
+  and out of scope, but the reachable pool must not inherit them and the 6 h
+  recycle clock must align with quota state.
+
+---
+
+## 8. What is left to the builder
+
+- Exact module boundaries/flag names/defaults (`--reachable-pool`,
+  `--sweep-batch`, `--reachable-ttl`, `--refetch-feed`, `--sweep-max-stall-ms`,
+  `--clean-repromote-backoff-ms`, etc.), SQLite schema/index/transaction
+  details, and test-first implementation.
+- Refetch feed rotation/compaction and enqueue cap mechanics.
+- Probe-timeout tuning, concurrency benchmark harness (Gate 0b), and
+  multi-process/more-slots experiment for >1,024 workers.
+- Gate 0a quota-measurement procedure and Gate 1 sweep-yield calibration.
+- Promoting/demoting rules between reachable pool, clean pool, and burn map
+  (must stay consistent with the existing `seenExitIps`/burned TTL logic and
+  the two-map split in §5.3).
+- Schedule cadence configuration (sweep pass target, refresh TTL, promoter
+  target clean pin count and concurrency caps) and metrics format.
+
+---
+
+## 9. Related documents
+
+- `docs/superpowers/specs/2026-12-23-unified-supply-loop-design.md` — current
+  stream supply loop (this design supersedes its "no full re-scan" anti-goal;
+  note its §3 is stale for current ports/flags — cite the live systemd unit).
+- `docs/EGRESS-CLEAN-IP-FINDINGS.md` — V5 (single-process ~230/s plateau),
+  V39 (old dead-inventory yield, source saturation), V50 (100 RPM benchmark,
+  2–3 req/exit), V51 (steady-state sizing, TTL/churn), V52 (anonymous tier,
+  caps removed).
+- `docs/diagrams/egress-ip-pipeline.html` — pipeline dataflow diagram.
