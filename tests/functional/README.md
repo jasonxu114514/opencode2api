@@ -23,3 +23,9 @@ Notes:
 - Not covered here (need live endpoints or Linux privileges): WARP registration and
   exit failover, SOCKS/HTTP proxy health, OAuth device flow and token refresh, and
   Bun TLS fingerprinting.
+
+`test_prs.py` holds feature tests for open upstream PRs (hidden models, model fallback,
+stream budget, gateway hardening, error-body bound, Responses custom tool history,
+Cloudflare client IP). They fail on a tree without the feature by design. Run with
+`tests/functional/run.sh test_prs`. For PR branches cut from an older base, set
+`OPENCODE2API_DROP_FIELDS=keys_direct` so the harness config is accepted.

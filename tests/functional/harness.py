@@ -18,10 +18,24 @@ BIN = os.environ.get("OPENCODE2API_BIN", "opencode2api")
 EXPECTED_VERSION = os.environ.get("OPENCODE2API_VERSION", "test")
 
 
+_used_ports = set()
+
+
 def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    # Stay below the ephemeral range: a port from bind(0) can be taken by an outgoing
+    # connection of the gateway before it binds its listener ("address already in use").
+    import random
+    while True:
+        port = random.randint(12000, 30000)
+        if port in _used_ports:
+            continue
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+        _used_ports.add(port)
+        return port
 
 
 def chat_json(model="mock-model", content="hello"):
@@ -109,6 +123,17 @@ class Mock:
                             time.sleep(spec["frame_delay"])
                     self.wfile.write(b"0\r\n\r\n")
                     return
+                if spec.get("stall_body"):
+                    # headers + a few body bytes, then silence (an upstream that wedges mid-error-body)
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", "100000")
+                    self.end_headers()
+                    self.wfile.write(b'{"error":')
+                    self.wfile.flush()
+                    time.sleep(spec["stall_body"])
+                    self.close_connection = True
+                    return
                 data = json.dumps(spec.get("json", {})).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
@@ -172,7 +197,8 @@ def http_request(addr, method, path, headers=None, body=None, timeout=15):
 
 
 class Gateway:
-    def __init__(self, mock=None, config=None, zen_keys=("zk-primary",), server_keys=("sk-test",), raw_config=None, workdir=None):
+    def __init__(self, mock=None, config=None, zen_keys=("zk-primary",), server_keys=("sk-test",), raw_config=None, workdir=None, args=()):
+        self.args = list(args)
         self.mock = mock
         self.dir = workdir or tempfile.mkdtemp(prefix="o2a-")
         self.owns_dir = workdir is None
@@ -203,6 +229,13 @@ class Gateway:
                     cfg[k].update(v)
                 else:
                     cfg[k] = v
+            # Older bases may not know newer fields: OPENCODE2API_DROP_FIELDS=keys_direct,a.b
+            for path in filter(None, os.environ.get("OPENCODE2API_DROP_FIELDS", "").split(",")):
+                node = cfg
+                *parents, leaf = path.split(".")
+                for p in parents:
+                    node = node.get(p, {})
+                node.pop(leaf, None)
             self.raw_config = json.dumps(cfg)
 
     def write_config(self):
@@ -213,7 +246,7 @@ class Gateway:
         if not os.path.exists(self.config_path):
             self.write_config()
         self.log = open(self.log_path, "ab")
-        self.proc = subprocess.Popen([BIN, "-config", self.config_path], stdout=self.log, stderr=subprocess.STDOUT, cwd=self.dir)
+        self.proc = subprocess.Popen([BIN, "-config", self.config_path, *self.args], stdout=self.log, stderr=subprocess.STDOUT, cwd=self.dir)
         if wait:
             self.wait_ready()
         return self
