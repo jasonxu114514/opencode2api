@@ -1,7 +1,7 @@
 # Functional tests
 
 Black-box tests that drive the compiled `opencode2api` binary against scriptable
-mock upstreams. Python standard library only (Python 3.9+; Node for the i18n check).
+mock upstreams. Python standard library only (Python 3; Node for the i18n check).
 
 | Suite | Command | Needs |
 | --- | --- | --- |
