@@ -13,6 +13,9 @@ Pass a test id to run a subset, e.g. `tests/functional/run.sh test_functional.Te
 Test ids follow the functional test plan: `CFG-*` configuration, `PRO-*` protocol
 bridging, `POL-*` key pool, `ADM-*` admin API and WebUI, `TEL-*` telemetry.
 
+See [SKIPPED.md](SKIPPED.md) for the cases the plan lists that these suites do not
+prove, why each one is open, and what closing it needs.
+
 Notes:
 
 - The OpenCode capability catalog is a fixed https URL and cannot be mocked, so the
