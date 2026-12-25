@@ -100,9 +100,11 @@ concurrency), they do not decide whether to pursue it.
   burnQueue starvation regression documented at `harvester.mjs:1012-1016`).
 - Never run the heavy bulk sweep as a periodic steady-state task, and never let
   it (or the refetch lane) starve fresh screening, retries, or pin health.
-  Steady-state loop excludes bulk scanning; auto-triggered bulk runs only with
-  a capped worker share and never ahead of P0/P1 (bootstrap/forced full runs
-  may use full capacity when serving is idle).
+  Steady-state loop excludes bulk scanning when no request is active; an
+  auto-triggered bulk request gets a bounded batch-slot share (1 bulk batch
+  per 3 completed higher-priority batches, never preempting an in-flight
+  batch) and never runs ahead of P0/P1 (bootstrap/forced `--full` may use all
+  capacity when serving is idle).
 - Never grow files/indexes without bound (rotation/cooldowns/backpressure).
 - Never declare an exit "clean" from a liveness probe; only a quota 200 does.
 
@@ -257,9 +259,11 @@ Defaults chosen by the author (builder may tune):
 - Bulk trigger defaults: `--bulk-auto` on; `cleanLowWater` = 25% of target
   clean pins (minimum 50), sustained `lowForMs` = 5 min with no due promoter
   work; `poolFloor` = 100 live exits (or 2× hourly clean demand once K is
-  measured); `bulkCooldownMs` = 7 days; auto-triggered share = 25% of workers
-  (or idle slots); manual `--force` bypasses cooldown and `--full` uses all
-  non-pinned workers.
+  measured); `bulkCooldownMs` = 7 days; auto-triggered batch-slot interleave
+  `--bulk-share 0.25` (1 bulk batch per 3 completed higher-priority batches,
+  never preempting an in-flight batch); manual `--force` bypasses cooldown and
+  `--full` bypasses the interleave cap (continuous bulk whenever P0/P1 are
+  idle); auto-triggered bulk never depends on "idle slots".
 - `cleanRepromoteBackoffMs`: 1 h after clean-entry expiry/eviction (§5.2).
 
 ### 5.2 Reachable pool store
@@ -366,14 +370,17 @@ the loop re-checks from P0 after every batch:
   (liveness-only).
 - **P5** refetch lane: `refetch-feed.txt` lines (liveness-only, cooldown-gated).
 
-**Bulk sweep (on-demand only; not part of the steady-state P0–P5 list):**
-runs only while a bulk request is active (§5.6). It never preempts P0–P5.
-Auto-triggered bulk runs use `--bulk-share` (default 25% of workers, or only
-idle slots) so normal pool maintenance and serving continue; an explicit
-bootstrap/forced full run (`bulk-sweep.mjs request --force --full`, or
-`bulk-sweep.mjs once` before serving starts) may use all non-pinned workers
-when serving pressure is low. There is no scheduled/recurring full-inventory
-scan in steady state.
+**Bulk sweep (on-demand only; not part of the steady-state P0–P5 priority
+list):** runs only while a bulk request is active (§5.6). To guarantee an
+auto-triggered bulk pass makes progress even when P2–P5 queues are
+continuously non-empty, the scheduler interleaves **one bulk batch after every
+3 completed higher-priority (P2–P5) batches** (`--bulk-share 0.25`; batching
+is sequential, so it never preempts an in-flight batch). P0 pin health/DNS
+and P1 due retry/recheck/burnQueue checks still run first at every batch
+boundary; a P1-only batch does not count toward the 3. A manual/bootstrap
+`--full` run bypasses the interleave cap and runs bulk batches whenever P0/P1
+are idle. There is no scheduled/recurring full-inventory scan when no request
+is active.
 
 Worker-count fix required: replace
 `Math.max(1, Math.min(maxWorkers - pinnedSlots.size, acceptedBatch.length))`
@@ -452,14 +459,17 @@ Mechanics:
 - cooldown: no auto-trigger within `bulkCooldownMs` (default 7 days) of
   `lastCompletedAt`; a manual `--force` bypasses the cooldown;
 - one bulk pass at a time (request is idempotent);
-- resource guardrails: auto-triggered runs use `--bulk-share` (default 25% of
-  workers, or idle slots) so they never halve serving/refill capacity; manual
-  `--full` (bootstrap/low-traffic) may use all non-pinned slots.
+- resource guardrails: auto-triggered requests are **batch-slot interleaved**:
+  one bulk batch per 3 completed higher-priority (P2–P5) batches
+  (`--bulk-share 0.25`), never preempting an in-flight batch and never
+  counting a P1-only retry batch toward the three. P0/P1 checks still run at
+  every batch boundary. Manual/bootstrap `--full` bypasses the interleave cap
+  (runs whenever P0/P1 are idle). No dependency on "idle slots".
 
 **Scheduling:** bulk batches are not part of the steady-state P0–P5 priority
-list (§5.4). An active bulk request uses only its configured worker share
-after P0–P5 work; it never preempts pin health, retries, burn re-tests, fresh
-supply, refresh, or promoter work.
+list (§5.4), but an active auto-triggered request gets the bounded 1-per-3
+batch-slot share above, so low-pool triggers make guaranteed progress without
+starving fresh supply, refresh, promoter, retries, or pin health.
 
 ### 5.7 Persistence and crash safety
 
@@ -616,13 +626,14 @@ against today's capacity. "500 clean IPs" yields the §6.0 RPM only.
   headroom (beyond today's 64).
 - Bulk/refresh capacity: a single harvester process plateaus at ~230
   verdicts/s (V5). At 222/s, the one-time 4.25M bootstrap bulk pass ≈ 5.3 h
-  full-time (manual `--full` / `once`). Steady state has **no** bulk load:
-  its probe budget goes to fresh stream, reachable refresh (S/TTL), promoter,
-  and refetch. Auto-triggered bulk runs at ≤25% share (≈55/s at the plateau),
-  so pool maintenance/serving continue; manual `--force --full` is reserved
-  for bootstrap or low-traffic periods. `livenessSeenIps` TTL 30–60 min means
-  a 5.3 h bulk pass re-probes the same live exit IPs 5–10 times unless dedupe
-  TTL is aligned to pass length.
+  full-time (manual `--full` / `once`). Steady state has **no scheduled bulk
+  load**: its probe budget goes to fresh stream, reachable refresh (S/TTL),
+  promoter, and refetch. When an auto-triggered bulk request is active, it
+  interleaves at most 1 bulk batch per 3 higher-priority batches (≈25% of
+  batch slots, ≈55/s at the plateau), so pool maintenance/serving continue;
+  manual `--force --full` is reserved for bootstrap or low-traffic periods.
+  `livenessSeenIps` TTL 30–60 min means a 5.3 h bulk pass re-probes the same
+  live exit IPs 5–10 times unless dedupe TTL is aligned to pass length.
 - Pool size for K=3–10 is S=15.6k–156k entries, plus liveness refresh load
   S/TTL (18.7k at 30 min = 37k probes/h ≈ 10/s; 52k–156k = 104k–312k/h ≈
   29–87/s), consuming a large share of the ~230/s plateau. This is why the
@@ -695,7 +706,8 @@ against today's capacity. "500 clean IPs" yields the §6.0 RPM only.
 - On-demand bulk trigger tuning: thresholds (`cleanLowWater`, `poolFloor`),
   `lowForMs`, and the 7-day `bulkCooldownMs` must balance "re-run when low"
   against heavy resource use; manual `--force` is the override. Auto-triggered
-  bulk runs at ≤25% worker share so they cannot starve serving/refill.
+  bulk is interleaved at 1 batch per 3 higher-priority batches (never
+  preempting in-flight work) so it cannot starve serving/refill.
 - Storage/IO of refetch feed and bulk progress must stay bounded; file
   rotation/backpressure is builder detail.
 - Clean-exit legacy quirks (pin restore re-stamping `verifiedAt` without quota
