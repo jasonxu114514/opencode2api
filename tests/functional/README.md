@@ -29,3 +29,6 @@ stream budget, gateway hardening, error-body bound, Responses custom tool histor
 Cloudflare client IP). They fail on a tree without the feature by design. Run with
 `tests/functional/run.sh test_prs`. For PR branches cut from an older base, set
 `OPENCODE2API_DROP_FIELDS=keys_direct` so the harness config is accepted.
+
+`test_live.py` (Tier 3) talks to the real Zen/Go upstream: `OPENCODE_LIVE_KEY=<key> tests/functional/run.sh test_live`.
+It skips without the variable, skips on an exhausted free quota, and never writes the key anywhere but the gateway's temp config.
