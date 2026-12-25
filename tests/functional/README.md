@@ -1,0 +1,22 @@
+# Functional tests
+
+Black-box tests that drive the compiled `opencode2api` binary against scriptable
+mock upstreams. Python standard library only (Python 3.9+; Node for the i18n check).
+
+| Suite | Command | Needs |
+| --- | --- | --- |
+| Tier 1 – gateway, admin API, WebUI | `tests/functional/run.sh` (`RACE=1` for a `-race` build) | Go, Python 3 |
+| Tier 2 – Docker image and entrypoint | `tests/functional/run_container.sh` | Docker |
+
+Pass a test id to run a subset, e.g. `tests/functional/run.sh test_functional.TestPool`.
+
+Test ids follow the functional test plan: `CFG-*` configuration, `PRO-*` protocol
+bridging, `POL-*` key pool, `ADM-*` admin API and WebUI, `TEL-*` telemetry.
+
+Notes:
+
+- The OpenCode capability catalog is a fixed https URL and cannot be mocked, so the
+  harness serves mock models through the `models.protocols` override instead.
+- Not covered here (need live endpoints or Linux privileges): WARP registration and
+  exit failover, SOCKS/HTTP proxy health, OAuth device flow and token refresh, and
+  Bun TLS fingerprinting.
