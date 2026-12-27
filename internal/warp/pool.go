@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -290,15 +291,34 @@ func (p *Pool) desiredLocked() int {
 }
 
 func (p *Pool) Acquire(ctx context.Context) (*Lease, error) {
+	return p.acquire(ctx, "")
+}
+
+// AcquireAffinity is Acquire with session affinity: the same affinity key
+// hashes to the same starting exit, so a conversation stays on one WARP
+// egress instead of spreading across the pool (and spreading any
+// session-scoped 429s over every exit). Penalized exits are skipped
+// forward as usual; an empty affinity keeps round-robin.
+func (p *Pool) AcquireAffinity(ctx context.Context, affinity string) (*Lease, error) {
+	return p.acquire(ctx, affinity)
+}
+
+func (p *Pool) acquire(ctx context.Context, affinity string) (*Lease, error) {
 	for {
 		p.mu.Lock()
 		if p.closed {
 			p.mu.Unlock()
 			return nil, ErrClosed
 		}
+		start := p.next
+		if affinity != "" && len(p.active) > 0 {
+			hash := fnv.New64a()
+			_, _ = hash.Write([]byte(affinity))
+			start = int(hash.Sum64() % uint64(len(p.active)))
+		}
 		for attempts := 0; attempts < len(p.active); attempts++ {
-			index := p.next % len(p.active)
-			p.next = (p.next + 1) % len(p.active)
+			index := (start + attempts) % len(p.active)
+			p.next = (index + 1) % len(p.active)
 			active := p.active[index]
 			if active.addRef() {
 				p.inflight++

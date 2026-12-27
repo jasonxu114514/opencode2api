@@ -166,7 +166,7 @@ func warpFailReason(err error) string {
 // that releases the exit when closed. The egress label is returned for
 // telemetry ("warp:<public address>").
 func (g *Gateway) doWARPAttempt(ctx context.Context, req *http.Request, baseURL, model string, firstEventTimeout time.Duration) (*http.Response, string, error) {
-	lease, err := g.warp.Acquire(ctx)
+	lease, err := g.warp.AcquireAffinity(ctx, req.Header.Get("x-opencode-session"))
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, "", ctx.Err()
