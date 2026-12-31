@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"opencode2api/internal/config"
 	"opencode2api/internal/httpx"
 	"opencode2api/internal/identity"
+	"opencode2api/internal/oauth"
 )
 
 // quotaWindow is one subscription-wide quota window as the Go plan reports it:
@@ -54,7 +56,7 @@ type quotaCacheEntry struct {
 //
 // The first-party endpoint returns subscription-wide percentages, not balances
 // for individual models. Never infer model dollars or sum keys' shared quotas.
-// Reference: anomalyco/opencode packages/console/app/src/routes/zen/go/v1/usage.ts
+// Reference: anomalyco/opencode packages/core/src/usage-limits.ts (GoUsage).
 func decodeQuota(reader io.Reader) (map[string]quotaWindow, error) {
 	var body struct {
 		Usage map[string]struct {
@@ -122,8 +124,12 @@ func refreshQuota(ctx context.Context, endpoint, key string, previous quotaCache
 	now := time.Now().UTC()
 	account := previous.Account
 	account.ID, account.Display = config.Fingerprint(key), config.MaskValue(key)
-	account.CheckedAt = now
 	windows, err := fetchQuota(ctx, endpoint, key)
+	return quotaResult(account, now, windows, err)
+}
+
+func quotaResult(account quotaAccount, now time.Time, windows map[string]quotaWindow, err error) quotaCacheEntry {
+	account.CheckedAt = now
 	if err != nil {
 		account.Status, account.Error = "unavailable", err.Error()
 		if account.FetchedAt != nil {
@@ -136,35 +142,71 @@ func refreshQuota(ctx context.Context, endpoint, key string, previous quotaCache
 	return quotaCacheEntry{Account: account, Expires: now.Add(60 * time.Second)}
 }
 
-// handleModelQuotas reports the shared Go plan quota per Go key and the models
-// the plan can serve. The upstream is queried per key, at most four at a time,
-// and a key's answer is cached for a minute (15 seconds after a failure), so
-// several open tabs share one round of queries. The cache is rebuilt from the
-// keys configured for this request, so entries of removed or changed keys do
-// not survive.
-func (a *Server) handleModelQuotas(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
-	cfg := a.manager.Config()
-	endpoint := strings.TrimRight(cfg.Upstream.Go, "/") + "/v1/usage"
-	accounts := make([]quotaAccount, len(cfg.GoKeys))
-	if connection := cfg.GoOAuth; connection != nil {
-		accounts = []quotaAccount{{
-			ID:      config.Fingerprint(connection.Credential.AccountID + "\x00" + connection.Credential.OrganizationID),
-			Display: "Go OAuth", Status: "unavailable", CheckedAt: time.Now().UTC(),
-			Error: "OpenCode 未提供已验证的 OAuth 订阅额度接口，额度保持未知。",
-		}}
-		endpoint = ""
+type quotaRuntime interface {
+	Config() config.Config
+	ResolveOAuth(context.Context, ...config.Tier) (*oauth.Connection, error)
+}
+
+// readOAuthQuota uses the runtime's existing refresh path, never a saved
+// manual key. A concurrent account switch must not populate the old cache.
+func (a *Server) readOAuthQuota(ctx context.Context, runtime quotaRuntime, expected oauth.Credential) (map[string]quotaWindow, error) {
+	current, err := runtime.ResolveOAuth(ctx, config.TierGo)
+	if err != nil {
+		return nil, errors.New("无法刷新 Go OAuth 授权，请检查登录状态")
 	}
-	// Coalesce refreshes from multiple browser tabs; at most four upstream
-	// queries run at a time.
+	credential := current.Credential
+	if credential.AccountID != expected.AccountID || credential.OrganizationID != expected.OrganizationID {
+		return nil, errors.New("Go OAuth 工作区已变更，请刷新额度")
+	}
+	body, err := a.oauthClient.GoUsage(ctx, credential)
+	if err != nil {
+		var failure *oauth.OAuthError
+		if errors.As(err, &failure) {
+			switch failure.Code {
+			case "access_denied":
+				return nil, errors.New("当前工作区未开通 Go 或无权读取套餐额度")
+			case "rate_limited":
+				return nil, errors.New("额度查询过于频繁，请稍后刷新")
+			case "unauthorized", "expired_token", "invalid_grant", "sso_required":
+				return nil, errors.New("Go OAuth 授权已失效，请重新登录")
+			}
+		}
+		return nil, errors.New("暂时无法读取 Go OAuth 套餐额度，请稍后刷新")
+	}
+	return decodeQuota(bytes.NewReader(body))
+}
+
+// quotaAccounts serializes refreshes across tabs. A connected Go account
+// always shadows manual Go keys, including on failures and during re-login.
+func (a *Server) quotaAccounts(ctx context.Context, runtime quotaRuntime) ([]quotaAccount, string, string) {
 	a.quotaMu.Lock()
-	if a.quotaCache == nil {
-		a.quotaCache = map[string]quotaCacheEntry{}
+	defer a.quotaMu.Unlock()
+	cfg := runtime.Config()
+	if connection := cfg.GoOAuth; connection != nil {
+		const note = "Go OAuth 额度来自当前工作区的共享套餐，不查询手动 Go Key 或按量计费余额。"
+		credential := connection.Credential
+		id := config.Fingerprint(credential.AccountID + "\x00" + credential.OrganizationID)
+		cacheID := "go-oauth:" + id
+		entry := a.quotaCache[cacheID]
+		now := time.Now().UTC()
+		if connection.NeedsLogin || credential.OrganizationID == "" || credential.AccountID == "" {
+			a.quotaCache = nil
+			return []quotaAccount{{ID: id, Display: "Go OAuth", Status: "unavailable", CheckedAt: now,
+				Error: "请重新登录 Go OAuth 并选择已订阅的工作区"}}, "", note
+		}
+		if !now.Before(entry.Expires) {
+			account := entry.Account
+			account.ID, account.Display = id, "Go OAuth"
+			windows, err := a.readOAuthQuota(ctx, runtime, credential)
+			entry = quotaResult(account, now, windows, err)
+			a.quotaCache = map[string]quotaCacheEntry{cacheID: entry}
+		}
+		// The WebUI uses an empty source to distinguish OAuth from manual keys.
+		return []quotaAccount{entry.Account}, "", note
 	}
+	endpoint := strings.TrimRight(cfg.Upstream.Go, "/") + "/v1/usage"
 	keys := cfg.GoKeys
-	if cfg.GoOAuth != nil {
-		keys = nil
-	}
+	accounts := make([]quotaAccount, len(keys))
 	entries := make([]quotaCacheEntry, len(keys))
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 4)
@@ -181,11 +223,11 @@ func (a *Server) handleModelQuotas(w http.ResponseWriter, r *http.Request) {
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
-			case <-r.Context().Done():
+			case <-ctx.Done():
 				entries[i] = previous
 				return
 			}
-			entries[i] = refreshQuota(r.Context(), endpoint, key, previous)
+			entries[i] = refreshQuota(ctx, endpoint, key, previous)
 		}(i, key, previous)
 	}
 	wg.Wait()
@@ -195,7 +237,12 @@ func (a *Server) handleModelQuotas(w http.ResponseWriter, r *http.Request) {
 		accounts[i] = entries[i].Account
 	}
 	a.quotaCache = cache
-	a.quotaMu.Unlock()
+	return accounts, endpoint, "OpenCode 返回套餐共享额度，未提供逐模型独立余额；多个 Go Key 可能属于同一套餐，不能相加。百分比由上游取整。"
+}
+
+func (a *Server) handleModelQuotas(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	accounts, endpoint, note := a.quotaAccounts(r.Context(), a.manager)
 	all, _ := a.manager.DebugModels()
 	type modelView struct {
 		ID       string `json:"id"`
@@ -207,10 +254,6 @@ func (a *Server) handleModelQuotas(w http.ResponseWriter, r *http.Request) {
 			protocol := model.NativeProtocols[config.TierGo]
 			models = append(models, modelView{ID: model.Model, Protocol: string(protocol)})
 		}
-	}
-	note := "OpenCode 返回套餐共享额度，未提供逐模型独立余额；多个 Go Key 可能属于同一套餐，不能相加。百分比由上游取整。"
-	if cfg.GoOAuth != nil {
-		note = "OAuth 订阅使用官方 Go 推理路由；未提供已验证的订阅额度接口，不查询手动 Go Key 或按量计费余额。"
 	}
 	httpx.WriteJSON(w, 200, map[string]any{
 		"models": models, "accounts": accounts, "scope": "shared_subscription", "source": endpoint,

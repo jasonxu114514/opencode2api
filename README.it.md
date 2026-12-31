@@ -228,7 +228,7 @@ Da **Modelli e quota** avvia un login Device OAuth. Apri personalmente l'URL uff
 
 | Connessione | Ambito e limiti |
 | --- | --- |
-| Go OAuth | Solo rotte ufficiali dell'abbonamento Go; quota sconosciuta. |
+| Go OAuth | Solo rotte ufficiali Go. Mostra la quota condivisa del workspace selezionato quando disponibile. |
 | Zen OAuth | Console PAYG che consuma credits del workspace; conferma esplicita prima dell'avvio, saldo sconosciuto. |
 
 Login in attesa, credenziali, rinnovi e disconnessioni Go e Zen sono separati. Nascondere o lasciare la pagina interrompe il polling; tornando si può riprendere un login non scaduto. Il logout annulla i login in attesa della sessione senza rimuovere le connessioni completate. Annullare un login non disconnette l'account già salvato.
@@ -243,7 +243,7 @@ L'implementazione segue le versioni sorgente upstream elencate nella guida. È u
 
 La pagina delle chiavi crea, rinomina, abilita, disabilita ed elimina le chiavi locali. Quelle generate contengono 192 bit casuali. Le chiavi personalizzate ammettono 16–256 lettere, cifre, `.`, `_`, `-`; i nomi 1–80 caratteri, fino a 200 chiavi e almeno una abilitata. Le modifiche valgono subito per nuove richieste. Non ci sono permessi per modello, limiti di spesa o scadenze per chiave.
 
-La quota delle chiavi Go manuali deriva da `/v1/usage` dell'upstream Go configurato: finestre condivise mobili, settimanali e mensili, non saldi per modello. Più chiavi possono condividere la stessa quota, quindi non sommare le percentuali. Cache: 60 secondi sui successi, 15 sugli errori; i dati precedenti sono segnalati come obsoleti. Quota/credits OAuth restano sconosciuti e non vengono dedotti da chiavi manuali o richieste riuscite.
+La quota delle chiavi Go manuali deriva da `/v1/usage` dell'upstream Go configurato: finestre condivise mobili, settimanali e mensili, non saldi per modello. Più chiavi possono condividere la stessa quota, quindi non sommare le percentuali. Cache: 60 secondi sui successi, 15 sugli errori; i dati precedenti sono segnalati come obsoleti. Go OAuth legge la quota del workspace selezionato dal servizio Go ufficiale. Il saldo dei crediti Zen resta sconosciuto.
 
 Gli alias `sota` e `sweet` usano modelli Go sui tre endpoint dei messaggi, anche in streaming. Ogni gruppo ha un modello corrente condiviso dal servizio: rimane dopo un successo e avanza dopo un errore. SOTA contiene `deepseek-v4.1-flash`, `glm-5.3`, `grok-4.6`, `kimi-k3`, `qwen3.8-max`; Sweet raccoglie gli altri modelli Go idonei. La disponibilità effettiva dipende dal rilevamento. Modifica alias, ordine e timeout del primo output in `/#rotation`.
 

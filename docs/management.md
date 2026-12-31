@@ -117,7 +117,7 @@ Routing boundaries:
 - Once OAuth is selected, only that tier serves the request. Go authorization failure, quota exhaustion, 429, or other errors do not automatically switch to Zen PAYG, manual keys, or anonymous access.
 - Manual `go_keys`/`zen_keys` remain saved but are not fallback routes while the corresponding OAuth connection exists, including when a new login is needed or no usable route is available.
 - Disconnecting removes only the corresponding local connection, without revoking the official session or affecting the other plan. Manual models for that tier are then rediscovered; routing is not guessed while discovery is pending. With anonymous access disabled, the last remaining upstream credential cannot be disconnected until another key/connection is configured.
-- OAuth subscription allowance and credits are currently unknown. Manual-key quota, model counts, and successful requests are not used to infer them.
+- Go sign-in requests fresh Console configuration. If no supported Go routes are returned, check the selected workspace and its subscription. Zen credit balances remain unknown.
 
 The implementation references fixed upstream source snapshots: Go [v2 `4617210822bdbb31e5749751afbfb4584ccedac8`](https://github.com/anomalyco/opencode/tree/4617210822bdbb31e5749751afbfb4584ccedac8) and [dev `7745079647b65036fe142e09ccd8623b25be1878`](https://github.com/anomalyco/opencode/tree/7745079647b65036fe142e09ccd8623b25be1878), and Console/PAYG [dev `03d848f7b8d71d31d3e56f2abd8b337efbc1bc32`](https://github.com/anomalyco/opencode/tree/03d848f7b8d71d31d3e56f2abd8b337efbc1bc32). Source compatibility does not establish successful live authorization or inference. Changes to upstream permissions, workspaces, or configuration formats may require signing in again or updating the implementation.
 
@@ -129,9 +129,9 @@ The implementation references fixed upstream source snapshots: Go [v2 `461721082
 - Several keys may share one subscription; their allowances must not be added. Percentage precision is determined by the upstream.
 - Successful results cache for 60 seconds, failures for 15. Failures retain previous successful data and label it stale; without history, quota is unknown.
 - While visible, the page polls every 60 seconds. Hiding or leaving it stops periodic queries. Manual refresh also respects the server cache.
-- When Go OAuth is connected, manual Go-key data is not reused. OAuth allowance and Zen credits remain unknown.
+- Go OAuth reads the three windows from `https://opencode.ai/zen/go/v1/usage` for the signed-in workspace. It never queries manual keys or the configured Go upstream for OAuth quota. Missing readings stay unknown.
 
-The format follows the [upstream usage implementation](https://github.com/anomalyco/opencode/blob/dev/packages/console/app/src/routes/zen/go/v1/usage.ts). This is not a promise of a stable public interface. Format changes produce unknown/error states rather than invented balances.
+The format follows the [upstream usage implementation](https://github.com/anomalyco/opencode/blob/dev/packages/core/src/usage-limits.ts). This is not a promise of a stable public interface. Format changes produce unknown/error states rather than invented balances.
 
 Free-model availability is learned from real requests by default. Only explicit model-not-found/retired evidence can disable a model. Statuses 401, 403, 429, generic 4xx/5xx, timeouts, transport errors, and malformed replies alone do not establish retirement. Manual restore keeps a model routable and excludes it from automatic probes until automatic control is restored.
 

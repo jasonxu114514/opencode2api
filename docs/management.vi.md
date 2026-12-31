@@ -111,7 +111,7 @@ Giới hạn định tuyến:
 - Sau khi chọn OAuth, chỉ dùng tier đó. Go mất hiệu lực, hết hạn mức, nhận 429 hoặc gặp lỗi khác sẽ không tự chuyển sang Zen PAYG, key thủ công hay kênh ẩn danh.
 - `go_keys`/`zen_keys` thủ công vẫn được giữ nhưng không làm dự phòng khi OAuth tương ứng tồn tại, kể cả khi cần đăng nhập lại hoặc không có định tuyến khả dụng.
 - Ngắt kết nối chỉ xóa kết nối cục bộ tương ứng, không thu hồi phiên chính thức và không ảnh hưởng kết nối còn lại. Sau đó, gateway khám phá lại mô hình thủ công của tier đó và từ chối đoán định tuyến khi quá trình chưa xong. Khi ẩn danh tắt, không thể ngắt thông tin xác thực thượng nguồn duy nhất còn lại; cần cấu hình key/kết nối khác trước.
-- Dung lượng thuê bao OAuth và credits hiện chưa biết; không dùng lại hạn mức của key thủ công hoặc suy ra từ số mô hình hay yêu cầu thành công.
+- Khi đăng nhập Go, hệ thống yêu cầu Console trả về cấu hình mới nhất. Nếu không có tuyến Go được hỗ trợ, hãy kiểm tra workspace đã chọn và gói đăng ký. Số dư credits Zen vẫn chưa biết.
 
 Triển khai tham chiếu các snapshot mã nguồn cố định: Go dùng [v2 `4617210822bdbb31e5749751afbfb4584ccedac8`](https://github.com/anomalyco/opencode/tree/4617210822bdbb31e5749751afbfb4584ccedac8) và [dev `7745079647b65036fe142e09ccd8623b25be1878`](https://github.com/anomalyco/opencode/tree/7745079647b65036fe142e09ccd8623b25be1878); Console/PAYG dùng [dev `03d848f7b8d71d31d3e56f2abd8b337efbc1bc32`](https://github.com/anomalyco/opencode/tree/03d848f7b8d71d31d3e56f2abd8b337efbc1bc32). Tương thích mã nguồn không có nghĩa đã xác minh cấp quyền và suy luận thực tế. Khi quyền, workspace hoặc định dạng cấu hình thượng nguồn thay đổi, có thể cần đăng nhập lại hoặc cập nhật triển khai.
 
@@ -123,9 +123,9 @@ Triển khai tham chiếu các snapshot mã nguồn cố định: Go dùng [v2 `
 - Nhiều key có thể dùng chung gói, nên không được cộng các giá trị. Độ chính xác phần trăm do thượng nguồn quyết định.
 - Lưu cache thành công 60 giây, thất bại 15 giây. Khi thất bại, giữ giá trị thành công gần nhất và đánh dấu là lịch sử; nếu không có lịch sử thì hiển thị chưa biết.
 - Trang truy vấn mỗi 60 giây khi đang hiển thị; dừng truy vấn định kỳ khi bị ẩn hoặc rời trang. Làm mới thủ công cũng chịu giới hạn cache.
-- Khi có Go OAuth, không mượn dữ liệu của key Go thủ công; hạn mức OAuth và credits Zen vẫn là chưa biết.
+- Go OAuth đọc ba cửa sổ hạn mức của workspace đã chọn từ `https://opencode.ai/zen/go/v1/usage`. Truy vấn không dùng key Go thủ công hoặc upstream tùy chỉnh. Dữ liệu thiếu vẫn hiển thị là chưa biết.
 
-Định dạng hạn mức dựa trên [mã nguồn usage thượng nguồn](https://github.com/anomalyco/opencode/blob/dev/packages/console/app/src/routes/zen/go/v1/usage.ts). Đây không phải cam kết về một API công khai ổn định. Nếu định dạng thay đổi, trang báo chưa biết/bất thường và không tự tạo số dư.
+Định dạng hạn mức dựa trên [mã nguồn usage thượng nguồn](https://github.com/anomalyco/opencode/blob/dev/packages/core/src/usage-limits.ts). Đây không phải cam kết về một API công khai ổn định. Nếu định dạng thay đổi, trang báo chưa biết/bất thường và không tự tạo số dư.
 
 Tính khả dụng miễn phí mặc định lấy từ yêu cầu thực. Chỉ lỗi rõ ràng rằng mô hình không tồn tại/đã bị gỡ mới có thể vô hiệu hóa mô hình. Riêng 401, 403, 429, 4xx/5xx thông thường, hết thời gian chờ, lỗi kết nối và phản hồi sai định dạng không chứng minh mô hình bị gỡ. Khôi phục thủ công giữ mô hình có thể định tuyến và đưa mô hình ra khỏi thăm dò tự động; chỉ lập lịch lại sau khi bật lại điều khiển tự động.
 

@@ -39,7 +39,13 @@ func (client *Client) DiscoverForPlan(ctx context.Context, credential Credential
 	if err := credential.Validate(); err != nil {
 		return nil, err
 	}
-	body, err := client.request(ctx, http.MethodGet, "/api/v2/config", nil, &credential)
+	path := "/api/v2/config"
+	if plan == PlanGo {
+		// Console's cached config can predate a Go subscription. Request a
+		// fresh snapshot once at device sign-in, not on every quota read.
+		path += "?fresh=true"
+	}
+	body, err := client.request(ctx, http.MethodGet, path, nil, &credential)
 	if err != nil {
 		return nil, err
 	}
@@ -129,6 +135,11 @@ func normalizeBaseForPlan(raw string, wireProtocol protocol.Protocol, plan Plan)
 		return "", false
 	}
 	path := strings.TrimRight(parsed.Path, "/")
+	// OpenCode still publishes /zen/go as an alias for the Go endpoint.
+	// Keep the exact plan root; protocol.Path appends /v1/... once.
+	if plan == PlanGo && (path == "/zen/go" || path == "/zen/go/v1") {
+		return "https://opencode.ai/zen/go", true
+	}
 	root := "/inference/go"
 	if plan == PlanZen {
 		if path == "/zen" || path == "/zen/v1" {
