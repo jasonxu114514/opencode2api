@@ -228,7 +228,7 @@ Từ **Mô hình và hạn mức**, bắt đầu Device OAuth. Tự mở URL xá
 
 | Kết nối | Phạm vi và giới hạn |
 | --- | --- |
-| Go OAuth | Chỉ tuyến gói Go chính thức; hạn mức hiển thị chưa biết. |
+| Go OAuth | Chỉ dùng tuyến Go chính thức. Hiển thị hạn mức dùng chung của workspace đã chọn khi có dữ liệu. |
 | Zen OAuth | Console PAYG tiêu hao credits workspace; phải xác nhận rõ trước khi bắt đầu, số dư chưa biết. |
 
 Go và Zen tách riêng phiên đăng nhập chờ, thông tin xác thực, làm mới và ngắt kết nối. Ẩn/rời trang dừng thăm dò; quay lại có thể tiếp tục đăng nhập chưa hết hạn. Đăng xuất quản trị hủy đăng nhập chờ của phiên nhưng giữ kết nối hoàn tất. Hủy đăng nhập chờ không ngắt tài khoản đã lưu.
@@ -243,7 +243,7 @@ Triển khai dựa trên ảnh chụp mã nguồn upstream liệt kê trong hư�
 
 Trang key hỗ trợ tạo, đặt tên, bật, tắt, xóa. Key sinh tự động có 192 bit ngẫu nhiên. Key tự đặt dài 16–256 ký tự chữ, số, `.`, `_`, `-`; tên dài 1–80 ký tự, tối đa 200 key, ít nhất một key bật. Thay đổi áp dụng ngay cho yêu cầu mới. Chưa có quyền mô hình, trần chi tiêu hay ngày hết hạn riêng theo key.
 
-Hạn mức key Go thủ công lấy từ `/v1/usage` trên upstream Go đã cấu hình: phần trăm cửa sổ dùng chung theo chu kỳ trượt/tuần/tháng, không phải số dư từng mô hình. Nhiều key có thể dùng chung gói, không cộng phần trăm. Thành công cache 60 giây, lỗi 15 giây; dữ liệu trước đó được đánh dấu cũ. Hạn mức/credits OAuth chưa biết và không suy từ key thủ công hay yêu cầu thành công.
+Hạn mức key Go thủ công lấy từ `/v1/usage` trên upstream Go đã cấu hình: phần trăm cửa sổ dùng chung theo chu kỳ trượt/tuần/tháng, không phải số dư từng mô hình. Nhiều key có thể dùng chung gói, không cộng phần trăm. Thành công cache 60 giây, lỗi 15 giây; dữ liệu trước đó được đánh dấu cũ. Go OAuth đọc hạn mức của workspace đã chọn từ dịch vụ Go chính thức. Số dư credits Zen vẫn chưa biết.
 
 Bí danh `sota`, `sweet` dùng mô hình Go tại ba endpoint tin nhắn, kể cả streaming. Mỗi nhóm có mô hình hiện tại dùng chung toàn dịch vụ: giữ sau thành công, tiến khi lỗi. SOTA gồm `deepseek-v4.1-flash`, `glm-5.3`, `grok-4.6`, `kimi-k3`, `qwen3.8-max`; Sweet thu thập các mô hình Go phù hợp còn lại. Khả dụng thực tế theo kết quả khám phá. Sửa bí danh, thứ tự, timeout đầu ra đầu tiên tại `/#rotation`.
 

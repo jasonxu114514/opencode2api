@@ -116,7 +116,7 @@ Key、代理、上游、超时、模型、偏好、reasoning 和日志设置热�
 - 选定 OAuth 后只使用该 Tier。Go 授权失效、额度耗尽、429 或其他错误不会自动转入 Zen PAYG、手动 Key 或匿名通道。
 - 手动 `go_keys`/`zen_keys` 保留，但对应 OAuth 存在期间不作备用，即使需要重新登录或没有可用路由也如此。
 - 断开仅移除对应本地连接，不撤销官方 Session、不影响另一连接；随后重新发现该 Tier 的手动模型，发现未完成时拒绝猜测路由。匿名关闭时，不能断开唯一剩余上游凭证，需先配置其他 Key/连接。
-- OAuth 订阅余量和 credits 当前未知，不复用手动 Key 额度，不根据模型数量或成功请求推算。
+- Go 登录时向 Console 请求最新配置。若仍无支持的 Go 路由，请核对所选工作区及其订阅。Zen credits 余额仍显示未知。
 
 实现参考固定源码快照：Go 的 [v2 `4617210822bdbb31e5749751afbfb4584ccedac8`](https://github.com/anomalyco/opencode/tree/4617210822bdbb31e5749751afbfb4584ccedac8)、[dev `7745079647b65036fe142e09ccd8623b25be1878`](https://github.com/anomalyco/opencode/tree/7745079647b65036fe142e09ccd8623b25be1878)，Console/PAYG 的 [dev `03d848f7b8d71d31d3e56f2abd8b337efbc1bc32`](https://github.com/anomalyco/opencode/tree/03d848f7b8d71d31d3e56f2abd8b337efbc1bc32)。源码兼容不等于真实授权和推理已验证；上游权限、工作区或配置格式改变时，可能需要重登或更新实现。
 
@@ -128,9 +128,9 @@ Key、代理、上游、超时、模型、偏好、reasoning 和日志设置热�
 - 多个 Key 可能共用套餐，不能相加。百分比精度由上游决定。
 - 成功缓存 60 秒，失败 15 秒；失败保留上次成功值并标记历史，没有历史则未知。
 - 页面显示时每 60 秒查询；隐藏或离开时停止周期查询。手动刷新也受缓存限制。
-- Go OAuth 存在时不借用手动 Go Key 数据；OAuth 额度和 Zen credits 保持未知。
+- Go OAuth 从 `https://opencode.ai/zen/go/v1/usage` 读取所选工作区的三个额度窗口。查询不使用手动 Go Key 或自定义 Go 上游，无法获取时显示未知。
 
-额度格式依据[上游 usage 源码](https://github.com/anomalyco/opencode/blob/dev/packages/console/app/src/routes/zen/go/v1/usage.ts)。这不是稳定公开接口的保证，格式改变会报告未知/异常，不虚构余额。
+额度格式依据[上游 usage 源码](https://github.com/anomalyco/opencode/blob/dev/packages/core/src/usage-limits.ts)。这不是稳定公开接口的保证，格式改变会报告未知/异常，不虚构余额。
 
 免费可用性默认来自真实请求。明确的模型不存在/下架错误才可禁用；401、403、429、普通 4xx/5xx、超时、连接错误和畸形响应不能单独证明模型下架。手动恢复保持模型可路由并退出自动探测，恢复自动控制后才重新排程。
 

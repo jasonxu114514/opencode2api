@@ -111,7 +111,7 @@ Limiti dell'instradamento:
 - Una volta selezionato OAuth viene usato soltanto quel tier. Autorizzazione Go scaduta, quota esaurita, 429 o altri errori non causano un ripiego automatico su Zen PAYG, chiavi manuali o canale anonimo.
 - `go_keys`/`zen_keys` manuali sono conservate ma non fungono da riserva finché esiste l'OAuth corrispondente, anche se occorre un nuovo login o non sono disponibili rotte.
 - La disconnessione rimuove soltanto la connessione locale corrispondente, senza revocare la sessione ufficiale o influire sull'altra connessione. Seguono un nuovo rilevamento dei modelli manuali di quel tier e il rifiuto di dedurre rotte finché il rilevamento non è concluso. Con accesso anonimo disabilitato non puoi scollegare l'unica credenziale upstream rimasta: configura prima un'altra chiave/connessione.
-- Quota residua OAuth dell'abbonamento e credits sono attualmente sconosciuti. Non vengono riutilizzate le quote delle chiavi manuali né dedotte disponibilità dal numero di modelli o dalle richieste riuscite.
+- Al login Go viene richiesta la configurazione aggiornata della Console. Se non ci sono rotte Go supportate, controlla il workspace selezionato e il suo abbonamento. Il saldo dei crediti Zen resta sconosciuto.
 
 L'implementazione si basa su snapshot del sorgente fissati: per Go, [v2 `4617210822bdbb31e5749751afbfb4584ccedac8`](https://github.com/anomalyco/opencode/tree/4617210822bdbb31e5749751afbfb4584ccedac8) e [dev `7745079647b65036fe142e09ccd8623b25be1878`](https://github.com/anomalyco/opencode/tree/7745079647b65036fe142e09ccd8623b25be1878); per Console/PAYG, [dev `03d848f7b8d71d31d3e56f2abd8b337efbc1bc32`](https://github.com/anomalyco/opencode/tree/03d848f7b8d71d31d3e56f2abd8b337efbc1bc32). La compatibilità del sorgente non certifica autorizzazione e inferenza reali. Cambiamenti di permessi, workspace o formato upstream possono richiedere un nuovo login o un aggiornamento dell'implementazione.
 
@@ -123,9 +123,9 @@ L'implementazione si basa su snapshot del sorgente fissati: per Go, [v2 `4617210
 - Più chiavi possono condividere lo stesso piano: le quote non si sommano. La precisione delle percentuali dipende dall'upstream.
 - I successi restano in cache 60 secondi, gli errori 15. In caso di errore si conserva l'ultimo valore riuscito, segnalato come storico; senza dati precedenti la quota resta sconosciuta.
 - La pagina interroga ogni 60 secondi mentre è visibile; il polling periodico si ferma quando viene nascosta o abbandonata. Anche l'aggiornamento manuale rispetta la cache.
-- Se esiste Go OAuth non vengono presi in prestito i dati delle chiavi Go manuali; quota OAuth e credits Zen restano sconosciuti.
+- Go OAuth legge le tre finestre del workspace selezionato da `https://opencode.ai/zen/go/v1/usage`. La richiesta non usa chiavi Go manuali o upstream personalizzati. I dati mancanti restano sconosciuti.
 
-Il formato della quota segue il [sorgente usage upstream](https://github.com/anomalyco/opencode/blob/dev/packages/console/app/src/routes/zen/go/v1/usage.ts). Non è una garanzia di interfaccia pubblica stabile: un cambiamento di formato produce uno stato sconosciuto/errore, senza inventare saldi.
+Il formato della quota segue il [sorgente usage upstream](https://github.com/anomalyco/opencode/blob/dev/packages/core/src/usage-limits.ts). Non è una garanzia di interfaccia pubblica stabile: un cambiamento di formato produce uno stato sconosciuto/errore, senza inventare saldi.
 
 La disponibilità dei modelli gratuiti deriva normalmente dalle richieste reali. Solo errori espliciti di modello inesistente o ritirato possono disabilitarlo; 401, 403, 429, errori generici 4xx/5xx, timeout, problemi di connessione e risposte malformate non bastano a dimostrare un ritiro. Il ripristino manuale mantiene il modello instradabile e lo esclude dai test automatici; la pianificazione riprende soltanto tornando al controllo automatico.
 

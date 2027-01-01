@@ -98,7 +98,7 @@ func (err *OAuthError) Error() string {
 	case "sso_required":
 		return "OpenCode workspace requires a new SSO sign-in"
 	case "no_go_oauth":
-		return "OpenCode did not provide a supported Go OAuth route"
+		return "OpenCode did not provide a supported Go OAuth route for this workspace. Check the workspace and its Go subscription"
 	case "no_zen_oauth":
 		return "OpenCode did not provide a supported Zen OAuth pay-as-you-go route"
 	case "invalid_plan":
@@ -313,6 +313,23 @@ func (client *Client) exchange(ctx context.Context, payload map[string]string) (
 }
 
 func (client *Client) request(ctx context.Context, method, path string, payload any, credential *Credential) ([]byte, error) {
+	return client.send(ctx, method, ConsoleURL+path, payload, credential, "x-org-id")
+}
+
+// GoUsage follows OpenCode's readGo in packages/core/src/usage-limits.ts.
+// The inference service uses a different workspace header from Console.
+// Never send an OAuth token to a configurable manual-key upstream.
+func (client *Client) GoUsage(ctx context.Context, credential Credential) ([]byte, error) {
+	if err := credential.Validate(); err != nil {
+		return nil, err
+	}
+	if credential.OrganizationID == "" {
+		return nil, &OAuthError{Code: "invalid_credential"}
+	}
+	return client.send(ctx, http.MethodGet, "https://opencode.ai/zen/go/v1/usage", nil, &credential, "x-opencode-org-id")
+}
+
+func (client *Client) send(ctx context.Context, method, endpoint string, payload any, credential *Credential, orgHeader string) ([]byte, error) {
 	requestCtx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 	var input io.Reader
@@ -323,7 +340,7 @@ func (client *Client) request(ctx context.Context, method, path string, payload 
 		}
 		input = bytes.NewReader(encoded)
 	}
-	request, err := http.NewRequestWithContext(requestCtx, method, ConsoleURL+path, input)
+	request, err := http.NewRequestWithContext(requestCtx, method, endpoint, input)
 	if err != nil {
 		return nil, &OAuthError{Code: "connection_failed"}
 	}
@@ -335,7 +352,7 @@ func (client *Client) request(ctx context.Context, method, path string, payload 
 	if credential != nil {
 		request.Header.Set("Authorization", "Bearer "+credential.AccessToken)
 		if credential.OrganizationID != "" {
-			request.Header.Set("x-org-id", credential.OrganizationID)
+			request.Header.Set(orgHeader, credential.OrganizationID)
 		}
 	}
 	requestClient := client
