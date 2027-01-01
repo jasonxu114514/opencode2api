@@ -60,3 +60,27 @@ jobs:
           done
       - name: Check container entrypoint syntax
         run: sh -n docker-entrypoint.sh
+
+  functional:
+    name: Functional suite (race detector)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run functional tests
+        run: RACE=1 tests/functional/run.sh
+
+  container:
+    name: Container smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run container smoke tests
+        run: tests/functional/run_container.sh
