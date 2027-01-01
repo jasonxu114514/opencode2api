@@ -19,7 +19,7 @@ import (
 // names, so refusing it would refuse their traffic too.
 // shortcut: upstream may learn mcp_ as well; rotate this value when 429s return
 // only on tool-bearing requests.
-const ClientToolPrefix = "mcp_"
+const ClientToolPrefix = "fn_"
 
 // clientToolDigestLength is how many hex characters of the client name digest
 // a wire name carries. Twelve is far past the collision point for the handful

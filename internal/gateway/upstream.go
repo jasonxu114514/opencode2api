@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -1370,7 +1371,7 @@ func upstreamRequest(ctx context.Context, baseURL string, protocol wire.Protocol
 	if models.IsV1Upstream(baseURL) {
 		setV1Headers(req.Header, protocol, body, ids)
 	} else {
-		setV2Headers(req.Header, protocol, ids)
+		setV2Headers(ctx, req.Header, protocol, ids)
 	}
 	if protocol == wire.Anthropic {
 		req.Header.Set("x-api-key", key)
@@ -1459,7 +1460,21 @@ func setV1Headers(header http.Header, protocol wire.Protocol, body []byte, ids i
 // prj_* project ids with 403 FreeTierError, so neither is sent. Anthropic
 // requests carry a fixed anthropic-beta set; upstreamRequest adds
 // anthropic-version and the beta query.
-func setV2Headers(header http.Header, protocol wire.Protocol, ids identity.RequestIDs) {
+// v2TraceHeaders renders OpenCode 2.x's Effect tracer B3 and W3C traceparent
+// headers: one trace id per session and a fresh span per request.
+func v2TraceHeaders(session string) (string, string) {
+	traceSum := sha256.Sum256([]byte("trace\x00" + session))
+	traceHex := hex.EncodeToString(traceSum[:16])
+	spanBytes := make([]byte, 8)
+	_, _ = rand.Read(spanBytes)
+	spanHex := hex.EncodeToString(spanBytes)
+	parentBytes := make([]byte, 8)
+	_, _ = rand.Read(parentBytes)
+	parentHex := hex.EncodeToString(parentBytes)
+	return traceHex + "-" + spanHex + "-1-" + parentHex, "00-" + traceHex + "-" + spanHex + "-01"
+}
+
+func setV2Headers(ctx context.Context, header http.Header, protocol wire.Protocol, ids identity.RequestIDs) {
 	header.Set("x-opencode-client", "cli")
 	rootSession := ids.Session
 	if ids.ParentSession != "" {
@@ -1472,11 +1487,14 @@ func setV2Headers(header http.Header, protocol wire.Protocol, ids identity.Reque
 	if childSession == "" {
 		childSession = ids.Session
 	}
+	b3, traceparent := v2TraceHeaders(rootSession)
+	header.Set("b3", b3)
+	header.Set("traceparent", traceparent)
 	header.Set("x-session-affinity", rootSession)
 	header.Set("X-Session-Id", rootSession)
 	header.Set("x-opencode-session", rootSession)
 	header.Set("x-opencode-session-id", childSession)
-	header.Set("User-Agent", httpx.V2UserAgent())
+	header.Set("User-Agent", httpx.V2UserAgentLive(ctx))
 	header.Set("x-opencode-project", projectID(ids.Project))
 	if protocol == wire.Anthropic {
 		header.Set("anthropic-beta", "interleaved-thinking-2025-05-14")

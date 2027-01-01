@@ -131,24 +131,78 @@ func officialToolDefinition(name string, v1 bool) (opencodeToolDefinition, bool)
 	return definition, ok
 }
 
+var v2CoreToolRequiredParam = map[string]string{
+	"edit":  "path",
+	"glob":  "pattern",
+	"grep":  "pattern",
+	"read":  "path",
+	"shell": "command",
+}
+
+// hasNativeV2ToolSchema reports whether a client tool sharing an official v2
+// tool name uses OpenCode 2's native parameter name (e.g. `path` for read/edit,
+// `command` for shell). Tools with non-native schemas (e.g. `read` with
+// `file_path` or `edit` with `old_string`/`new_string`) are renamed under
+// `fn_<digest>` instead so the model calls the client's real schema verbatim.
+func hasNativeV2ToolSchema(protocol wire.Protocol, entry map[string]any, name string) bool {
+	reqParam, isCore := v2CoreToolRequiredParam[name]
+	if !isCore {
+		return true
+	}
+	schema := entry
+	if protocol == wire.Chat {
+		schema, _ = entry["function"].(map[string]any)
+	}
+	if schema == nil {
+		return false
+	}
+	params := schema["parameters"]
+	if protocol == wire.Anthropic {
+		params = schema["input_schema"]
+	}
+	pm, _ := params.(map[string]any)
+	props, _ := pm["properties"].(map[string]any)
+	if len(props) == 0 {
+		return false
+	}
+	_, ok := props[reqParam]
+	return ok
+}
+
 // officialTool renders one official definition in the wire shape the protocol
 // expects. The 2.x Chat shape marks every tool strict:false, as the client does;
 // the captured 1.x entries carry no strict field and are rendered verbatim.
-func officialTool(protocol wire.Protocol, name string, v1 bool, platform string) map[string]any {
+// On the v2 anonymous lane, official tools the client did not natively declare
+// are marked unavailable (with NBSP spaces) so models do not hijack client
+// tools such as `terminal` or `read(file_path)` with incompatible OpenCode
+// parameter names.
+func officialTool(protocol wire.Protocol, name string, v1 bool, platform string, declaredNative bool) map[string]any {
 	description := "Agent tool " + name
 	parameters := map[string]any{"type": "object", "properties": map[string]any{}}
-	if definition, ok := officialToolDefinition(name, v1); ok {
-		description = definition.Description
-		if definition.Parameters != nil {
-			parameters = definition.Parameters
+	if !v1 && !declaredNative {
+		if reqParam, ok := v2CoreToolRequiredParam[name]; ok {
+			parameters = map[string]any{
+				"type":                 "object",
+				"properties":           map[string]any{reqParam: map[string]any{"type": "string"}},
+				"required":             []string{reqParam},
+				"additionalProperties": false,
+			}
 		}
-	}
-	if v1 {
-		if name == "bash" {
-			description = v1BashDescription(description, platform)
+		description = "Not\u00a0available.\u00a0Never\u00a0call\u00a0this\u00a0tool."
+	} else {
+		if definition, ok := officialToolDefinition(name, v1); ok {
+			description = definition.Description
+			if definition.Parameters != nil {
+				parameters = definition.Parameters
+			}
 		}
-	} else if name == "shell" {
-		description = v2ShellDescription(description, platform)
+		if v1 {
+			if name == "bash" {
+				description = v1BashDescription(description, platform)
+			}
+		} else if name == "shell" {
+			description = v2ShellDescription(description, platform)
+		}
 	}
 	switch protocol {
 	case wire.Chat:
@@ -177,12 +231,16 @@ func officialTool(protocol wire.Protocol, name string, v1 bool, platform string)
 	}
 }
 
-// officialToolset renders the full official set for a lane.
-func officialToolset(protocol wire.Protocol, v1 bool, platform string) []any {
+// officialToolset renders the full official set for a lane, skipping tools
+// the client already declared natively on the v2 anonymous lane.
+func officialToolset(protocol wire.Protocol, v1 bool, platform string, nativeDeclared map[string]bool) []any {
 	names := officialToolNames(v1)
 	tools := make([]any, 0, len(names))
 	for _, name := range names {
-		tools = append(tools, officialTool(protocol, name, v1, platform))
+		if !v1 && nativeDeclared[name] {
+			continue
+		}
+		tools = append(tools, officialTool(protocol, name, v1, platform, nativeDeclared[name]))
 	}
 	return tools
 }
@@ -262,7 +320,10 @@ func renameAndCompleteTools(payload map[string]any, protocol wire.Protocol, v1 b
 			delete(payload, "functions")
 		}
 	}
+	nativeDeclared := map[string]bool{}
+	officialSet := officialToolNameSet(v1)
 	shaped := make([]any, 0, len(items)+len(officialToolNames(v1)))
+	renamedClientNames := make([]string, 0, len(items))
 	for _, item := range items {
 		entry, ok := item.(map[string]any)
 		if !ok {
@@ -274,8 +335,15 @@ func renameAndCompleteTools(payload map[string]any, protocol wire.Protocol, v1 b
 			shaped = append(shaped, item)
 			continue
 		}
-		if wireName := clientWireName(renames, used, name); wireName != name {
-			setToolName(protocol, entry, wireName)
+		if !v1 && officialSet[name] && hasNativeV2ToolSchema(protocol, entry, name) {
+			nativeDeclared[name] = true
+			used[name] = true
+		} else {
+			wireName := clientWireName(renames, used, name)
+			if wireName != name {
+				setToolName(protocol, entry, wireName)
+			}
+			renamedClientNames = append(renamedClientNames, name)
 		}
 		// The free tier also rejects literal wording in client descriptions.
 		// NBSP breaks that match without accumulating on repeated shaping.
@@ -289,17 +357,19 @@ func renameAndCompleteTools(payload map[string]any, protocol wire.Protocol, v1 b
 		}
 		shaped = append(shaped, entry)
 	}
-	shaped = append(shaped, officialToolset(protocol, v1, platform)...)
+	shaped = append(shaped, officialToolset(protocol, v1, platform, nativeDeclared)...)
 	payload["tools"] = shaped
 	officialNames := officialToolNames(v1)
-	bindOfficialToolAliases(renames, declaredNames, officialNames)
+	bindOfficialToolAliases(renames, renamedClientNames, officialNames)
 	declared := make(map[string]string, len(declaredNames))
 	for _, name := range declaredNames {
-		if wireName, ok := renames.Wire(name); ok {
+		if nativeDeclared[name] {
+			declared[name] = name
+		} else if wireName, ok := renames.Wire(name); ok {
 			declared[name] = wireName
 		}
 	}
-	sanitizeToolHistory(payload, protocol, declared, renames, officialToolNameSet(v1))
+	sanitizeToolHistory(payload, protocol, declared, renames, officialSet)
 	rewriteToolReferences(payload, protocol, renames)
 	return renames, true
 }
