@@ -786,6 +786,10 @@ func prepareAnonymousBody(body []byte, protocol wire.Protocol, v1 bool, environm
 		if toolsChanged {
 			changed = true
 		}
+		if renames != nil && !renames.Empty() {
+			injectToolFailureContext(payload, protocol, unboundOfficialTools(renames, v1))
+			changed = true
+		}
 	}
 	if !v1 && protocol == wire.Chat && ensureV2CompletionLimit(payload) {
 		changed = true
